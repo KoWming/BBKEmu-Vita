@@ -42,7 +42,11 @@ BUILD  := build
 
 all: eboot.bin
 
-$(BUILD)/$(TARGET).elf: main.c | $(BUILD)
+# FORCE is deliberate: the Rust staticlib cannot be listed as a prerequisite
+# because its path may contain spaces, which GNU make splits into separate
+# words. Without a forced relink, a Rust-only change leaves the previous
+# eboot.bin in place and the console runs stale code under a new version.
+$(BUILD)/$(TARGET).elf: main.c FORCE | $(BUILD)
 	@case "$(RUST_LIB)" in \
 	  /*) lib="$(RUST_LIB)" ;; \
 	  *)  lib="$(CURDIR)/$(RUST_LIB)" ;; \
@@ -66,6 +70,8 @@ vpk: eboot.bin
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+FORCE:
 
 clean:
 	rm -rf $(BUILD) $(TARGET).velf eboot.bin $(TITLE_ID).vpk
