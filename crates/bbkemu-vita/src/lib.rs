@@ -38,7 +38,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.13";
+const BUILD_TAG: &str = "BBKEMU V0.14";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -85,6 +85,10 @@ struct FileEntry {
 
 const SAVE_SRAM: &str = "ux0:/data/bbkemu/saves/sram.bin";
 const SAVE_STATE: &str = "ux0:/data/bbkemu/saves/state.bin";
+/// Heartbeat: records which stage of the frame loop was last entered, so a
+/// crash (which on Vita is silent - panics abort without a message) can be
+/// diagnosed on the next launch instead of guessed at.
+const DIAG_FILE: &str = "ux0:/data/bbkemu/last_run.txt";
 const GAMES_DIR: &str = "ux0:/data/bbkemu/games";
 
 fn screen_size() -> (usize, usize) {
@@ -282,6 +286,7 @@ pub fn run_frame(state: &mut AppState) {
     let now_us = now_micros();
 
     // --- Input -----------------------------------------------------------
+    diag_mark("input");
     let mut ctrl = SceCtrlData::default();
     let _ = ctrl_peek_buffer_positive(&mut ctrl);
     let buttons = ctrl.buttons;
@@ -351,6 +356,7 @@ pub fn run_frame(state: &mut AppState) {
 
     // --- Emulation --------------------------------------------------------
     if state.running_game && !state.menu_open {
+        diag_mark("emulate");
         state.emu.run_frame();
         // Exit-to-menu when the game soft-exits (BRK).
         if !state.emu.is_running() {
@@ -365,6 +371,7 @@ pub fn run_frame(state: &mut AppState) {
 
     // --- Audio ------------------------------------------------------------
     if state.running_game && !state.menu_open {
+        diag_mark("audio");
         let mut mono = [0f32; 735];
         state.emu.audio.mix_samples(&mut mono);
         // Up-mix mono square wave into the stereo ring.
@@ -377,7 +384,9 @@ pub fn run_frame(state: &mut AppState) {
     }
 
     // --- Render -----------------------------------------------------------
+    diag_mark("render");
     render(state);
+    diag_mark("present");
 
     // --- Present + pacing --------------------------------------------------
     display_wait_vblank_start();
@@ -595,7 +604,54 @@ fn render(state: &mut AppState) {
         ui_helpers::fill_rect(fb, 8, 8, 10 + msg.len() as i32 * 16, 34, 0xFF000000);
         ui_helpers::draw_text_scaled(fb, 18, 16, msg.as_bytes(), 0xFFFFC857, 2);
     }
+    // Report how the previous session ended. A silent abort leaves the
+    // heartbeat mid-stage, which is the only crash evidence available.
+    if now_ms < 20_000 {
+        if let Some(prev) = unsafe { DIAG_PREV.as_ref() } {
+            let msg = format!("prev run died: {prev}");
+            let w = (10 + msg.len() as i32 * 16).min(SCREEN_WIDTH as i32 - 16);
+            ui_helpers::fill_rect(fb, 8, 46, w, 34, 0xFF000000);
+            ui_helpers::draw_text_scaled(fb, 18, 54, msg.as_bytes(), 0xFFFF6B6B, 2);
+        }
+    }
     state.ui.draw_message(fb, now_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Crash diagnostics
+// ---------------------------------------------------------------------------
+
+static mut DIAG_FRAME: u32 = 0;
+static mut DIAG_LAST: &str = "";
+/// Filled in by `diag_begin` with the previous run's last stage when it did
+/// not shut down cleanly.
+static mut DIAG_PREV: Option<String> = None;
+
+fn diag_begin() {
+    let prev = fs::read_to_string(DIAG_FILE).ok();
+    unsafe {
+        DIAG_PREV = prev.filter(|t| !t.starts_with("clean"));
+        DIAG_FRAME = 0;
+        DIAG_LAST = "";
+    }
+}
+
+fn diag_end() {
+    let _ = fs::write(DIAG_FILE, "clean");
+}
+
+/// Record the stage the frame loop is entering. Writing once per second is
+/// cheap; the point is that the file survives a hard abort.
+fn diag_mark(stage: &'static str) {
+    unsafe {
+        DIAG_FRAME = DIAG_FRAME.wrapping_add(1);
+        let periodic = DIAG_FRAME % 60 == 0;
+        if stage == DIAG_LAST && !periodic {
+            return;
+        }
+        DIAG_LAST = stage;
+        let _ = fs::write(DIAG_FILE, format!("{stage} frame {}", DIAG_FRAME));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +688,7 @@ static mut QUIT_REQUESTED: bool = false;
 pub extern "C" fn bbkemu_vita_start() -> i32 {
     unsafe {
         QUIT_REQUESTED = false;
+        diag_begin();
         let state = app_new();
         APP_STATE = Some(state);
     }
@@ -663,6 +720,7 @@ pub extern "C" fn bbkemu_vita_shutdown() {
             save_progress(state);
         }
         APP_STATE = None;
+        diag_end();
     }
 }
 
