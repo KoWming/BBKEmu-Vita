@@ -38,7 +38,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.15";
+const BUILD_TAG: &str = "BBKEMU V0.16";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -54,7 +54,12 @@ struct AppState {
     cfg: Config,
     ui: Ui,
     buttons: ButtonMap,
+    /// Buffer being drawn into this frame.
     frame_fb: Vec<u32>,
+    /// Buffer currently on screen. Presenting the buffer we are about to
+    /// overwrite makes the display hardware scan out a half-drawn image, which
+    /// shows up as flicker on every screen change.
+    fb_front: Vec<u32>,
     audio_ring: &'static AudioRing,
     audio_port: SceUID,
     last_frame_us: u64,
@@ -141,6 +146,7 @@ pub fn app_new() -> Box<AppState> {
         cfg,
         buttons: ButtonMap::default(),
         frame_fb: vec![0u32; screen_pixels()],
+        fb_front: vec![0u32; screen_pixels()],
         audio_ring,
         audio_port,
         last_frame_us: now_micros(),
@@ -158,20 +164,9 @@ pub fn app_new() -> Box<AppState> {
         frames: 0,
     });
 
-    // Boot behavior: resume the last game (with its save state), or drop
-    // the user into the game browser so the screen is never just a blank
-    // panel. A fresh install has no games -> menu shows the empty hint.
-    let last = state.cfg.last_game.clone();
-    let mut resumed = false;
-    if !last.is_empty() && std::path::Path::new(&last).exists() {
-        if load_game(&mut state, &last).is_ok() {
-            try_load_state(&mut state);
-            resumed = true;
-        }
-    }
-    if !resumed {
-        open_menu(&mut state);
-    }
+    // Boot into the game browser. Resuming the last game silently skipped the
+    // list, which read as "the menu is gone"; START reopens it from a game.
+    open_menu(&mut state);
     state
 }
 
@@ -304,7 +299,13 @@ pub fn run_frame(state: &mut AppState) {
 
     let start_now = pressed(SCE_CTRL_START);
     if start_now && !state.prev_start {
-        open_menu(state);
+        // START toggles: open the browser from a game, return to the game.
+        if state.menu_open {
+            state.menu_open = false;
+            state.file_browser = None;
+        } else {
+            open_menu(state);
+        }
     }
     state.prev_start = start_now;
 
@@ -391,6 +392,8 @@ pub fn run_frame(state: &mut AppState) {
     };
     let _ = display_set_frame_buf(&fb);
     let _ = &mut fb;
+    // The presented buffer must not be the one we draw into next frame.
+    std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
 
     // Fallback pacing when vblank is unavailable (dry-run on host etc.):
     // never sleep on Vita — vblank is the clock.

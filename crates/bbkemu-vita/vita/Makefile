@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.15
+APP_VER  := 00.16
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
