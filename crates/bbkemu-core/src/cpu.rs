@@ -63,6 +63,12 @@ impl CpuWrapper {
         self.inner.registers.status.bits()
     }
 
+    /// Set processor status
+    pub fn set_status(&mut self, bits: u8) {
+        self.inner.registers.status =
+            mos6502::registers::Status::from_bits_truncate(bits);
+    }
+
     /// Get total cycles
     pub fn cycles(&self) -> u64 {
         self.inner.cycles
@@ -74,6 +80,7 @@ impl CpuWrapper {
     }
 
     /// Execute a single instruction
+    #[inline]
     pub fn step(&mut self) -> u32 {
         let before = self.inner.cycles;
 

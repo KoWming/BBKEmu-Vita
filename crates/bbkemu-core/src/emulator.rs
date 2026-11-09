@@ -45,7 +45,24 @@ pub struct Emulator {
     timer_cycle_remainder: u32,
     /// Return points for compiler-runtime far calls handled by HLE.
     hle_far_calls: Vec<HleFarCall>,
+    /// Fast-path switch for the per-instruction prologue.
+    ///
+    /// When true (default) `step()` skips the per-instruction debugger
+    /// probes and syscall logging and only keeps the semantics-bearing
+    /// checks (HLE far return, BRK = game exit). Breakpoint debugging
+    /// tools can turn this off to restore the fully instrumented path.
+    fast_step: bool,
+    /// Instruction counter between interrupt polls on the fast path.
+    interrupt_poll_counter: u8,
 }
+
+/// Poll hardware interrupts once every N instructions on the fast path.
+///
+/// The BBK OS services timer work in 400-cycle quanta and keyboard
+/// interrupts only need sub-frame latency, so a 64-instruction polling
+/// interval (~64-450 CPU cycles) is far below anything observable while
+/// removing the four register reads from nearly every instruction.
+const INTERRUPT_POLL_INTERVAL: u8 = 64;
 
 struct HleFarCall {
     return_pc: u16,
@@ -77,6 +94,8 @@ impl Emulator {
             frame_count: 0,
             timer_cycle_remainder: 0,
             hle_far_calls: Vec::new(),
+            fast_step: true,
+            interrupt_poll_counter: 0,
         }
     }
 
@@ -302,52 +321,85 @@ impl Emulator {
             }
         }
 
-        // Check for breakpoint
-        if self.debug.has_breakpoint(pc) {
-            log::info!("Breakpoint hit at 0x{:04X}", pc);
-            self.debug.set_stepping(true);
-        }
-
-        // Check for BRK instruction (game exit)
+        // Check for BRK instruction (game exit). The BRK stack layout is
+        // only inspected for logging, so the fast path just checks the
+        // opcode and stops like the instrumented path does.
         let opcode = self.cpu.memory().read(pc);
         if opcode == 0x00 {
-            // Log the return address on stack for debugging
-            let sp = self.cpu.sp();
-            let ret_lo = self.cpu.memory().read(0x100 | (sp.wrapping_add(1) as u16));
-            let ret_hi = self.cpu.memory().read(0x100 | (sp.wrapping_add(2) as u16));
-            let ret_addr = ret_lo as u16 | (ret_hi as u16) << 8;
-            log::info!(
-                "BRK at 0x{:04X} SP=0x{:02X} ret=0x{:04X}, game exiting",
-                pc,
-                sp,
-                ret_addr
-            );
+            if !self.fast_step {
+                let sp = self.cpu.sp();
+                let ret_lo = self.cpu.memory().read(0x100 | (sp.wrapping_add(1) as u16));
+                let ret_hi = self.cpu.memory().read(0x100 | (sp.wrapping_add(2) as u16));
+                let ret_addr = ret_lo as u16 | (ret_hi as u16) << 8;
+                log::info!(
+                    "BRK at 0x{:04X} SP=0x{:02X} ret=0x{:04X}, game exiting",
+                    pc,
+                    sp,
+                    ret_addr
+                );
+            }
             self.running = false;
             return 1;
         }
 
-        // Check for JSR instruction - potential syscall
-        if opcode == 0x20 {
-            let target = self.cpu.memory().read16(pc + 1);
-            if target >= 0xD000 {
-                log::info!(
-                    "OS call caller=0x{pc:04X} target=0x{target:04X} A={:02X} X={:02X} Y={:02X}",
-                    self.cpu.a(),
-                    self.cpu.x(),
-                    self.cpu.y()
-                );
+        if self.fast_step {
+            // Fast path: no debugger probes, no syscall logging, and
+            // interrupt polling spread over INTERRUPT_POLL_INTERVAL
+            // instructions (see the constant's doc comment).
+            self.interrupt_poll_counter = self.interrupt_poll_counter.wrapping_add(1);
+            let poll = self.interrupt_poll_counter >= INTERRUPT_POLL_INTERVAL;
+            if poll {
+                self.interrupt_poll_counter = 0;
+            }
+            let cycles = self.cpu.step();
+            if poll {
+                self.handle_interrupts();
+            }
+            cycles
+        } else {
+            // Instrumented legacy path: breakpoint + syscall logging and
+            // interrupt handling after every instruction.
+            if self.debug.has_breakpoint(pc) {
+                log::info!("Breakpoint hit at 0x{:04X}", pc);
+                self.debug.set_stepping(true);
             }
 
-            // Other JSR calls execute normally
+            // Check for JSR instruction - potential syscall
+            if opcode == 0x20 {
+                let target = self.cpu.memory().read16(pc + 1);
+                if target >= 0xD000 {
+                    log::info!(
+                        "OS call caller=0x{pc:04X} target=0x{target:04X} A={:02X} X={:02X} Y={:02X}",
+                        self.cpu.a(),
+                        self.cpu.x(),
+                        self.cpu.y()
+                    );
+                }
+
+                // Other JSR calls execute normally
+            }
+
+            // Execute the instruction normally
+            let cycles = self.cpu.step();
+
+            // Handle interrupts
+            self.handle_interrupts();
+
+            cycles
         }
+    }
 
-        // Execute the instruction normally
-        let cycles = self.cpu.step();
+    /// Toggle the fast execution path (default: enabled).
+    ///
+    /// Disabling restores the per-instruction debugger probes and the
+    /// OS-call logging used by the desktop debug tooling.
+    pub fn set_fast_step(&mut self, enabled: bool) {
+        self.fast_step = enabled;
+    }
 
-        // Handle interrupts
-        self.handle_interrupts();
-
-        cycles
+    /// Whether the fast execution path is enabled.
+    pub fn fast_step(&self) -> bool {
+        self.fast_step
     }
 
     fn handle_interrupts(&mut self) {
@@ -622,6 +674,13 @@ impl Emulator {
         self.running = false;
     }
 
+    /// (Re)start the emulator loop without reloading a game.
+    /// Used by front ends to resume after stop(), and by tests/headsless
+    /// harnesses that program memory directly instead of load_gam().
+    pub fn start(&mut self) {
+        self.running = true;
+    }
+
     /// Get frame count
     pub fn frame_count(&self) -> u64 {
         self.frame_count
@@ -696,5 +755,112 @@ mod lcd_render_tests {
         let mut pixels = [false; 159 * 96];
         decode_lcd_byte(&mut pixels, 0, 152, 0xff);
         assert_eq!(pixels[..159].iter().filter(|pixel| **pixel).count(), 7);
+    }
+}
+
+#[cfg(test)]
+mod fast_step_tests {
+    use super::*;
+
+    /// BRK (opcode 0x00) must stop the emulator in BOTH step modes — it is
+    /// how games signal exit.
+    #[test]
+    fn brk_stops_emulator_in_both_modes() {
+        for fast in [true, false] {
+            let mut emu = Emulator::new(&MODEL_4980);
+            emu.set_fast_step(fast);
+            emu.cpu.memory_mut().ram[0x400] = 0x00; // BRK at PC
+            emu.cpu.set_pc(0x0400);
+            let mut guard = 0;
+            while emu.is_running() && guard < 100 {
+                emu.step();
+                guard += 1;
+            }
+            assert!(!emu.is_running(), "fast_step={} must stop on BRK", fast);
+        }
+    }
+
+    /// HLE far-call return (PC == 0x02F0) must pop the saved banks and PC in
+    /// BOTH step modes. A pushed far call (return_pc 0x0350) comes back.
+    #[test]
+    fn hle_far_return_works_in_both_modes() {
+        for fast in [true, false] {
+            let mut emu = Emulator::new(&MODEL_4980);
+            emu.set_fast_step(fast);
+            // Match the shape load_gam() sets up: banks 5-8 mapped at
+            // 0x20D-0x210, HLE return lands on the game entry 0x0350.
+            emu.hle_far_calls.push(HleFarCall {
+                return_pc: 0x0350,
+                banks: [0x20D, 0x20E, 0x20F, 0x210],
+            });
+            emu.cpu.set_pc(0x02F0);
+            let cycles = emu.step();
+            assert_eq!(emu.cpu.pc(), 0x0350, "fast_step={} restores entry PC", fast);
+            assert_eq!(cycles, 1, "fast_step={} HLE return costs 1 cycle", fast);
+        }
+    }
+
+    /// Key press must raise IRQ line (ISR bit7) and KEYCODE in both modes.
+    #[test]
+    fn key_down_sets_irq_registers_in_both_modes() {
+        for fast in [true, false] {
+            let mut emu = Emulator::new(&MODEL_4980);
+            emu.set_fast_step(fast);
+            emu.key_down(crate::input::BbkKey::Enter);
+            assert_eq!(emu.cpu.memory().ram[0x24E] & 0x80, 0x80);
+            assert_eq!(emu.cpu.memory().ram[0x04] & 0x80, 0x80);
+            emu.key_up();
+            assert_eq!(emu.cpu.memory().ram[0x24E], 0);
+        }
+    }
+
+    /// Sparse interrupt polling must still service a pending keyboard IRQ
+    /// within one frame (≤66666 cycles) at 4MHz: the PI flag (ISR bit7)
+    /// gets acknowledged (cleared) by handle_interrupts.
+    #[test]
+    fn fast_mode_services_keyboard_irq_within_a_frame() {
+        let mut emu = Emulator::new(&MODEL_4980);
+        emu.set_fast_step(true);
+        // Enable keyboard interrupt: IER bit7. Keep the I flag CLEAR so
+        // handle_interrupts actually runs (status & 0x04 == 0).
+        emu.cpu.memory_mut().ram[0x23A] = 0x80; // IER PI enable
+        emu.cpu.set_status(emu.cpu.status() & !0x04);
+        // Park PC in an infinite loop: JMP self (4C 00 04).
+        emu.cpu.memory_mut().ram[0x400] = 0x4C;
+        emu.cpu.memory_mut().ram[0x401] = 0x00;
+        emu.cpu.memory_mut().ram[0x402] = 0x04;
+        emu.cpu.set_pc(0x0400);
+        emu.key_down(crate::input::BbkKey::Enter);
+        assert_eq!(emu.cpu.memory().ram[0x04] & 0x80, 0x80, "PI flag raised");
+        for _ in 0..66666 {
+            emu.step();
+            if emu.cpu.memory().ram[0x04] & 0x80 == 0 {
+                // PI flag acknowledged — the sparse poll served the IRQ.
+                return;
+            }
+        }
+        panic!("keyboard PI flag never serviced within one frame");
+    }
+
+    /// The legacy instrumented path must still serve interrupts too
+    /// (behavioural parity between the two step modes).
+    #[test]
+    fn slow_mode_services_keyboard_irq_within_a_frame() {
+        let mut emu = Emulator::new(&MODEL_4980);
+        emu.set_fast_step(false);
+        emu.cpu.memory_mut().ram[0x23A] = 0x80;
+        emu.cpu.set_status(emu.cpu.status() & !0x04);
+        emu.cpu.memory_mut().ram[0x400] = 0x4C;
+        emu.cpu.memory_mut().ram[0x401] = 0x00;
+        emu.cpu.memory_mut().ram[0x402] = 0x04;
+        emu.cpu.set_pc(0x0400);
+        emu.key_down(crate::input::BbkKey::Enter);
+        for _ in 0..66666 {
+            emu.step();
+            if emu.cpu.memory().ram[0x04] & 0x80 == 0 {
+                return;
+            }
+        }
+        panic!("keyboard PI flag never serviced within one frame");
     }
 }

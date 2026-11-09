@@ -4,6 +4,7 @@ members = [
     "crates/bbkemu",
     "crates/bbkemu-libretro",
     "crates/bbkemu-rom-analyzer",
+    "crates/bbkemu-vita",
 ]
 default-members = ["crates/bbkemu-libretro"]
 resolver = "2"
@@ -43,6 +44,7 @@ capstone = "0.14"
 [profile.release]
 opt-level = 3
 lto = true
+codegen-units = 1
 strip = true
 
 # Used only by the EmulatorJS build. `panic = "abort"` keeps wasm exception

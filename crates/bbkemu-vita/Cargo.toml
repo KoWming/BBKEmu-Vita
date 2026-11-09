@@ -1,0 +1,24 @@
+[package]
+name = "bbkemu-vita"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BBK electronic dictionary game emulator - PSVita homebrew frontend"
+
+[lib]
+name = "bbkemu_vita"
+crate-type = ["staticlib"]
+
+[dependencies]
+bbkemu-core = { path = "../bbkemu-core" }
+log = { workspace = true }
+libc = "0.2"
+
+[profile.release]
+# Inherited from workspace; explicit here so a standalone crate build keeps
+# the Vita-tuned settings even without the workspace root.
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,71 @@
+# BBKEmu Vita — link the Rust staticlib into a Vita ELF and pack a VPK.
+#
+# NOTE ON SPACES: this repo may live under a path containing blanks
+# (e.g. ".../DeepSeek Work/..."). GNU make splits prerequisites and path
+# functions on spaces, so NO path logic happens in make:
+#   - RUST_LIB is passed in quoted by scripts/build-vita.sh (or your shell);
+#   - the staticlib is not a prerequisite; the recipe existence-checks it.
+#
+# Usage:
+#   export VITASDK=$HOME/vitasdk; export PATH=$VITASDK/bin:$PATH
+#   RUST_LIB='/path/to/libbbkemu_vita.a' make          # eboot.bin
+#   RUST_LIB='/path/to/libbbkemu_vita.a' make vpk      # BBKE00001.vpk
+
+TITLE    := BBKEmu
+TITLE_ID := BBKE00001
+APP_VER  := 00.10
+
+VITASDK ?= $(HOME)/vitasdk
+PREFIX  := $(VITASDK)/arm-vita-eabi
+BINDIR  := $(VITASDK)/bin
+CC      := $(BINDIR)/arm-vita-eabi-gcc
+
+RUST_LIB ?= $(error RUST_LIB not set - pass the libbbkemu_vita.a path)
+
+CFLAGS := -O2 -Wall -Wextra -std=c11 \
+          -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+          -I$(PREFIX)/include
+
+# Rust std pulls pthread-embedded; sce* stubs resolve the Rust FFI imports.
+STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
+         -lSceAppMgr_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub \
+         -lSceIofilemgr_stub -lSceSysmodule_stub
+
+LDFLAGS := -Wl,-q \
+           -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096 \
+           -Wl,--gc-sections
+
+TARGET := bbkemu
+BUILD  := build
+
+.PHONY: all vpk clean
+
+all: eboot.bin
+
+$(BUILD)/$(TARGET).elf: main.c | $(BUILD)
+	@case "$(RUST_LIB)" in \
+	  /*) lib="$(RUST_LIB)" ;; \
+	  *)  lib="$(CURDIR)/$(RUST_LIB)" ;; \
+	esac; \
+	test -f "$$lib" || { echo "ERROR: $$lib not found - build it first (scripts/build-vita.sh)"; exit 1; }; \
+	echo "LINK $$lib"; \
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ main.c "$$lib" $(STUBS) -lpthread -lc
+
+$(TARGET).velf: $(BUILD)/$(TARGET).elf
+	$(BINDIR)/vita-elf-create $< $@
+
+eboot.bin: $(TARGET).velf
+	$(BINDIR)/vita-make-fself -s $< $@
+
+vpk: eboot.bin
+	@rm -rf $(BUILD)/vpk && mkdir -p $(BUILD)/vpk/sce_sys
+	$(BINDIR)/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) "$(TITLE)" $(BUILD)/vpk/sce_sys/param.sfo
+	$(BINDIR)/vita-pack-vpk -s $(BUILD)/vpk/sce_sys/param.sfo \
+		-b eboot.bin $(TITLE_ID).vpk
+	@echo "==> $(TITLE_ID).vpk ready"
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+clean:
+	rm -rf $(BUILD) $(TARGET).velf eboot.bin $(TITLE_ID).vpk

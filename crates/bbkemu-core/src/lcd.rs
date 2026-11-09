@@ -253,12 +253,19 @@ impl Lcd {
         pixels: &[bool; FRAMEBUFFER_SIZE],
         theme: &LcdTheme,
     ) {
-        let bg_r = ((theme.bg >> 11) & 0x1F) as i16;
-        let bg_g = ((theme.bg >> 6) & 0x1F) as i16;
-        let bg_b = (theme.bg & 0x1F) as i16;
-        let fg_r = ((theme.fg >> 11) & 0x1F) as i16;
-        let fg_g = ((theme.fg >> 6) & 0x1F) as i16;
-        let fg_b = (theme.fg & 0x1F) as i16;
+        let bg_r = ((theme.bg >> 11) & 0x1F) as i32;
+        let bg_g = ((theme.bg >> 6) & 0x1F) as i32;
+        let bg_b = (theme.bg & 0x1F) as i32;
+        let fg_r = ((theme.fg >> 11) & 0x1F) as i32;
+        let fg_g = ((theme.fg >> 6) & 0x1F) as i32;
+        let fg_b = (theme.fg & 0x1F) as i32;
+
+        // Integer blend: alpha in 1/256 units replaces the previous
+        // per-pixel-per-channel f32 division. ghosting ranges 0..=ghost_max
+        // (theme value, at least 1), so scaling by 256/ghost_max keeps the
+        // mapping exact at both endpoints and never overflows i32.
+        let ghost_max = (theme.ghosting.max(1)) as i32;
+        let scale = 256 / ghost_max;
 
         for (i, pixel) in buf.iter_mut().enumerate().take(FRAMEBUFFER_SIZE) {
             // Update ghosting accumulator
@@ -270,12 +277,12 @@ impl Lcd {
                 self.ghosting[i] -= 1;
             }
 
-            // Blend colors
-            let a = self.ghosting[i] as f32 / theme.ghosting.max(1) as f32;
-            let r = ((1.0 - a) * bg_r as f32 + a * fg_r as f32) as u16 & 0x1F;
-            let g = ((1.0 - a) * bg_g as f32 + a * fg_g as f32) as u16 & 0x1F;
-            let b = ((1.0 - a) * bg_b as f32 + a * fg_b as f32) as u16 & 0x1F;
-            *pixel = (r << 11) | (g << 6) | b;
+            // Blend colors (a = coverage of foreground in 1/256 units)
+            let a = self.ghosting[i] as i32 * scale;
+            let r = ((bg_r * (256 - a) + fg_r * a) >> 8) & 0x1F;
+            let g = ((bg_g * (256 - a) + fg_g * a) >> 8) & 0x1F;
+            let b = ((bg_b * (256 - a) + fg_b * a) >> 8) & 0x1F;
+            *pixel = ((r as u16) << 11) | ((g as u16) << 6) | b as u16;
         }
     }
 

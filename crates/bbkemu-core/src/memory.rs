@@ -90,6 +90,7 @@ impl BankSwitch {
     }
 
     /// Translate a 16-bit address to physical address via bank mapping
+    #[inline(always)]
     pub fn translate(&self, addr: u16) -> u32 {
         let bank = (addr >> 12) as usize;
         (self.banks[bank] << 12) | (addr & 0x0FFF) as u32
@@ -215,6 +216,7 @@ impl Memory {
     }
 
     /// Read a byte from memory
+    #[inline]
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
             // Page 0 - hardware registers
@@ -233,6 +235,7 @@ impl Memory {
     }
 
     /// Write a byte to memory
+    #[inline]
     pub fn write(&mut self, addr: u16, val: u8) {
         match addr {
             0x0000..=0x00FF => self.write_page0(addr, val),
@@ -264,11 +267,13 @@ impl Memory {
     }
 
     /// Read a 16-bit value (little-endian)
+    #[inline]
     pub fn read16(&self, addr: u16) -> u16 {
         self.read(addr) as u16 | (self.read(addr.wrapping_add(1)) as u16) << 8
     }
 
     /// Read from page 0 hardware registers
+    #[inline]
     fn read_page0(&self, addr: u16) -> u8 {
         match addr {
             // Direct memory access registers
@@ -286,6 +291,7 @@ impl Memory {
     }
 
     /// Write to page 0 hardware registers
+    #[inline]
     fn write_page0(&mut self, addr: u16, val: u8) {
         match addr {
             // Direct memory access registers
@@ -374,6 +380,7 @@ impl Memory {
     }
 
     /// Read from physical address
+    #[inline]
     pub fn read_physical(&self, addr: u32) -> u8 {
         if addr < 0x8000 {
             // RAM
@@ -401,6 +408,7 @@ impl Memory {
     }
 
     /// Write to physical address
+    #[inline]
     fn write_physical(&mut self, addr: u32, val: u8) {
         if addr < 0x8000 {
             // RAM
@@ -413,6 +421,7 @@ impl Memory {
     }
 
     /// Read from flash
+    #[inline]
     fn read_flash(&self, addr: u32) -> u8 {
         match self.flash_cmd {
             FlashCmd::Normal | FlashCmd::ByteProgram => {
@@ -658,6 +667,7 @@ impl Memory {
 }
 
 impl Bus for Memory {
+    #[inline]
     fn get_byte(&mut self, address: u16) -> u8 {
         let value = self.read(address);
         if (registers::DATA1..=registers::DATA4).contains(&address) {
@@ -669,6 +679,7 @@ impl Bus for Memory {
         value
     }
 
+    #[inline]
     fn set_byte(&mut self, address: u16, value: u8) {
         self.write(address, value);
     }

@@ -1,0 +1,646 @@
+//! bbkemu-vita — BBK electronic dictionary game emulator for PSVita.
+//!
+//! Static-library homebrew frontend built on top of the platform
+//! independent `bbkemu-core`. Renders the 159x96 monochrome LCD into a
+//! 960x544 ABGR framebuffer through `sceDisplay`, pumps square-wave
+//! audio through `sceAudioOut`, and maps `sceCtrl`/`sceTouch` input to
+//! the 60-key BBK keyboard. The main loop is frame-locked to display
+//! vblank; the CPU fast path (`Emulator::set_fast_step`) plus integer
+//! LCD blending keep a full frame well under the 16.67 ms budget on a
+//! stock 444 MHz Cortex-A9.
+//!
+//! Entry point: `module_start` (see build/vita main.c shim) or the C
+//! ABI helpers at the bottom of this file.
+
+#![allow(static_mut_refs)]
+
+mod config;
+mod input_map;
+mod ui;
+mod vita;
+
+use std::fs;
+use std::path::Path;
+
+use bbkemu_core::emulator::Emulator;
+use bbkemu_core::gam::GamFile;
+use bbkemu_core::input::BbkKey;
+use bbkemu_core::model::{BbkModel, MODEL_4980, MODEL_4988};
+use bbkemu_core::save::SaveState;
+
+use config::Config;
+use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
+use ui::{MenuEntry, Ui};
+use vita::*;
+
+/// Frame pacing: vblank lock when available, 16667 us fallback.
+const FRAME_US: u64 = 16_667;
+/// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
+const AUDIO_BLOCK_FRAMES: usize = 64;
+const AUDIO_SAMPLE_RATE: u32 = 44100;
+
+// ---------------------------------------------------------------------------
+// Static app state. Plain `static mut` + single-threaded UI loop is the
+// established homebrew pattern; the audio thread only touches the
+// lock-free ring and the pre-computed SceAudioOutOptParam-free port id.
+// ---------------------------------------------------------------------------
+
+struct AppState {
+    emu: Emulator,
+    cfg: Config,
+    ui: Ui,
+    buttons: ButtonMap,
+    frame_fb: Vec<u32>,
+    audio_ring: &'static AudioRing,
+    audio_port: SceUID,
+    last_frame_us: u64,
+    keyboard_visible: bool,
+    menu_open: bool,
+    menu_index: usize,
+    file_browser: Option<FileBrowser>,
+    prev_buttons: CtrlButtons,
+    prev_menu_buttons: CtrlButtons,
+    prev_select: bool,
+    prev_start: bool,
+    quit_hold_since: Option<u64>,
+    message_ms: u64,
+    running_game: bool,
+    frames: u64,
+}
+
+struct FileBrowser {
+    cwd: String,
+    entries: Vec<FileEntry>,
+    index: usize,
+}
+
+struct FileEntry {
+    name: String,
+    is_dir: bool,
+}
+
+const SAVE_SRAM: &str = "ux0:/data/bbkemu/saves/sram.bin";
+const SAVE_STATE: &str = "ux0:/data/bbkemu/saves/state.bin";
+const GAMES_DIR: &str = "ux0:/data/bbkemu/games";
+
+fn screen_size() -> (usize, usize) {
+    (SCREEN_WIDTH, SCREEN_HEIGHT)
+}
+
+fn screen_pixels() -> usize {
+    SCREEN_WIDTH * SCREEN_HEIGHT
+}
+
+// ---------------------------------------------------------------------------
+// Startup / shutdown
+// ---------------------------------------------------------------------------
+
+/// Full init. Returns the boxed app state; call `run_frame` repeatedly.
+pub fn app_new() -> Box<AppState> {
+    crate::vita::ensure_data_dir();
+    io_mkdir("ux0:/data/bbkemu/saves");
+    io_mkdir(GAMES_DIR);
+
+    let cfg = Config::load();
+    let model = model_from_config(&cfg);
+    let mut emu = Emulator::new(model);
+    emu.set_fast_step(true);
+    emu.set_cpu_rate(cfg.cpu_rate);
+    emu.set_lcd_orientation(if cfg.landscape {
+        bbkemu_core::lcd::LcdOrientation::Landscape
+    } else {
+        bbkemu_core::lcd::LcdOrientation::Portrait
+    });
+    emu.set_lcd_theme(cfg.theme.to_lcd_theme());
+    load_firmware(&mut emu, model);
+
+    let audio_ring: &'static AudioRing = Box::leak(Box::new(AudioRing::new(4096)));
+    let audio_port = audio_out_open_port(
+        SCE_AUDIO_OUT_PORT_TYPE_BGM,
+        AUDIO_BLOCK_FRAMES as SceInt32,
+        AUDIO_SAMPLE_RATE as SceInt32,
+        SCE_AUDIO_OUT_MODE_MONO,
+    );
+    if audio_port >= 0 {
+        let vol = [SCE_AUDIO_MAX_VOLUME; 2];
+        let _ = audio_out_set_volume(audio_port, &vol);
+    }
+    spawn_audio_pump(audio_port, audio_ring);
+
+    ctrl_set_sampling_mode(SCE_CTRL_MODE_DIGITAL);
+    touch_set_sampling_state(SCE_TOUCH_PORT_FRONT, 1);
+
+    let keys = touch_keyboard();
+    let state = Box::new(AppState {
+        emu,
+        ui: Ui::new(&keys),
+        cfg,
+        buttons: ButtonMap::default(),
+        frame_fb: vec![0u32; screen_pixels()],
+        audio_ring,
+        audio_port,
+        last_frame_us: now_micros(),
+        keyboard_visible: false,
+        menu_open: false,
+        menu_index: 0,
+        file_browser: None,
+        prev_buttons: 0,
+        prev_menu_buttons: 0,
+        prev_select: false,
+        prev_start: false,
+        quit_hold_since: None,
+        message_ms: 0,
+        running_game: false,
+        frames: 0,
+    });
+    state
+}
+
+fn model_from_config(cfg: &Config) -> &'static BbkModel {
+    // Stored in config.txt as last_game suffix or default; the model is
+    // re-detected per game (see load_game), so this is only the boot default.
+    let _ = cfg;
+    &MODEL_4980
+}
+
+/// Detect firmware presence and pick the model by which directory exists.
+fn load_firmware(emu: &mut Emulator, model: &BbkModel) -> bool {
+    let root = format!("ux0:/data/bbkemu/firmware/{}", model.id);
+    let font_path = format!("{root}/8.BIN");
+    let os_path = format!("{root}/E.BIN");
+    let (Ok(font), Ok(os)) = (fs::read(&font_path), fs::read(&os_path)) else {
+        return false;
+    };
+    emu.load_rom_8(&font);
+    emu.load_rom_e(&os);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Game loading
+// ---------------------------------------------------------------------------
+
+/// Load a .gam file by absolute Vita path. Returns an error string on
+/// failure so the UI can toast it.
+pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
+    let data = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
+    GamFile::parse(&data).map_err(|e| format!("bad GAM: {e}"))?;
+
+    // Model selection: A4988 firmware dir wins if present, else A4980.
+    let model = if Path::new("ux0:/data/bbkemu/firmware/a4988/E.BIN").exists() {
+        &MODEL_4988
+    } else {
+        &MODEL_4980
+    };
+    // Fresh emulator (drop any previous machine state), then firmware.
+    state.emu = Emulator::new(model);
+    state.emu.set_fast_step(true);
+    state.emu.set_cpu_rate(state.cfg.cpu_rate);
+    state.emu.set_lcd_orientation(if state.cfg.landscape {
+        bbkemu_core::lcd::LcdOrientation::Landscape
+    } else {
+        bbkemu_core::lcd::LcdOrientation::Portrait
+    });
+    state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    // Firmware is optional: without 8.BIN/E.BIN the core runs games in
+    // HLE mode (far-call shims at 0x02F0), same as the libretro core.
+    let firmware_loaded = load_firmware(&mut state.emu, model);
+    let _ = firmware_loaded;
+
+    // HLE mode needs no OS ROM; core loads game + OS init itself.
+    state
+        .emu
+        .load_gam(&data)
+        .map_err(|e| format!("load_gam: {e}"))?;
+
+    // Restore the flash save area (sram.bin holds the physical save block)
+    if let Ok(sram) = fs::read(SAVE_SRAM) {
+        let flash = &mut state.emu.cpu.memory_mut().flash;
+        let n = sram.len().min(0x8000);
+        flash[0x1F8000..0x1F8000 + n].copy_from_slice(&sram[..n]);
+    }
+
+    state.cfg.last_game = path.to_string();
+    state.cfg.save();
+    state.running_game = true;
+    state.menu_open = false;
+    state.file_browser = None;
+    Ok(())
+}
+
+/// Persist the flash save area + a full save state.
+pub fn save_progress(state: &mut AppState) {
+    if !state.running_game {
+        return;
+    }
+    let flash = &state.emu.cpu.memory().flash;
+    let _ = fs::write(SAVE_SRAM, &flash[0x1F8000..0x200000]);
+
+    let bytes = state.emu.save_state().to_bytes();
+    let _ = fs::write(SAVE_STATE, bytes);
+}
+
+/// Restore a full save state written by `save_progress`.
+pub fn try_load_state(state: &mut AppState) -> bool {
+    let Ok(bytes) = fs::read(SAVE_STATE) else {
+        return false;
+    };
+    let Ok(state_data) = SaveState::from_bytes(&bytes) else {
+        return false;
+    };
+    state.emu.load_save_state(&state_data).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+
+/// One composited frame: emulate (if running), draw UI overlays, flip.
+pub fn run_frame(state: &mut AppState) {
+    let now_us = now_micros();
+
+    // --- Input -----------------------------------------------------------
+    let mut ctrl = SceCtrlData::default();
+    let _ = ctrl_peek_buffer_positive(&mut ctrl);
+    let buttons = ctrl.buttons;
+    let pressed = |mask: CtrlButtons| buttons & mask != 0;
+
+    let mut emu_key: Option<BbkKey> = state.buttons.map_buttons(buttons);
+    let prev_key: Option<BbkKey> = state.buttons.map_buttons(state.prev_buttons);
+    if emu_key == prev_key {
+        emu_key = None; // only fire on press edges
+    }
+    if let Some(key) = emu_key {
+        state.ui.mark_pressed(key, true);
+        state.emu.key_down(key);
+    } else if prev_key.is_some() {
+        state.emu.key_up();
+        state.ui.clear_pressed();
+    }
+
+    let select_now = pressed(SCE_CTRL_SELECT);
+    if select_now && !state.prev_select {
+        state.keyboard_visible = !state.keyboard_visible;
+    }
+    state.prev_select = select_now;
+
+    let start_now = pressed(SCE_CTRL_START);
+    if start_now && !state.prev_start {
+        open_menu(state);
+    }
+    state.prev_start = start_now;
+
+    // Quit: hold START+SELECT together for one second (works even when the
+    // menu is open or a game crashed into a bad state).
+    if pressed(SCE_CTRL_START) && pressed(SCE_CTRL_SELECT) {
+        if let Some(t0) = state.quit_hold_since {
+            if now_us.saturating_sub(t0) > 1_000_000 {
+                unsafe { QUIT_REQUESTED = true };
+                save_progress(state);
+            }
+        } else {
+            state.quit_hold_since = Some(now_us);
+        }
+    } else {
+        state.quit_hold_since = None;
+    }
+
+    // --- Touch keyboard --------------------------------------------------
+    if state.keyboard_visible && !state.menu_open {
+        let mut touch = SceTouchData::default();
+        if touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0 {
+            let tx = touch.report[0].x as u32;
+            let ty = touch.report[0].y as u32;
+            let keys: Vec<TouchKey> = state.ui.keyboard.iter().map(|(k, _)| *k).collect();
+            if let Some(key) = map_touch(&keys, tx, ty) {
+                state.emu.key_down(key);
+                state.ui.mark_pressed(key, true);
+            }
+        } else {
+            state.emu.key_up();
+            state.ui.clear_pressed();
+        }
+    }
+
+    // --- Menu navigation --------------------------------------------------
+    if state.menu_open {
+        handle_menu_input(state, buttons);
+    }
+
+    // --- Emulation --------------------------------------------------------
+    if state.running_game && !state.menu_open {
+        state.emu.run_frame();
+        // Exit-to-menu when the game soft-exits (BRK).
+        if !state.emu.is_running() {
+            state.running_game = false;
+            save_progress(state);
+            state.ui.set_message("Game exited", now_us / 1000);
+        }
+    } else {
+        // Still advance the frame counter for key repeat bookkeeping.
+        state.frames += 1;
+    }
+
+    // --- Audio ------------------------------------------------------------
+    if state.running_game && !state.menu_open {
+        let mut mono = [0f32; 735];
+        state.emu.audio.mix_samples(&mut mono);
+        // Up-mix mono square wave into the stereo ring.
+        let mut stereo = [0f32; 735 * 2];
+        for (i, s) in mono.iter().enumerate() {
+            stereo[i * 2] = *s;
+            stereo[i * 2 + 1] = *s;
+        }
+        state.audio_ring.push_stereo(&stereo);
+    }
+
+    // --- Render -----------------------------------------------------------
+    render(state);
+
+    // --- Present + pacing --------------------------------------------------
+    display_wait_vblank_start();
+    let mut fb = SceDisplayFrameBuf {
+        p_base: state.frame_fb.as_mut_ptr() as *mut _,
+        pitch: SCREEN_WIDTH as u32,
+        pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
+        width: SCREEN_WIDTH as u32,
+        height: SCREEN_HEIGHT as u32,
+        ..Default::default()
+    };
+    let _ = display_set_frame_buf(&fb);
+    let _ = &mut fb;
+
+    // Fallback pacing when vblank is unavailable (dry-run on host etc.):
+    // never sleep on Vita — vblank is the clock.
+    let elapsed = now_micros().saturating_sub(now_us);
+    if elapsed < FRAME_US && std::hint::black_box(false) {
+        delay_micros((FRAME_US - elapsed) as u32);
+    }
+    state.frames += 1;
+    state.last_frame_us = now_us;
+    state.prev_buttons = buttons;
+}
+
+fn open_menu(state: &mut AppState) {
+    state.menu_open = true;
+    state.menu_index = 0;
+    state.file_browser = Some(FileBrowser {
+        cwd: GAMES_DIR.to_string(),
+        entries: Vec::new(),
+        index: 0,
+    });
+    if let Some(fb) = state.file_browser.as_mut() {
+        refresh_browser(fb);
+    }
+}
+
+fn refresh_browser(browser: &mut FileBrowser) {
+    browser.entries.clear();
+    let Ok(read_dir) = fs::read_dir(&browser.cwd) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    let mut games = Vec::new();
+    for entry in read_dir.flatten() {
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_game = !is_dir && name.to_ascii_lowercase().ends_with(".gam");
+        if is_dir || is_game {
+            let list = if is_dir { &mut dirs } else { &mut games };
+            list.push(FileEntry { name, is_dir });
+        }
+    }
+    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+    games.sort_by(|a, b| a.name.cmp(&b.name));
+    browser.entries = dirs;
+    browser.entries.extend(games);
+    browser.index = 0;
+}
+
+fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
+    let mut items = Vec::new();
+    if browser.cwd != GAMES_DIR {
+        items.push(MenuEntry::new(".."));
+    }
+    for e in &browser.entries {
+        let prefix = if e.is_dir { "[D] " } else { "" };
+        items.push(MenuEntry::new(&format!("{prefix}{}", e.name)));
+    }
+    if items.is_empty() {
+        items.push(MenuEntry::new("(no .gam files - see README)"));
+    }
+    items
+}
+
+fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
+    let Some(browser) = state.file_browser.as_ref() else {
+        return;
+    };
+    let items = browser_items(browser);
+    let item_count = items.len();
+
+    let up = buttons & SCE_CTRL_UP != 0;
+    let down = buttons & SCE_CTRL_DOWN != 0;
+    let confirm = buttons & SCE_CTRL_CROSS != 0;
+    let cancel = buttons & SCE_CTRL_CIRCLE != 0;
+    let prev = state.prev_menu_buttons;
+    state.prev_menu_buttons = buttons;
+
+    let nav = |idx: &mut usize, delta: i32, count: usize| {
+        let total = count as i32;
+        let next = (*idx as i32 + delta).rem_euclid(total.max(1));
+        *idx = next as usize;
+    };
+
+    if up && prev & SCE_CTRL_UP == 0 {
+        nav(&mut state.menu_index, -1, item_count);
+    }
+    if down && prev & SCE_CTRL_DOWN == 0 {
+        nav(&mut state.menu_index, 1, item_count);
+    }
+    if confirm && prev & SCE_CTRL_CROSS == 0 {
+        menu_activate(state);
+    }
+    if cancel && prev & SCE_CTRL_CIRCLE == 0 {
+        state.menu_open = false;
+        state.file_browser = None;
+    }
+}
+
+fn menu_activate(state: &mut AppState) {
+    let Some(browser) = state.file_browser.as_ref() else {
+        return;
+    };
+    let offset = usize::from(browser.cwd != GAMES_DIR);
+    let idx = state.menu_index;
+
+    if idx == 0 && offset == 1 {
+        // go up
+        let parent = Path::new(&browser.cwd)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| GAMES_DIR.to_string());
+        let browser = state.file_browser.as_mut().unwrap();
+        browser.cwd = parent;
+        refresh_browser(browser);
+        state.menu_index = 0;
+        return;
+    }
+
+    let entry_idx = idx - offset;
+    let Some(entry) = browser.entries.get(entry_idx) else {
+        return;
+    };
+    let target = format!("{}/{}", browser.cwd, entry.name);
+    if entry.is_dir {
+        let browser = state.file_browser.as_mut().unwrap();
+        browser.cwd = target;
+        refresh_browser(browser);
+        state.menu_index = 0;
+    } else {
+        let path = target.clone();
+        if let Err(e) = load_game(state, &path) {
+            state.ui.set_message(&truncate_ascii(&e, 34), now_micros() / 1000);
+        } else {
+            let _ = try_load_state(state);
+            state.ui.set_message("Loaded!", now_micros() / 1000);
+        }
+    }
+}
+
+fn truncate_ascii(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn render(state: &mut AppState) {
+    let fb = &mut state.frame_fb;
+
+    // Emulator LCD (landscape 96x159 or portrait 159x96) scaled and centered.
+    let mut lcd_buf = vec![0u16; 159 * 96];
+    state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
+    let (lw, lh) = if state.cfg.landscape { (96, 159) } else { (159, 96) };
+
+    let scale = state.cfg.scale.clamp(2, 6) as usize;
+    let dw = lw * scale;
+    let dh = lh * scale;
+    let ox = ((SCREEN_WIDTH as i32 - dw as i32) / 2).max(0) as usize;
+    let oy = ((SCREEN_HEIGHT as i32 - dh as i32) / 2).max(0) as usize;
+
+    // Background
+    let bg = 0xFF1A1A1Au32;
+    fb.iter_mut().for_each(|p| *p = bg);
+
+    // Nearest-neighbour upscale rows.
+    for y in 0..lh.min(SCREEN_HEIGHT / scale) {
+        let src_row = &lcd_buf[y * lw..(y + 1) * lw];
+        let dst_base = (oy + y * scale) * SCREEN_WIDTH + ox;
+        for (x, px) in src_row.iter().enumerate().take(SCREEN_WIDTH / scale) {
+            let r = ((px >> 11) & 0x1F) as u32;
+            let g = ((px >> 6) & 0x1F) as u32;
+            let b = (px & 0x1F) as u32;
+            let pix = (0xFFu32 << 24)
+                | ((b * 255 / 31) << 16)
+                | ((g * 255 / 31) << 8)
+                | (r * 255 / 31);
+            for sy in 0..scale {
+                let row = dst_base + sy * SCREEN_WIDTH;
+                for sx in 0..scale {
+                    if row + x * scale + sx < fb.len() {
+                        fb[row + x * scale + sx] = pix;
+                    }
+                }
+            }
+        }
+    }
+
+    let now_ms = now_micros() / 1000;
+    if state.keyboard_visible && !state.menu_open {
+        state.ui.draw_keyboard(fb);
+    }
+    if state.menu_open {
+        let title = if state.running_game { "BBKEMU - PAUSED" } else { "BBKEMU" };
+        let browser = state.file_browser.as_ref().unwrap();
+        let items = browser_items(browser);
+        state.ui.draw_menu(fb, title, &items, state.menu_index);
+    }
+    state.ui.draw_message(fb, now_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Audio pump thread
+// ---------------------------------------------------------------------------
+
+fn spawn_audio_pump(port: SceUID, ring: &'static AudioRing) {
+    if port < 0 {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(16 * 1024)
+        .spawn(move || {
+            let mut block = vec![0f32; AUDIO_BLOCK_FRAMES * 2];
+            loop {
+                ring.pop_stereo_into(&mut block);
+                if audio_out_output(port, block.as_ptr() as *const _) < 0 {
+                    break; // port closed / fatal
+                }
+            }
+        })
+        .ok();
+}
+
+// ---------------------------------------------------------------------------
+// C ABI for the Vita entry shim
+// ---------------------------------------------------------------------------
+
+static mut APP_STATE: Option<Box<AppState>> = None;
+static mut QUIT_REQUESTED: bool = false;
+
+/// vite: module bootstrap called by the C shim (`main` in main.c).
+#[no_mangle]
+pub extern "C" fn bbkemu_vita_start() -> i32 {
+    unsafe {
+        QUIT_REQUESTED = false;
+        let state = app_new();
+        APP_STATE = Some(state);
+    }
+    0
+}
+
+/// vite: one frame tick, called from the shim's main loop.
+#[no_mangle]
+pub extern "C" fn bbkemu_vita_frame() {
+    unsafe {
+        let Some(state_box) = APP_STATE.as_mut() else { return };
+        let state_ptr: *mut AppState = state_box.as_mut() as *mut AppState;
+        let state = &mut *state_ptr;
+        run_frame(state);
+    }
+}
+
+/// vite: 1 when the frontend asked to quit (Exit held in the main menu).
+#[no_mangle]
+pub extern "C" fn bbkemu_vita_should_quit() -> i32 {
+    unsafe { QUIT_REQUESTED as i32 }
+}
+
+/// vite: flush saves before shutdown.
+#[no_mangle]
+pub extern "C" fn bbkemu_vita_shutdown() {
+    unsafe {
+        if let Some(state) = APP_STATE.as_mut() {
+            save_progress(state);
+        }
+        APP_STATE = None;
+    }
+}
