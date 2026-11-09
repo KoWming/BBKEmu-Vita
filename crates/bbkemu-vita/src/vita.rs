@@ -247,9 +247,9 @@ mod host_stubs {
         unimplemented!("host build")
     }
     pub unsafe fn sceTouchPeek(
-        _port: c_int,
+        _port: c_uint,
         _data: *mut SceTouchData,
-        _count: c_int,
+        _count: c_uint,
     ) -> c_int {
         unimplemented!("host build")
     }
@@ -363,7 +363,7 @@ pub fn touch_set_sampling_state(port: c_int, state: c_int) -> c_int {
 }
 
 pub fn touch_get_touch_info(data: &mut SceTouchData, port: c_int) -> c_int {
-    unsafe { sceTouchPeek(port as c_uint, data as *mut SceTouchData, 1) }
+    unsafe { sceTouchPeek(port as c_uint, data as *mut SceTouchData, 1 as c_uint) }
 }
 
 pub fn audio_out_open_port(

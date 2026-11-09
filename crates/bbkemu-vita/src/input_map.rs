@@ -92,7 +92,7 @@ impl TouchKey {
 pub fn touch_keyboard() -> Vec<TouchKey> {
     let mut keys = Vec::new();
 
-    let mut push_row = |keys: &mut Vec<TouchKey>, y: u8, keys_row: &[BbkKey]| {
+    let push_row = |keys: &mut Vec<TouchKey>, y: u8, keys_row: &[BbkKey]| {
         let n = keys_row.len();
         // 159 px wide, keep 3px margins: usable 153 px
         let w = 153 / n as u8;

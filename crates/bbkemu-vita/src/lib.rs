@@ -107,9 +107,12 @@ pub fn app_new() -> Box<AppState> {
     emu.set_fast_step(true);
     emu.set_cpu_rate(cfg.cpu_rate);
     emu.set_lcd_orientation(if cfg.landscape {
-        bbkemu_core::lcd::LcdOrientation::Landscape
-    } else {
+        // Handheld held sideways: keep the native 159x96 panel (identity).
+        // The core's "Landscape" would rotate it into a tall strip, which
+        // is what we want for the portrait (landscape=false) layout.
         bbkemu_core::lcd::LcdOrientation::Portrait
+    } else {
+        bbkemu_core::lcd::LcdOrientation::Landscape
     });
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
     load_firmware(&mut emu, model);
@@ -131,7 +134,7 @@ pub fn app_new() -> Box<AppState> {
     touch_set_sampling_state(SCE_TOUCH_PORT_FRONT, 1);
 
     let keys = touch_keyboard();
-    let state = Box::new(AppState {
+    let mut state = Box::new(AppState {
         emu,
         ui: Ui::new(&keys),
         cfg,
@@ -153,6 +156,21 @@ pub fn app_new() -> Box<AppState> {
         running_game: false,
         frames: 0,
     });
+
+    // Boot behavior: resume the last game (with its save state), or drop
+    // the user into the game browser so the screen is never just a blank
+    // panel. A fresh install has no games -> menu shows the empty hint.
+    let last = state.cfg.last_game.clone();
+    let mut resumed = false;
+    if !last.is_empty() && std::path::Path::new(&last).exists() {
+        if load_game(&mut state, &last).is_ok() {
+            try_load_state(&mut state);
+            resumed = true;
+        }
+    }
+    if !resumed {
+        open_menu(&mut state);
+    }
     state
 }
 
@@ -526,10 +544,13 @@ fn truncate_ascii(s: &str, max: usize) -> String {
 fn render(state: &mut AppState) {
     let fb = &mut state.frame_fb;
 
-    // Emulator LCD (landscape 96x159 or portrait 159x96) scaled and centered.
+    // Emulator LCD scaled and centered. NOTE on orientation semantics: the
+    // core's "Portrait" output is the native 159x96 panel (identity), and
+    // its "Landscape" rotates that into a 96x159 tall strip. On a handheld
+    // held sideways (landscape=true) we want the panel as-is: 159 wide.
     let mut lcd_buf = vec![0u16; 159 * 96];
     state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
-    let (lw, lh) = if state.cfg.landscape { (96, 159) } else { (159, 96) };
+    let (lw, lh) = if state.cfg.landscape { (159, 96) } else { (96, 159) };
 
     let scale = state.cfg.scale.clamp(2, 6) as usize;
     let dw = lw * scale;
