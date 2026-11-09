@@ -20,7 +20,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
 const KEYBOARD_BG: u32 = rgba(24, 24, 28, 216);
 const KEYBOARD_KEY: u32 = rgba(58, 58, 66, 230);
 const KEYBOARD_KEY_PRESSED: u32 = rgba(210, 210, 120, 255);
-const MENU_BG: u32 = rgba(28, 30, 34, 242);
+pub const MENU_BG: u32 = rgba(28, 30, 34, 242);
 const MENU_BORDER: u32 = rgba(120, 200, 255, 255);
 const MENU_SEL: u32 = rgba(60, 110, 170, 255);
 const TEXT_MAIN: u32 = rgba(235, 235, 235, 255);
@@ -92,11 +92,23 @@ impl Ui {
         draw_text_scaled(fb, origin_x + 6, origin_y + 452, b"SELECT: hide/show keys", TEXT_DIM, 2);
     }
 
-    /// Draw the emulator menu.
+    /// Draw the emulator menu with a scrolling viewport.
+    ///
+    /// A game directory easily holds 100+ entries; a panel sized to the item
+    /// count would be taller than the screen and get pushed off it entirely
+    /// (y goes negative). So the panel is capped to the screen and only a
+    /// window of rows around `selected` is drawn.
     pub fn draw_menu(&self, fb: &mut [u32], title: &str, items: &[MenuEntry], selected: usize) {
-        let width = 640;
-        let item_h = 40;
-        let height = 70 + items.len() as i32 * item_h + 20;
+        let width = 700.min(SCREEN_WIDTH as i32 - 40);
+        let item_h = 34;
+        let header_h = 54;
+        let footer_h = 34;
+        let max_height = SCREEN_HEIGHT as i32 - 40;
+
+        let visible_rows = (((max_height - header_h - footer_h) / item_h).max(1)) as usize;
+        let rows_shown = items.len().min(visible_rows);
+        let height = header_h + rows_shown as i32 * item_h + footer_h;
+
         let x = (SCREEN_WIDTH as i32 - width) / 2;
         let y = (SCREEN_HEIGHT as i32 - height) / 2;
 
@@ -106,20 +118,38 @@ impl Ui {
         }
         fill_rect(fb, x, y, width, height, MENU_BG);
 
-        draw_text_scaled(fb, x + 20, y + 16, title.as_bytes(), ACCENT, 3);
+        draw_text_scaled(fb, x + 20, y + 14, title.as_bytes(), ACCENT, 3);
 
-        for (idx, item) in items.iter().enumerate() {
-            let iy = y + 70 + idx as i32 * item_h;
+        // Scroll window: keep `selected` centred where possible.
+        let first = if items.len() <= visible_rows {
+            0
+        } else {
+            let half = visible_rows / 2;
+            selected.saturating_sub(half).min(items.len() - visible_rows)
+        };
+
+        for (row, idx) in (first..first + rows_shown).enumerate() {
+            let item = &items[idx];
+            let iy = y + header_h + row as i32 * item_h;
             if idx == selected {
-                fill_rect(fb, x + 12, iy - 4, width - 24, item_h - 4, MENU_SEL);
+                fill_rect(fb, x + 12, iy - 2, width - 24, item_h - 2, MENU_SEL);
             }
             let color = if idx == selected { TEXT_MAIN } else { TEXT_DIM };
-            draw_text_scaled(fb, x + 28, iy + 6, item.label.as_bytes(), color, 2);
-            if let Some(value) = &item.value {
-                let vw = value.len() as i32 * 16;
-                draw_text_scaled(fb, x + width - vw - 40, iy + 6, value.as_bytes(), ACCENT, 2);
-            }
+            // Clip labels to the panel width (8px glyph * scale 2 = 16px/char).
+            let max_chars = ((width - 80) / 16).max(1) as usize;
+            let label: String = item.label.chars().take(max_chars).collect();
+            draw_text_scaled(fb, x + 28, iy + 6, label.as_bytes(), color, 2);
         }
+
+        // Scroll position / count indicator on the footer line.
+        // Keep the hint inside the panel: 8px glyphs at scale 2 = 16px/char,
+        // so cap the text length to the usable width.
+        let hint = "UP/DOWN  X:open  O:close";
+        let pos = format!("{}/{}", selected + 1, items.len());
+        let max_chars = ((width - 60) / 16).max(8) as usize;
+        let footer = format!("{pos}  {hint}");
+        let footer: String = footer.chars().take(max_chars).collect();
+        draw_text_scaled(fb, x + 20, y + height - 26, footer.as_bytes(), TEXT_DIM, 2);
     }
 
     /// Draw the transient status message at the top of the screen.
@@ -216,3 +246,57 @@ pub fn is_ascii_drawable(text: &str) -> bool {
 
 /// Unused today, kept for parity with FONT_DATA size checks in tests.
 pub const FONT_GLYPH_COUNT: usize = FONT_DATA.len();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_map::touch_keyboard;
+
+    fn fb() -> Vec<u32> {
+        vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT]
+    }
+
+    /// Long game lists used to produce a panel taller than the screen, which
+    /// centred it at a negative y and drew it entirely off-screen.
+    #[test]
+    fn menu_stays_on_screen_with_many_items() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let items: Vec<MenuEntry> = (0..152).map(|i| MenuEntry::new(&format!("Game {i:02}"))).collect();
+
+        for selected in [0usize, 75, 151] {
+            let mut buffer = fb();
+            ui.draw_menu(&mut buffer, "BBKEMU", &items, selected);
+            let painted = buffer.iter().filter(|p| **p != 0).count();
+            assert!(
+                painted > 100_000,
+                "menu with 152 items painted only {painted} px (selected={selected}) - off-screen?"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_row_is_visible_for_any_index() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let items: Vec<MenuEntry> = (0..200).map(|i| MenuEntry::new(&format!("G{i}"))).collect();
+        for selected in [0usize, 1, 50, 199] {
+            let mut buffer = fb();
+            ui.draw_menu(&mut buffer, "T", &items, selected);
+            // The selection highlight colour must appear somewhere on screen.
+            assert!(
+                buffer.iter().any(|p| *p == MENU_SEL),
+                "selection highlight missing for selected={selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_item_list_still_draws_panel() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let mut buffer = fb();
+        ui.draw_menu(&mut buffer, "BBKEMU", &[], 0);
+        assert!(buffer.iter().any(|p| *p != 0), "empty menu drew nothing");
+    }
+}

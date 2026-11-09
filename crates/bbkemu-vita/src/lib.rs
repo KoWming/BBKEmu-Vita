@@ -31,10 +31,14 @@ use bbkemu_core::save::SaveState;
 use config::Config;
 use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
 use ui::{MenuEntry, Ui};
+use ui as ui_helpers;
 use vita::*;
 
 /// Frame pacing: vblank lock when available, 16667 us fallback.
 const FRAME_US: u64 = 16_667;
+/// Shown as a boot banner for the first seconds so a stale install (old
+/// eboot.bin left by the installer) is immediately obvious on screen.
+const BUILD_TAG: &str = "BBKEMU V0.13";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -563,56 +567,33 @@ fn truncate_ascii(s: &str, max: usize) -> String {
 fn render(state: &mut AppState) {
     let fb = &mut state.frame_fb;
 
-    // Emulator LCD scaled and centered. NOTE on orientation semantics: the
-    // core's "Portrait" output is the native 159x96 panel (identity), and
-    // its "Landscape" rotates that into a 96x159 tall strip. On a handheld
-    // held sideways (landscape=true) we want the panel as-is: 159 wide.
+    // Emulator LCD scaled and centered.
     let mut lcd_buf = vec![0u16; 159 * 96];
     state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
-    let (lw, lh) = if state.cfg.landscape { (159, 96) } else { (96, 159) };
-
-    let scale = state.cfg.scale.clamp(2, 6) as usize;
-    let dw = lw * scale;
-    let dh = lh * scale;
-    let ox = ((SCREEN_WIDTH as i32 - dw as i32) / 2).max(0) as usize;
-    let oy = ((SCREEN_HEIGHT as i32 - dh as i32) / 2).max(0) as usize;
-
-    // Background
-    let bg = 0xFF1A1A1Au32;
-    fb.iter_mut().for_each(|p| *p = bg);
-
-    // Nearest-neighbour upscale rows.
-    for y in 0..lh.min(SCREEN_HEIGHT / scale) {
-        let src_row = &lcd_buf[y * lw..(y + 1) * lw];
-        let dst_base = (oy + y * scale) * SCREEN_WIDTH + ox;
-        for (x, px) in src_row.iter().enumerate().take(SCREEN_WIDTH / scale) {
-            let r = ((px >> 11) & 0x1F) as u32;
-            let g = ((px >> 6) & 0x1F) as u32;
-            let b = (px & 0x1F) as u32;
-            let pix = (0xFFu32 << 24)
-                | ((b * 255 / 31) << 16)
-                | ((g * 255 / 31) << 8)
-                | (r * 255 / 31);
-            for sy in 0..scale {
-                let row = dst_base + sy * SCREEN_WIDTH;
-                for sx in 0..scale {
-                    if row + x * scale + sx < fb.len() {
-                        fb[row + x * scale + sx] = pix;
-                    }
-                }
-            }
-        }
-    }
+    blit_lcd(fb, &lcd_buf, state.cfg.landscape, state.cfg.scale as u8);
 
     let now_ms = now_micros() / 1000;
     if state.keyboard_visible && !state.menu_open {
         state.ui.draw_keyboard(fb);
     }
     if state.menu_open {
+        // Opaque backdrop: the menu must never be mistaken for a blank LCD.
+        ui_helpers::fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui_helpers::MENU_BG);
         let title = if state.running_game { "BBKEMU - PAUSED" } else { "BBKEMU" };
-        let browser = state.file_browser.as_ref().unwrap();
-        let items = browser_items(browser);
-        state.ui.draw_menu(fb, title, &items, state.menu_index);
+        match state.file_browser.as_ref() {
+            Some(browser) => {
+                let items = browser_items(browser);
+                state.ui.draw_menu(fb, title, &items, state.menu_index);
+            }
+            None => state.ui.draw_menu(fb, title, &[], 0),
+        }
+    }
+    // Boot banner: proves which build is running and gives the user a hint
+    // about the controls (the emulator has no on-screen chrome otherwise).
+    if now_ms < 6000 {
+        let msg = format!("{BUILD_TAG}  START: menu  SELECT: keys");
+        ui_helpers::fill_rect(fb, 8, 8, 10 + msg.len() as i32 * 16, 34, 0xFF000000);
+        ui_helpers::draw_text_scaled(fb, 18, 16, msg.as_bytes(), 0xFFFFC857, 2);
     }
     state.ui.draw_message(fb, now_ms);
 }
@@ -682,5 +663,141 @@ pub extern "C" fn bbkemu_vita_shutdown() {
             save_progress(state);
         }
         APP_STATE = None;
+    }
+}
+
+/// On-screen LCD dimensions for the chosen layout.
+///
+/// The core's `Portrait` output is the native 159x96 panel (identity) and its
+/// `Landscape` rotates that into a 96x159 tall strip. A handheld held sideways
+/// wants the native panel, so `landscape == true` keeps 159x96 and disables the
+/// core rotation; portrait layout uses the rotated strip.
+fn lcd_dims(landscape: bool) -> (usize, usize) {
+    if landscape {
+        (159, 96)
+    } else {
+        (96, 159)
+    }
+}
+
+/// Largest integer upscale that still fits the 960x544 panel.
+fn max_scale(landscape: bool) -> usize {
+    let (w, h) = lcd_dims(landscape);
+    (crate::vita::SCREEN_WIDTH / w).min(crate::vita::SCREEN_HEIGHT / h).max(1)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::lcd_dims;
+
+    #[test]
+    fn landscape_uses_native_panel() {
+        assert_eq!(lcd_dims(true), (159, 96));
+    }
+
+    #[test]
+    fn portrait_uses_rotated_strip() {
+        assert_eq!(lcd_dims(false), (96, 159));
+    }
+
+    #[test]
+    fn max_scale_keeps_the_picture_inside_the_screen() {
+        for landscape in [true, false] {
+            let (w, h) = lcd_dims(landscape);
+            let s = super::max_scale(landscape);
+            assert!(s >= 1, "scale must be at least 1");
+            assert!(w * s <= crate::vita::SCREEN_WIDTH, "width overflows at {s}x");
+            assert!(h * s <= crate::vita::SCREEN_HEIGHT, "height overflows at {s}x");
+        }
+    }
+
+    #[test]
+    fn landscape_allows_a_larger_scale_than_portrait() {
+        assert!(super::max_scale(true) > super::max_scale(false));
+    }
+}
+
+/// Blit the emulated 159x96 LCD into the 960x544 display buffer.
+///
+/// Split out of `render()` so it can be exercised (and previewed) on the
+/// host without any Vita hardware. `Orientation` note: the core's `Portrait`
+/// output is the native 159x96 panel (identity) and its `Landscape` rotates
+/// that into a 96x159 tall strip; a handheld held sideways wants the native
+/// panel, so `landscape == true` keeps 159x96.
+pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
+    let (lw, lh) = lcd_dims(landscape);
+    let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
+
+    fb.iter_mut().for_each(|p| *p = 0xFF1A1A1A);
+
+    let dw = lw * scale;
+    let dh = lh * scale;
+    let ox = ((SCREEN_WIDTH as i32 - dw as i32) / 2).max(0) as usize;
+    let oy = ((SCREEN_HEIGHT as i32 - dh as i32) / 2).max(0) as usize;
+
+    for y in 0..lh {
+        let src_row = &lcd[y * lw..(y + 1) * lw];
+        let dst_base = (oy + y * scale) * SCREEN_WIDTH + ox;
+        for (x, px) in src_row.iter().enumerate() {
+            let r = ((px >> 11) & 0x1F) as u32;
+            let g = ((px >> 6) & 0x1F) as u32;
+            let b = (px & 0x1F) as u32;
+            let pix = (0xFFu32 << 24)
+                | ((b * 255 / 31) << 16)
+                | ((g * 255 / 31) << 8)
+                | (r * 255 / 31);
+            for sy in 0..scale {
+                let row = dst_base + sy * SCREEN_WIDTH;
+                for sx in 0..scale {
+                    if row + x * scale + sx < fb.len() {
+                        fb[row + x * scale + sx] = pix;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::input_map::touch_keyboard;
+    use crate::ui::{MenuEntry, Ui};
+
+    /// Composes the real boot screen (menu over the LCD panel) and writes a
+    /// PPM so the layout can be inspected without a Vita. Run with:
+    ///   BBKEMU_PREVIEW=/tmp/menu.ppm cargo test -p bbkemu-vita --release \
+    ///       preview -- --ignored --nocapture
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
+    fn preview_menu_screen() {
+        let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
+            return;
+        };
+
+        let mut emu = Emulator::new(&MODEL_4980);
+        emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::GREY);
+        let mut lcd = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut lcd, false);
+
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 5);
+
+        let ui = Ui::new(&touch_keyboard());
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
+        let items: Vec<MenuEntry> = (0..152)
+            .map(|i| MenuEntry::new(&format!("Game {i:02} .gam")))
+            .collect();
+        ui.draw_menu(&mut fb, "BBKEMU", &items, 3);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
+        for px in &fb {
+            out.push((*px & 0xFF) as u8);
+            out.push(((*px >> 8) & 0xFF) as u8);
+            out.push(((*px >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(&path, out).unwrap();
+        println!("wrote {path}");
     }
 }
