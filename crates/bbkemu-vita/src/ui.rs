@@ -23,7 +23,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
 const KEYBOARD_BG: u32 = rgba(24, 24, 28, 216);
 const KEYBOARD_KEY: u32 = rgba(58, 58, 66, 230);
 const KEYBOARD_KEY_PRESSED: u32 = rgba(210, 210, 120, 255);
-pub const MENU_BG: u32 = rgba(28, 30, 34, 242);
+pub const MENU_BG: u32 = rgba(28, 30, 34, 255);
 const MENU_BORDER: u32 = rgba(120, 200, 255, 255);
 const MENU_SEL: u32 = rgba(60, 110, 170, 255);
 const TEXT_MAIN: u32 = rgba(235, 235, 235, 255);
@@ -495,5 +495,22 @@ mod tests {
         ui.draw_settings(&mut buffer, "SETTINGS", &rows, 1, "UP/DOWN  X:change  O:back");
         assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selection highlight");
         assert!(buffer.iter().any(|p| *p == ACCENT), "no accent value text");
+    }
+
+    /// The menu backdrop must be fully opaque: whatever was painted before
+    /// (in particular a game frame) may not survive underneath, otherwise a
+    /// changing LCD image would show through as flicker.
+    #[test]
+    fn menu_backdrop_is_opaque() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let items: Vec<MenuEntry> = (0..12).map(|i| MenuEntry::new(&format!("game{i}.gam"))).collect();
+        let mut white = vec![0xFFFFFFFFu32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut black = vec![0xFF000000u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        for fb in [&mut white, &mut black] {
+            fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, MENU_BG);
+            ui.draw_menu(fb, "BBKEMU", &items, 3, "hint");
+        }
+        assert_eq!(white, black, "menu pixels depend on the previous frame");
     }
 }

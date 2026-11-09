@@ -40,7 +40,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.17";
+const BUILD_TAG: &str = "BBKEMU V0.18";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -405,7 +405,15 @@ pub fn run_frame(state: &mut AppState) {
     diag_mark("present");
 
     // --- Present + pacing --------------------------------------------------
-    display_wait_vblank_start();
+    // Order matters. sceDisplaySetFrameBuf(NEXTFRAME) installs the buffer at
+    // the *next* vblank, so the sequence has to be
+    //     paint -> hand over -> wait for the hand-over -> flip
+    // Waiting before handing over (what this used to do) makes the display
+    // latch the buffer one vblank late, which leaves the painter drawing into
+    // the buffer that is currently being scanned out: the LCD then shimmers
+    // exactly as reported. Painting, presenting and only then flipping keeps
+    // the write target off-screen in both semantics (NEXTFRAME on hardware,
+    // immediate switch on emulators).
     let mut fb = SceDisplayFrameBuf {
         p_base: state.frame_fb.as_mut_ptr() as *mut _,
         pitch: SCREEN_WIDTH as u32,
@@ -415,8 +423,8 @@ pub fn run_frame(state: &mut AppState) {
         ..Default::default()
     };
     let _ = display_set_frame_buf(&fb);
-    let _ = &mut fb;
-    // The presented buffer must not be the one we draw into next frame.
+    display_wait_vblank_start();
+    // Now this buffer is on screen; the other one is free to paint into.
     std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
 
     // Frame limiter. On hardware `sceDisplayWaitVblankStart` already paces the
@@ -591,38 +599,24 @@ fn truncate_ascii(s: &str, max: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn render(state: &mut AppState) {
-    let fb = &mut state.frame_fb;
-
-    // Emulator LCD scaled and centered.
-    let mut lcd_buf = vec![0u16; 159 * 96];
-    state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
-    blit_lcd(fb, &lcd_buf, state.cfg.landscape, state.cfg.scale as u8);
-
     let now_ms = now_micros() / 1000;
-    if state.keyboard_visible && !state.menu_open {
-        state.ui.draw_keyboard(fb);
-    }
+
     if state.menu_open {
-        // Opaque backdrop: the menu must never be mistaken for a blank LCD.
-        ui_helpers::fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui_helpers::MENU_BG);
-        match state.menu_page {
-            MenuPage::Games => {
-                let title = if state.running_game { "BBKEMU - PAUSED" } else { "BBKEMU" };
-                let items = match state.file_browser.as_ref() {
-                    Some(browser) => browser_items(browser),
-                    None => Vec::new(),
-                };
-                let hint = format!("X:open  O:close  \u{25B3}:set  {:.0}fps", state.fps);
-                state.ui.draw_menu(fb, title, &items, state.menu_index, &hint);
-            }
-            MenuPage::Settings => {
-                let rows = settings_rows(&state.cfg, state.running_game);
-                let hint = "UP/DOWN  LEFT/RIGHT  X:change  O:back";
-                let selected = state.settings_index.min(rows.len().saturating_sub(1));
-                state.ui.draw_settings(fb, "SETTINGS", &rows, selected, hint);
-            }
+        // The menu owns the whole screen: no LCD decode, no blit, no ghosting
+        // update. Skipping the LCD means nothing behind the panel can change
+        // from one frame to the next, so the menu has no source of flicker.
+        compose_menu(state);
+    } else {
+        let fb = &mut state.frame_fb;
+        let mut lcd_buf = vec![0u16; 159 * 96];
+        state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
+        blit_lcd(fb, &lcd_buf, state.cfg.landscape, state.cfg.scale as u8);
+        if state.keyboard_visible {
+            state.ui.draw_keyboard(fb);
         }
     }
+
+    let fb = &mut state.frame_fb;
     // Boot banner: proves which build is running and gives the user a hint
     // about the controls (the emulator has no on-screen chrome otherwise).
     if now_ms < 6000 {
@@ -631,6 +625,42 @@ fn render(state: &mut AppState) {
         ui_helpers::draw_text_scaled(fb, 18, 16, msg.as_bytes(), 0xFFFFC857, 2);
     }
     state.ui.draw_message(fb, now_ms);
+}
+
+/// Paint the menu over an opaque backdrop. Kept apart from [`render`] so the
+/// menu path provably never touches the emulated LCD.
+fn compose_menu(state: &mut AppState) {
+    let fb: &mut [u32] = &mut state.frame_fb;
+    ui_helpers::fill_rect(
+        fb,
+        0,
+        0,
+        SCREEN_WIDTH as i32,
+        SCREEN_HEIGHT as i32,
+        ui_helpers::MENU_BG,
+    );
+    match state.menu_page {
+        MenuPage::Games => {
+            let title = if state.running_game {
+                "BBKEMU - PAUSED"
+            } else {
+                "BBKEMU"
+            };
+            let items = match state.file_browser.as_ref() {
+                Some(browser) => browser_items(browser),
+                None => Vec::new(),
+            };
+            let hint = format!("X:open  O:close  \u{25B3}:set  {:.0}fps", state.fps);
+            let index = state.menu_index;
+            state.ui.draw_menu(fb, title, &items, index, &hint);
+        }
+        MenuPage::Settings => {
+            let rows = settings_rows(&state.cfg, state.running_game);
+            let selected = state.settings_index.min(rows.len().saturating_sub(1));
+            let hint = "UP/DOWN  LEFT/RIGHT  X:change  O:back";
+            state.ui.draw_settings(fb, "SETTINGS", &rows, selected, hint);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
