@@ -440,9 +440,28 @@ fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
     if browser.cwd != GAMES_DIR {
         items.push(MenuEntry::new(".."));
     }
-    for e in &browser.entries {
+    for (idx, e) in browser.entries.iter().enumerate() {
+        // The 8x8 BIOS font is ASCII-only: CJK filenames would collapse to
+        // placeholder boxes. Prefix with a stable two-digit slot so games
+        // stay identifiable and selectable by position.
+        let name = if e.name.is_ascii() {
+            e.name.clone()
+        } else {
+            // Keep any ASCII tail (e.g. "(1).gam") after the CJK part.
+            let ascii_tail: String = e
+                .name
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect();
+            let tail = if ascii_tail.is_empty() {
+                String::new()
+            } else {
+                format!(" {ascii_tail}")
+            };
+            format!("Game {:02}{}", idx + 1, tail)
+        };
         let prefix = if e.is_dir { "[D] " } else { "" };
-        items.push(MenuEntry::new(&format!("{prefix}{}", e.name)));
+        items.push(MenuEntry::new(&format!("{prefix}{name}")));
     }
     if items.is_empty() {
         items.push(MenuEntry::new("(no .gam files - see README)"));

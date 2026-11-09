@@ -184,19 +184,18 @@ pub fn draw_text_scaled(fb: &mut [u32], x: i32, y: i32, text: &[u8], color: u32,
     let mut cursor = x;
     for &ch in text {
         if !(0x20..=0x7E).contains(&ch) {
-            ch_fallback();
-            cursor += 8 * scale as i32;
+            // Non-ASCII (e.g. CJK filenames) has no glyph in the 8x8 font:
+            // draw a small placeholder box so the column count stays true.
+            let s = scale as i32;
+            fill_rect(fb, cursor, y + 2 * s, 6 * s, s, color);
+            fill_rect(fb, cursor, y + 5 * s, 6 * s, s, color);
+            cursor += 8 * s;
             continue;
         }
         let glyph = get_font_bitmap(ch);
         draw_glyph(fb, cursor, y, &glyph, color, scale);
         cursor += 8 * scale as i32;
     }
-}
-
-fn ch_fallback() {
-    // Unknown characters render as blank; FONT_DATA has no glyphs beyond
-    // ASCII. Kept as a function so call sites stay branch-free to read.
 }
 
 fn draw_glyph(fb: &mut [u32], x: i32, y: i32, glyph: &[u8; 8], color: u32, scale: u32) {

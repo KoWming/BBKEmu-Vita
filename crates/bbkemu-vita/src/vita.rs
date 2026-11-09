@@ -164,7 +164,7 @@ pub struct SceTouchReport {
 
 pub const SCE_AUDIO_SAMPLE_ALIGN: SceInt32 = 64;
 pub const SCE_AUDIO_MAX_VOLUME: u8 = 100;
-pub const SCE_AUDIO_OUT_PORT_TYPE_BGM: c_int = 0;
+pub const SCE_AUDIO_OUT_PORT_TYPE_BGM: c_int = 1;
 pub const SCE_AUDIO_OUT_MODE_MONO: c_int = 1;
 
 #[repr(C)]
