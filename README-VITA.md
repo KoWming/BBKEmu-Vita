@@ -63,11 +63,41 @@ ux0:/data/bbkemu/
 | 方向键 | 上下左右 |
 | L / R | PgUp / PgDn |
 | SELECT | 开关触屏虚拟键盘 |
-| START | 菜单（游戏列表/设置） |
+| START | 菜单（游戏列表 ⇄ 设置页） |
 | START+SELECT 同按 1 秒 | 保存并退出 |
 | 前触屏 | 虚拟键盘（60 键全布局，键盘可见时） |
 
-菜单内：方向键导航，×确认，○返回。
+菜单内：方向键导航，×确认，○返回，**△ 打开设置页**。
+
+### 设置页（v0.17 起）
+
+游戏列表里按 △ 进入，改动即时生效并写回 `ux0:/data/bbkemu/config.txt`：
+
+| 项 | 取值 |
+|---|---|
+| Scale | 2x–5x（上限随横竖屏自动夹紧） |
+| Theme | grey / green / blue / yellow |
+| Ghosting | on / off（LCD 残影，关掉可减少画面"发虚"） |
+| Screen | landscape（159×96 横向铺满）/ portrait（旋转 90°） |
+| CPU speed | 0.5x / 0.75x / 1x / 1.5x / 2x（相对 4 MHz） |
+| Keyboard on boot | 开机自动显示虚拟键盘 |
+| Restart game | 重新载入当前游戏 |
+| Back | 回到游戏列表 |
+
+操作：上下选项，左右改值（× 也可正向改值），○ 返回列表。
+
+上游桌面版 `bbkemu` **没有图形设置界面**，只有 CLI 参数
+（`--scale` `--model` `--cpu-rate` `--fullscreen` `--cheat` `--screenshot`
+`--frames` 等）；上面的设置页是 Vita 前端独有的。
+
+### 中文名与字库
+
+游戏名按文件名原样显示（如 `白中传奇.gam`），不再退化成 `Game 03`。
+字模在构建期由 `scripts/gen-cjk-font.py` 从 Droid Sans Fallback 生成：
+GB2312 一级字（3755 字）+ 全部分发包内出现的字符 + 按钮符号，
+16×16 位图，`assets/cjk16.bin` 120 KB + 查找表，已打进 eboot，运行时零依赖。
+
+重新生成（宿主需 `python3` + `Pillow` + 该字体）：`python3 scripts/gen-cjk-font.py`
 
 ## host 侧验证（无真机也能测）
 
@@ -88,7 +118,9 @@ crates/bbkemu-vita/
 │   ├── lib.rs       主循环/菜单/存档/音频泵（C ABI: start/frame/should_quit/shutdown）
 │   ├── vita.rs      VitaSDK FFI + host stub（host 编译零依赖）
 │   ├── input_map.rs 实体键映射 + 触屏 60 键虚拟键盘布局
-│   ├── ui.rs        2D 叠加层（键盘/菜单/toast，复用 core 8x8 字库）
+│   ├── ui.rs        2D 叠加层（键盘/菜单/设置页/toast，8x8 ASCII + 16x16 CJK）
+│   ├── cjk_font.rs  嵌入式 16×16 中文字库查询/绘制
+│   ├── cjk_data.rs  自动生成的字库索引（勿手改）
 │   └── config.rs    配置持久化
 └── vita/            main.c shim + Makefile（链接+VPK 打包）
 ```

@@ -1,11 +1,14 @@
 //! Software rasterized UI overlay drawn directly into the 960x544 ABGR
 //! framebuffer: touch keyboard, on-screen messages, emulator menu.
 //!
-//! Uses the built-in 8x8 ASCII font from bbkemu-core::font_data; no
-//! external font/text libraries are required.
+//! Text uses the 8x8 ASCII font from `bbkemu-core::font_data` plus the
+//! embedded 16x16 CJK bitmap font (see [`crate::cjk_font`]), so game names
+//! such as `白中传奇.gam` render verbatim; no external font library is needed.
 
 use bbkemu_core::font_data::{get_font_bitmap, FONT_DATA};
 use bbkemu_core::input::BbkKey;
+
+use crate::cjk_font;
 
 use crate::input_map::TouchKey;
 use crate::vita::SCREEN_HEIGHT;
@@ -98,7 +101,14 @@ impl Ui {
     /// count would be taller than the screen and get pushed off it entirely
     /// (y goes negative). So the panel is capped to the screen and only a
     /// window of rows around `selected` is drawn.
-    pub fn draw_menu(&self, fb: &mut [u32], title: &str, items: &[MenuEntry], selected: usize) {
+    pub fn draw_menu(
+        &self,
+        fb: &mut [u32],
+        title: &str,
+        items: &[MenuEntry],
+        selected: usize,
+        hint: &str,
+    ) {
         let width = 700.min(SCREEN_WIDTH as i32 - 40);
         let item_h = 34;
         let header_h = 54;
@@ -112,13 +122,7 @@ impl Ui {
         let x = (SCREEN_WIDTH as i32 - width) / 2;
         let y = (SCREEN_HEIGHT as i32 - height) / 2;
 
-        // Border + background
-        for i in 0..4 {
-            fill_rect(fb, x - i, y - i, width + 2 * i, height + 2 * i, MENU_BORDER);
-        }
-        fill_rect(fb, x, y, width, height, MENU_BG);
-
-        draw_text_scaled(fb, x + 20, y + 14, title.as_bytes(), ACCENT, 3);
+        self.draw_panel(fb, x, y, width, height, title);
 
         // Scroll window: keep `selected` centred where possible.
         let first = if items.len() <= visible_rows {
@@ -135,21 +139,75 @@ impl Ui {
                 fill_rect(fb, x + 12, iy - 2, width - 24, item_h - 2, MENU_SEL);
             }
             let color = if idx == selected { TEXT_MAIN } else { TEXT_DIM };
-            // Clip labels to the panel width (8px glyph * scale 2 = 16px/char).
-            let max_chars = ((width - 80) / 16).max(1) as usize;
-            let label: String = item.label.chars().take(max_chars).collect();
-            draw_text_scaled(fb, x + 28, iy + 6, label.as_bytes(), color, 2);
+            let label = clip_text(&item.label, width - 80, 2);
+            draw_text(fb, x + 28, iy + 8, label, color, 2);
+            if let Some(value) = item.value.as_deref() {
+                let clipped = clip_text(value, 200, 2);
+                let vx = x + width - 28 - text_width(clipped, 2);
+                draw_text(fb, vx, iy + 8, clipped, color, 2);
+            }
         }
 
         // Scroll position / count indicator on the footer line.
-        // Keep the hint inside the panel: 8px glyphs at scale 2 = 16px/char,
-        // so cap the text length to the usable width.
-        let hint = "UP/DOWN  X:open  O:close";
         let pos = format!("{}/{}", selected + 1, items.len());
-        let max_chars = ((width - 60) / 16).max(8) as usize;
         let footer = format!("{pos}  {hint}");
-        let footer: String = footer.chars().take(max_chars).collect();
-        draw_text_scaled(fb, x + 20, y + height - 26, footer.as_bytes(), TEXT_DIM, 2);
+        let footer = clip_text(&footer, width - 40, 2);
+        draw_text(fb, x + 20, y + height - 26, footer, TEXT_DIM, 2);
+    }
+
+    /// Settings page: label on the left, current value right aligned.
+    pub fn draw_settings(
+        &self,
+        fb: &mut [u32],
+        title: &str,
+        rows: &[(String, String)],
+        selected: usize,
+        hint: &str,
+    ) {
+        let width = 700.min(SCREEN_WIDTH as i32 - 40);
+        let item_h = 34;
+        let header_h = 54;
+        let footer_h = 34;
+        let max_height = SCREEN_HEIGHT as i32 - 40;
+        let visible_rows = (((max_height - header_h - footer_h) / item_h).max(1)) as usize;
+        let rows_shown = rows.len().min(visible_rows);
+        let height = header_h + rows_shown as i32 * item_h + footer_h;
+        let x = (SCREEN_WIDTH as i32 - width) / 2;
+        let y = (SCREEN_HEIGHT as i32 - height) / 2;
+
+        self.draw_panel(fb, x, y, width, height, title);
+
+        let first = if rows.len() <= visible_rows {
+            0
+        } else {
+            let half = visible_rows / 2;
+            selected.saturating_sub(half).min(rows.len() - visible_rows)
+        };
+        for (row, idx) in (first..first + rows_shown).enumerate() {
+            let (label, value) = &rows[idx];
+            let iy = y + header_h + row as i32 * item_h;
+            if idx == selected {
+                fill_rect(fb, x + 12, iy - 2, width - 24, item_h - 2, MENU_SEL);
+            }
+            let color = if idx == selected { TEXT_MAIN } else { TEXT_DIM };
+            let label = clip_text(label, width / 2, 2);
+            draw_text(fb, x + 28, iy + 8, label, color, 2);
+            if !value.is_empty() {
+                let value_clipped = clip_text(value, width / 2 - 60, 2);
+                let vx = x + width - 28 - text_width(value_clipped, 2);
+                draw_text(fb, vx, iy + 8, value_clipped, ACCENT, 2);
+            }
+        }
+        draw_text(fb, x + 20, y + height - 26, clip_text(hint, width - 40, 2), TEXT_DIM, 2);
+    }
+
+    /// Border + opaque background + title, shared by both panels.
+    fn draw_panel(&self, fb: &mut [u32], x: i32, y: i32, width: i32, height: i32, title: &str) {
+        for i in 0..4 {
+            fill_rect(fb, x - i, y - i, width + 2 * i, height + 2 * i, MENU_BORDER);
+        }
+        fill_rect(fb, x, y, width, height, MENU_BG);
+        draw_text(fb, x + 20, y + 14, clip_text(title, width - 40, 3), ACCENT, 3);
     }
 
     /// Draw the transient status message at the top of the screen.
@@ -209,22 +267,110 @@ pub fn fill_rect(fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, color: u32) {
     }
 }
 
-/// Draw 8x8 glyphs (FONT_DATA covers ASCII 0x20..=0x7E) at 1x or 2x/3x.
-pub fn draw_text_scaled(fb: &mut [u32], x: i32, y: i32, text: &[u8], color: u32, scale: u32) {
+/// CJK bitmaps are 16x16; at `scale` 2 an ASCII glyph is 16px tall, so CJK
+/// halves the scale to keep both scripts the same height on a menu row.
+#[inline]
+fn cjk_scale(scale: u32) -> u32 {
+    (scale / 2).max(1)
+}
+
+/// Horizontal advance of `c` in pixels.
+#[inline]
+pub fn advance(c: char, scale: u32) -> i32 {
+    if c.is_ascii() {
+        8 * scale as i32
+    } else {
+        cjk_font::WIDTH as i32 * cjk_scale(scale) as i32
+    }
+}
+
+/// Rendered width of `text` in pixels.
+pub fn text_width(text: &str, scale: u32) -> i32 {
+    text.chars().map(|c| advance(c, scale)).sum()
+}
+
+/// Longest prefix of `text` that fits in `max_px` pixels.
+pub fn clip_text(text: &str, max_px: i32, scale: u32) -> &str {
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        let a = advance(c, scale);
+        if used + a > max_px {
+            return &text[..i];
+        }
+        used += a;
+    }
+    text
+}
+
+/// Draw mixed ASCII/CJK text at 1x..3x. Returns the x cursor after the run.
+///
+/// ASCII uses the 8x8 core font at `scale`; every other character uses the
+/// embedded 16x16 CJK bitmap at `scale / 2` so both are the same height.
+/// Characters with no glyph fall back to a small box, keeping the advance
+/// predictable for column alignment.
+pub fn draw_text(fb: &mut [u32], x: i32, y: i32, text: &str, color: u32, scale: u32) -> i32 {
     let mut cursor = x;
-    for &ch in text {
-        if !(0x20..=0x7E).contains(&ch) {
-            // Non-ASCII (e.g. CJK filenames) has no glyph in the 8x8 font:
-            // draw a small placeholder box so the column count stays true.
-            let s = scale as i32;
-            fill_rect(fb, cursor, y + 2 * s, 6 * s, s, color);
-            fill_rect(fb, cursor, y + 5 * s, 6 * s, s, color);
-            cursor += 8 * s;
+    for c in text.chars() {
+        if c.is_ascii() {
+            if (0x20..=0x7E).contains(&(c as u32)) {
+                let glyph = get_font_bitmap(c as u8);
+                draw_glyph(fb, cursor, y, &glyph, color, scale);
+            }
+            cursor += 8 * scale as i32;
             continue;
         }
-        let glyph = get_font_bitmap(ch);
-        draw_glyph(fb, cursor, y, &glyph, color, scale);
-        cursor += 8 * scale as i32;
+        match cjk_font::glyph(c) {
+            Some(bits) => draw_cjk_glyph(fb, cursor, y, bits, color, cjk_scale(scale)),
+            None => {
+                let s = cjk_scale(scale) as i32;
+                fill_rect(fb, cursor, y + 4 * s, 12 * s, s, color);
+                fill_rect(fb, cursor, y + 11 * s, 12 * s, s, color);
+            }
+        }
+        cursor += cjk_font::WIDTH as i32 * cjk_scale(scale) as i32;
+    }
+    cursor
+}
+
+/// Convenience wrapper for call sites that already hold ASCII bytes.
+pub fn draw_text_scaled(fb: &mut [u32], x: i32, y: i32, text: &[u8], color: u32, scale: u32) {
+    let text = String::from_utf8_lossy(text);
+    draw_text(fb, x, y, &text, color, scale);
+}
+
+fn draw_cjk_glyph(fb: &mut [u32], x: i32, y: i32, bits: &[u8], color: u32, scale: u32) {
+    let s = scale as i32;
+    let w = cjk_font::WIDTH;
+    for row in 0..cjk_font::HEIGHT {
+        let hi = bits[row * 2] as u16;
+        let lo = bits[row * 2 + 1] as u16;
+        let line = (hi << 8) | lo;
+        if line == 0 {
+            continue;
+        }
+        for col in 0..w {
+            if line & (0x8000 >> col) == 0 {
+                continue;
+            }
+            let px = x + col as i32 * s;
+            let py = y + row as i32 * s;
+            if s == 1 {
+                put_pixel(fb, px, py, color);
+            } else {
+                fill_rect(fb, px, py, s, s, color);
+            }
+        }
+    }
+}
+
+#[inline]
+fn put_pixel(fb: &mut [u32], x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= SCREEN_WIDTH as i32 || y >= SCREEN_HEIGHT as i32 {
+        return;
+    }
+    let idx = y as usize * SCREEN_WIDTH + x as usize;
+    if let Some(p) = fb.get_mut(idx) {
+        *p = color;
     }
 }
 
@@ -252,6 +398,8 @@ mod tests {
     use super::*;
     use crate::input_map::touch_keyboard;
 
+    const HINT: &str = "UP/DOWN  X:open  O:close";
+
     fn fb() -> Vec<u32> {
         vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT]
     }
@@ -266,7 +414,7 @@ mod tests {
 
         for selected in [0usize, 75, 151] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "BBKEMU", &items, selected);
+            ui.draw_menu(&mut buffer, "BBKEMU", &items, selected, HINT);
             let painted = buffer.iter().filter(|p| **p != 0).count();
             assert!(
                 painted > 100_000,
@@ -282,7 +430,7 @@ mod tests {
         let items: Vec<MenuEntry> = (0..200).map(|i| MenuEntry::new(&format!("G{i}"))).collect();
         for selected in [0usize, 1, 50, 199] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "T", &items, selected);
+            ui.draw_menu(&mut buffer, "T", &items, selected, HINT);
             // The selection highlight colour must appear somewhere on screen.
             assert!(
                 buffer.iter().any(|p| *p == MENU_SEL),
@@ -296,7 +444,56 @@ mod tests {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let mut buffer = fb();
-        ui.draw_menu(&mut buffer, "BBKEMU", &[], 0);
+        ui.draw_menu(&mut buffer, "BBKEMU", &[], 0, HINT);
         assert!(buffer.iter().any(|p| *p != 0), "empty menu drew nothing");
+    }
+
+    /// CJK names used to collapse into "Game 03 .gam"; they must draw ink now
+    /// that the 16x16 bitmap font is embedded.
+    #[test]
+    fn cjk_labels_paint_pixels() {
+        let mut buffer = fb();
+        let before = buffer.iter().filter(|p| **p != 0).count();
+        let end = draw_text(&mut buffer, 40, 40, "白中传奇", TEXT_MAIN, 2);
+        let after = buffer.iter().filter(|p| **p != 0).count();
+        assert!(after > before + 200, "CJK text painted only {} px", after - before);
+        // Four 16px wide glyphs at scale 2.
+        assert_eq!(end, 40 + 4 * 16);
+    }
+
+    #[test]
+    fn missing_glyph_still_advances() {
+        let mut buffer = fb();
+        let end = draw_text(&mut buffer, 0, 0, "\u{10FFFF}", TEXT_MAIN, 2);
+        assert_eq!(end, 16);
+    }
+
+    #[test]
+    fn clip_text_counts_cjk_as_two_columns() {
+        // 16px per CJK glyph at scale 2: 40px fits exactly two glyphs.
+        assert_eq!(clip_text("白中传奇", 40, 2), "白中");
+        assert_eq!(clip_text("abcdef", 40, 2), "ab");
+        assert_eq!(clip_text("abc", 400, 2), "abc");
+    }
+
+    #[test]
+    fn mixed_text_advance_matches_ascii_width() {
+        // "白" (16px) + "A" (16px) at scale 2.
+        assert_eq!(text_width("白A", 2), 32);
+    }
+
+    #[test]
+    fn settings_panel_draws_values() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let rows = vec![
+            ("Scale".to_string(), "5x".to_string()),
+            ("Theme".to_string(), "grey".to_string()),
+            ("Ghosting".to_string(), "on".to_string()),
+        ];
+        let mut buffer = fb();
+        ui.draw_settings(&mut buffer, "SETTINGS", &rows, 1, "UP/DOWN  X:change  O:back");
+        assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selection highlight");
+        assert!(buffer.iter().any(|p| *p == ACCENT), "no accent value text");
     }
 }

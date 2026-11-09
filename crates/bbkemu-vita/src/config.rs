@@ -38,7 +38,7 @@ impl UiTheme {
         }
     }
 
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Self::Grey => "grey",
             Self::Green => "green",

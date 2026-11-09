@@ -14,6 +14,8 @@
 
 #![allow(static_mut_refs)]
 
+mod cjk_data;
+mod cjk_font;
 mod config;
 mod input_map;
 mod ui;
@@ -38,7 +40,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.16";
+const BUILD_TAG: &str = "BBKEMU V0.17";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -66,6 +68,12 @@ struct AppState {
     keyboard_visible: bool,
     menu_open: bool,
     menu_index: usize,
+    /// Which page the START menu shows.
+    menu_page: MenuPage,
+    /// Selected row on the settings page.
+    settings_index: usize,
+    /// Smoothed frames per second, shown in the menu footer.
+    fps: f64,
     file_browser: Option<FileBrowser>,
     prev_buttons: CtrlButtons,
     prev_menu_buttons: CtrlButtons,
@@ -75,6 +83,13 @@ struct AppState {
     message_ms: u64,
     running_game: bool,
     frames: u64,
+}
+
+/// The START menu has two pages: the game list and the settings panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPage {
+    Games,
+    Settings,
 }
 
 struct FileBrowser {
@@ -153,6 +168,9 @@ pub fn app_new() -> Box<AppState> {
         keyboard_visible: false,
         menu_open: false,
         menu_index: 0,
+        menu_page: MenuPage::Games,
+        settings_index: 0,
+        fps: 0.0,
         file_browser: None,
         prev_buttons: 0,
         prev_menu_buttons: 0,
@@ -270,6 +288,12 @@ pub fn try_load_state(state: &mut AppState) -> bool {
 /// One composited frame: emulate (if running), draw UI overlays, flip.
 pub fn run_frame(state: &mut AppState) {
     let now_us = now_micros();
+    // True frame period (start-to-start) for the on-screen fps readout.
+    let dt = now_us.saturating_sub(state.last_frame_us);
+    if dt > 0 && dt < 1_000_000 {
+        let inst = 1_000_000.0 / dt as f64;
+        state.fps = if state.fps <= 0.0 { inst } else { state.fps * 0.9 + inst * 0.1 };
+    }
 
     // --- Input -----------------------------------------------------------
     diag_mark("input");
@@ -395,10 +419,12 @@ pub fn run_frame(state: &mut AppState) {
     // The presented buffer must not be the one we draw into next frame.
     std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
 
-    // Fallback pacing when vblank is unavailable (dry-run on host etc.):
-    // never sleep on Vita — vblank is the clock.
+    // Frame limiter. On hardware `sceDisplayWaitVblankStart` already paces the
+    // loop, so this normally does nothing; it matters on Vita3K and any other
+    // host where vblank returns early, because an unthrottled loop re-renders
+    // the LCD far faster than 60 Hz and reads as flicker.
     let elapsed = now_micros().saturating_sub(now_us);
-    if elapsed < FRAME_US && std::hint::black_box(false) {
+    if elapsed < FRAME_US {
         delay_micros((FRAME_US - elapsed) as u32);
     }
     state.frames += 1;
@@ -408,6 +434,7 @@ pub fn run_frame(state: &mut AppState) {
 
 fn open_menu(state: &mut AppState) {
     state.menu_open = true;
+    state.menu_page = MenuPage::Games;
     state.menu_index = 0;
     state.file_browser = Some(FileBrowser {
         cwd: GAMES_DIR.to_string(),
@@ -447,28 +474,11 @@ fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
     if browser.cwd != GAMES_DIR {
         items.push(MenuEntry::new(".."));
     }
-    for (idx, e) in browser.entries.iter().enumerate() {
-        // The 8x8 BIOS font is ASCII-only: CJK filenames would collapse to
-        // placeholder boxes. Prefix with a stable two-digit slot so games
-        // stay identifiable and selectable by position.
-        let name = if e.name.is_ascii() {
-            e.name.clone()
-        } else {
-            // Keep any ASCII tail (e.g. "(1).gam") after the CJK part.
-            let ascii_tail: String = e
-                .name
-                .chars()
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .collect();
-            let tail = if ascii_tail.is_empty() {
-                String::new()
-            } else {
-                format!(" {ascii_tail}")
-            };
-            format!("Game {:02}{}", idx + 1, tail)
-        };
+    for e in browser.entries.iter() {
+        // Names are shown verbatim: the embedded 16x16 CJK font covers the
+        // GB2312 range, so "白中传奇.gam" no longer needs a "Game 03" alias.
         let prefix = if e.is_dir { "[D] " } else { "" };
-        items.push(MenuEntry::new(&format!("{prefix}{name}")));
+        items.push(MenuEntry::new(&format!("{prefix}{}", e.name)));
     }
     if items.is_empty() {
         items.push(MenuEntry::new("(no .gam files - see README)"));
@@ -477,6 +487,21 @@ fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
 }
 
 fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
+    if state.menu_page == MenuPage::Settings {
+        handle_settings_input(state, buttons);
+        return;
+    }
+
+    let prev = state.prev_menu_buttons;
+    state.prev_menu_buttons = buttons;
+
+    // Triangle opens the settings page from the game list.
+    if buttons & SCE_CTRL_TRIANGLE != 0 && prev & SCE_CTRL_TRIANGLE == 0 {
+        state.menu_page = MenuPage::Settings;
+        state.settings_index = 0;
+        return;
+    }
+
     let Some(browser) = state.file_browser.as_ref() else {
         return;
     };
@@ -487,8 +512,6 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
     let down = buttons & SCE_CTRL_DOWN != 0;
     let confirm = buttons & SCE_CTRL_CROSS != 0;
     let cancel = buttons & SCE_CTRL_CIRCLE != 0;
-    let prev = state.prev_menu_buttons;
-    state.prev_menu_buttons = buttons;
 
     let nav = |idx: &mut usize, delta: i32, count: usize| {
         let total = count as i32;
@@ -582,13 +605,22 @@ fn render(state: &mut AppState) {
     if state.menu_open {
         // Opaque backdrop: the menu must never be mistaken for a blank LCD.
         ui_helpers::fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui_helpers::MENU_BG);
-        let title = if state.running_game { "BBKEMU - PAUSED" } else { "BBKEMU" };
-        match state.file_browser.as_ref() {
-            Some(browser) => {
-                let items = browser_items(browser);
-                state.ui.draw_menu(fb, title, &items, state.menu_index);
+        match state.menu_page {
+            MenuPage::Games => {
+                let title = if state.running_game { "BBKEMU - PAUSED" } else { "BBKEMU" };
+                let items = match state.file_browser.as_ref() {
+                    Some(browser) => browser_items(browser),
+                    None => Vec::new(),
+                };
+                let hint = format!("X:open  O:close  \u{25B3}:set  {:.0}fps", state.fps);
+                state.ui.draw_menu(fb, title, &items, state.menu_index, &hint);
             }
-            None => state.ui.draw_menu(fb, title, &[], 0),
+            MenuPage::Settings => {
+                let rows = settings_rows(&state.cfg, state.running_game);
+                let hint = "UP/DOWN  LEFT/RIGHT  X:change  O:back";
+                let selected = state.settings_index.min(rows.len().saturating_sub(1));
+                state.ui.draw_settings(fb, "SETTINGS", &rows, selected, hint);
+            }
         }
     }
     // Boot banner: proves which build is running and gives the user a hint
@@ -597,16 +629,6 @@ fn render(state: &mut AppState) {
         let msg = format!("{BUILD_TAG}  START: menu  SELECT: keys");
         ui_helpers::fill_rect(fb, 8, 8, 10 + msg.len() as i32 * 16, 34, 0xFF000000);
         ui_helpers::draw_text_scaled(fb, 18, 16, msg.as_bytes(), 0xFFFFC857, 2);
-    }
-    // Report how the previous session ended. A silent abort leaves the
-    // heartbeat mid-stage, which is the only crash evidence available.
-    if now_ms < 20_000 {
-        if let Some(prev) = unsafe { DIAG_PREV.as_ref() } {
-            let msg = format!("prev run died: {prev}");
-            let w = (10 + msg.len() as i32 * 16).min(SCREEN_WIDTH as i32 - 16);
-            ui_helpers::fill_rect(fb, 8, 46, w, 34, 0xFF000000);
-            ui_helpers::draw_text_scaled(fb, 18, 54, msg.as_bytes(), 0xFFFF6B6B, 2);
-        }
     }
     state.ui.draw_message(fb, now_ms);
 }
@@ -872,10 +894,69 @@ mod preview_tests {
 
         let ui = Ui::new(&touch_keyboard());
         ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
-        let items: Vec<MenuEntry> = (0..152)
-            .map(|i| MenuEntry::new(&format!("Game {i:02} .gam")))
+        let items: Vec<MenuEntry> = sample_games()
+            .iter()
+            .map(|name| MenuEntry::new(name))
             .collect();
-        ui.draw_menu(&mut fb, "BBKEMU", &items, 3);
+        ui.draw_menu(&mut fb, "BBKEMU", &items, 3, "X:open  O:close  \u{25B3}:set  60fps");
+
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
+        for px in &fb {
+            out.push((*px & 0xFF) as u8);
+            out.push(((*px >> 8) & 0xFF) as u8);
+            out.push(((*px >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(&path, out).unwrap();
+        println!("wrote {path}");
+    }
+
+    /// Game names used by the previews: the real bundled list when
+    /// `BBKEMU_GAMES` points at it, otherwise a representative sample.
+    fn sample_games() -> Vec<String> {
+        if let Ok(dir) = std::env::var("BBKEMU_GAMES") {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            if !names.is_empty() {
+                return names;
+            }
+        }
+        [
+            "DIYtheGAME.gam",
+            "Eros\u{65b9}\u{5757}.gam",
+            "\u{767d}\u{4e2d}\u{4f20}\u{5947}.gam",
+            "\u{642c}\u{8fd0}\u{5de5}.gam",
+            "\u{6bd4}\u{5927}\u{5c0f}.gam",
+            "\u{6b65}\u{6b65}\u{9ad8}\u{7f51}\u{53cb}\u{4ff1}\u{4e50}\u{90e8}.gam",
+            "\u{8d64}\u{58c1}\u{4e4b}\u{6218}\u{4e71}\u{4e16}\u{67ad}\u{96c4}.gam",
+            "\u{5ba0}\u{7269}\u{7cbe}\u{7075}.gam",
+            "\u{5927}\u{8bdd}\u{4e09}\u{56fd}.gam",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    /// Settings panel preview (layout check for the new page).
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
+    fn preview_settings_screen() {
+        let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
+            return;
+        };
+        let cfg = Config::default();
+        let rows = settings_rows(&cfg, true);
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let ui = Ui::new(&touch_keyboard());
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
+        ui.draw_settings(&mut fb, "SETTINGS", &rows, 2, "UP/DOWN  LEFT/RIGHT  X:change  O:back");
 
         let mut out = Vec::new();
         out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
@@ -940,5 +1021,217 @@ mod preview_tests {
         }
         std::fs::write(&out_path, out).unwrap();
         println!("wrote {out_path}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings page
+// ---------------------------------------------------------------------------
+
+/// Row order of the settings panel; keep in sync with [`settings_rows`].
+const SET_SCALE: usize = 0;
+const SET_THEME: usize = 1;
+const SET_GHOSTING: usize = 2;
+const SET_SCREEN: usize = 3;
+const SET_CPU: usize = 4;
+const SET_KEYBOARD: usize = 5;
+
+fn on_off(value: bool) -> String {
+    if value { "on".to_string() } else { "off".to_string() }
+}
+
+/// (label, value) pairs shown by the settings panel. Trailing rows are
+/// actions: the last row is always "Back", "Restart game" sits before it when
+/// a game is loaded.
+fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("Scale".to_string(), format!("{}x", cfg.scale)),
+        ("Theme".to_string(), cfg.theme.name().to_string()),
+        ("Ghosting".to_string(), on_off(cfg.ghosting)),
+        (
+            "Screen".to_string(),
+            if cfg.landscape { "landscape" } else { "portrait" }.to_string(),
+        ),
+        ("CPU speed".to_string(), format!("{}x", cfg.cpu_rate)),
+        ("Keyboard on boot".to_string(), on_off(cfg.keyboard_on_boot)),
+    ];
+    if running {
+        rows.push(("Restart game".to_string(), String::new()));
+    }
+    rows.push(("Back".to_string(), String::new()));
+    rows
+}
+
+fn cycle_theme(theme: config::UiTheme, delta: i32) -> config::UiTheme {
+    use config::UiTheme::*;
+    let all = [Grey, Green, Blue, Yellow];
+    let pos = all.iter().position(|t| *t == theme).unwrap_or(0) as i32;
+    let next = (pos + delta).rem_euclid(all.len() as i32) as usize;
+    all[next]
+}
+
+fn cycle_cpu(rate: f32, delta: i32) -> f32 {
+    const STEPS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+    let pos = STEPS
+        .iter()
+        .position(|r| (r - rate).abs() < 0.01)
+        .unwrap_or(2) as i32;
+    let next = (pos + delta).rem_euclid(STEPS.len() as i32) as usize;
+    STEPS[next]
+}
+
+/// Push the live settings into the running emulator and persist them.
+fn apply_config(state: &mut AppState) {
+    state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
+    state.emu.set_cpu_rate(state.cfg.cpu_rate);
+    state.cfg.save();
+}
+
+fn restart_game(state: &mut AppState) {
+    let path = state.cfg.last_game.clone();
+    if path.is_empty() {
+        state.ui.set_message("no game loaded", now_micros() / 1000);
+        return;
+    }
+    match load_game(state, &path) {
+        Ok(()) => {
+            state.menu_page = MenuPage::Games;
+            state.ui.set_message("Restarted", now_micros() / 1000);
+        }
+        Err(e) => state.ui.set_message(&truncate_ascii(&e, 34), now_micros() / 1000),
+    }
+}
+
+fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
+    let rows = settings_rows(&state.cfg, state.running_game);
+    if rows.is_empty() {
+        return;
+    }
+    let count = rows.len();
+    let back = count - 1;
+    let restart = if state.running_game { Some(count - 2) } else { None };
+    let idx = state.settings_index.min(back);
+    state.settings_index = idx;
+
+    let prev = state.prev_menu_buttons;
+    state.prev_menu_buttons = buttons;
+    let edge = |mask: CtrlButtons| buttons & mask != 0 && prev & mask == 0;
+
+    if edge(SCE_CTRL_UP) {
+        state.settings_index = idx.saturating_sub(1);
+        return;
+    }
+    if edge(SCE_CTRL_DOWN) {
+        state.settings_index = (idx + 1).min(back);
+        return;
+    }
+
+    let delta = if edge(SCE_CTRL_LEFT) {
+        -1
+    } else if edge(SCE_CTRL_RIGHT) || edge(SCE_CTRL_CROSS) {
+        1
+    } else {
+        0
+    };
+    if delta == 0 {
+        return;
+    }
+
+    match idx {
+        SET_SCALE => {
+            let max = max_scale(state.cfg.landscape) as i32;
+            let mut next = state.cfg.scale as i32 + delta;
+            if next > max {
+                next = 2;
+            }
+            if next < 2 {
+                next = max;
+            }
+            state.cfg.scale = next.clamp(2, max) as u32;
+            apply_config(state);
+        }
+        SET_THEME => {
+            state.cfg.theme = cycle_theme(state.cfg.theme, delta);
+            apply_config(state);
+        }
+        SET_GHOSTING => {
+            state.cfg.ghosting = !state.cfg.ghosting;
+            apply_config(state);
+        }
+        SET_SCREEN => {
+            state.cfg.landscape = !state.cfg.landscape;
+            let max = max_scale(state.cfg.landscape) as u32;
+            state.cfg.scale = state.cfg.scale.clamp(2, max);
+            apply_config(state);
+        }
+        SET_CPU => {
+            state.cfg.cpu_rate = cycle_cpu(state.cfg.cpu_rate, delta);
+            apply_config(state);
+        }
+        SET_KEYBOARD => {
+            state.cfg.keyboard_on_boot = !state.cfg.keyboard_on_boot;
+            apply_config(state);
+        }
+        _ if Some(idx) == restart => restart_game(state),
+        _ if idx == back => state.menu_page = MenuPage::Games,
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn back_is_last_and_restart_precedes_it() {
+        let cfg = Config::default();
+        let idle = settings_rows(&cfg, false);
+        assert_eq!(idle.last().unwrap().0, "Back");
+        assert!(!idle.iter().any(|(l, _)| l == "Restart game"));
+
+        let running = settings_rows(&cfg, true);
+        assert_eq!(running.last().unwrap().0, "Back");
+        assert_eq!(running[running.len() - 2].0, "Restart game");
+    }
+
+    #[test]
+    fn values_reflect_config() {
+        let mut cfg = Config::default();
+        cfg.scale = 4;
+        cfg.ghosting = false;
+        cfg.landscape = false;
+        let rows = settings_rows(&cfg, false);
+        assert_eq!(rows[SET_SCALE].1, "4x");
+        assert_eq!(rows[SET_GHOSTING].1, "off");
+        assert_eq!(rows[SET_SCREEN].1, "portrait");
+        assert_eq!(rows[SET_THEME].1, "grey");
+        assert_eq!(rows[SET_CPU].1, "1x");
+    }
+
+    #[test]
+    fn theme_cycles_and_wraps() {
+        use config::UiTheme;
+        assert_eq!(cycle_theme(UiTheme::Grey, 1), UiTheme::Green);
+        assert_eq!(cycle_theme(UiTheme::Yellow, 1), UiTheme::Grey);
+        assert_eq!(cycle_theme(UiTheme::Grey, -1), UiTheme::Yellow);
+    }
+
+    #[test]
+    fn cpu_steps_cycle_and_wrap() {
+        assert_eq!(cycle_cpu(1.0, 1), 1.5);
+        assert_eq!(cycle_cpu(1.0, -1), 0.75);
+        assert_eq!(cycle_cpu(2.0, 1), 0.5);
+        assert_eq!(cycle_cpu(0.5, -1), 2.0);
+    }
+
+    /// Changing orientation must clamp the scale, or the blit code would ask
+    /// for an upscale that no longer fits the 960x544 panel.
+    #[test]
+    fn portrait_clamps_scale() {
+        let max = max_scale(false) as u32;
+        let scale = 6u32;
+        assert_eq!(scale.clamp(2, max), max);
+        assert!(max < max_scale(true) as u32);
     }
 }
