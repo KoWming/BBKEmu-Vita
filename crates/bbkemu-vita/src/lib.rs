@@ -38,7 +38,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.14";
+const BUILD_TAG: &str = "BBKEMU V0.15";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -114,14 +114,7 @@ pub fn app_new() -> Box<AppState> {
     let mut emu = Emulator::new(model);
     emu.set_fast_step(true);
     emu.set_cpu_rate(cfg.cpu_rate);
-    emu.set_lcd_orientation(if cfg.landscape {
-        // Handheld held sideways: keep the native 159x96 panel (identity).
-        // The core's "Landscape" would rotate it into a tall strip, which
-        // is what we want for the portrait (landscape=false) layout.
-        bbkemu_core::lcd::LcdOrientation::Portrait
-    } else {
-        bbkemu_core::lcd::LcdOrientation::Landscape
-    });
+    emu.set_lcd_orientation(core_orientation(cfg.landscape));
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
     load_firmware(&mut emu, model);
 
@@ -222,11 +215,9 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     state.emu = Emulator::new(model);
     state.emu.set_fast_step(true);
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
-    state.emu.set_lcd_orientation(if state.cfg.landscape {
-        bbkemu_core::lcd::LcdOrientation::Landscape
-    } else {
-        bbkemu_core::lcd::LcdOrientation::Portrait
-    });
+    state
+        .emu
+        .set_lcd_orientation(core_orientation(state.cfg.landscape));
     state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
     // Firmware is optional: without 8.BIN/E.BIN the core runs games in
     // HLE mode (far-call shims at 0x02F0), same as the libretro core.
@@ -623,6 +614,11 @@ fn render(state: &mut AppState) {
 
 static mut DIAG_FRAME: u32 = 0;
 static mut DIAG_LAST: &str = "";
+/// Microsecond timestamp of the last heartbeat write. The frame loop touches
+/// five stages per frame, so writing on every stage change would mean hundreds
+/// of file opens per second; a quarter second of granularity is plenty to tell
+/// which stage a silent abort happened in.
+static mut DIAG_TICK: u64 = 0;
 /// Filled in by `diag_begin` with the previous run's last stage when it did
 /// not shut down cleanly.
 static mut DIAG_PREV: Option<String> = None;
@@ -633,6 +629,7 @@ fn diag_begin() {
         DIAG_PREV = prev.filter(|t| !t.starts_with("clean"));
         DIAG_FRAME = 0;
         DIAG_LAST = "";
+        DIAG_TICK = 0;
     }
 }
 
@@ -640,16 +637,19 @@ fn diag_end() {
     let _ = fs::write(DIAG_FILE, "clean");
 }
 
-/// Record the stage the frame loop is entering. Writing once per second is
-/// cheap; the point is that the file survives a hard abort.
+/// Record the stage the frame loop is entering, at most four times a second.
+/// The point is that the file survives a hard abort, which prints nothing.
 fn diag_mark(stage: &'static str) {
     unsafe {
-        DIAG_FRAME = DIAG_FRAME.wrapping_add(1);
-        let periodic = DIAG_FRAME % 60 == 0;
-        if stage == DIAG_LAST && !periodic {
-            return;
+        if stage == "input" {
+            DIAG_FRAME = DIAG_FRAME.wrapping_add(1);
         }
         DIAG_LAST = stage;
+        let now = now_micros();
+        if now.wrapping_sub(DIAG_TICK) < 250_000 {
+            return;
+        }
+        DIAG_TICK = now;
         let _ = fs::write(DIAG_FILE, format!("{stage} frame {}", DIAG_FRAME));
     }
 }
@@ -738,6 +738,22 @@ fn lcd_dims(landscape: bool) -> (usize, usize) {
     }
 }
 
+/// Core orientation that produces the buffer shape `lcd_dims` expects.
+///
+/// The core's `Landscape` rotates the panel into a 96 wide x 159 tall strip,
+/// i.e. it is the *portrait* layout for us; a handheld held sideways wants the
+/// native 159x96 panel and therefore the core's `Portrait` (identity). Both the
+/// startup path and the game-load path must go through here: they used to carry
+/// their own copy of the mapping, and the copy in `load_game` was inverted,
+/// which squashed every game screen into garbage.
+fn core_orientation(landscape: bool) -> bbkemu_core::lcd::LcdOrientation {
+    if landscape {
+        bbkemu_core::lcd::LcdOrientation::Portrait
+    } else {
+        bbkemu_core::lcd::LcdOrientation::Landscape
+    }
+}
+
 /// Largest integer upscale that still fits the 960x544 panel.
 fn max_scale(landscape: bool) -> usize {
     let (w, h) = lcd_dims(landscape);
@@ -756,6 +772,16 @@ mod layout_tests {
     #[test]
     fn portrait_uses_rotated_strip() {
         assert_eq!(lcd_dims(false), (96, 159));
+    }
+
+    #[test]
+    fn core_orientation_matches_the_blit_dims() {
+        for landscape in [true, false] {
+            let orientation = super::core_orientation(landscape);
+            let (w, h) = lcd_dims(landscape);
+            assert_eq!((orientation.width(), orientation.height()), (w, h),
+                "landscape={landscape}: core orientation and blit dims disagree");
+        }
     }
 
     #[test]
@@ -857,5 +883,59 @@ mod preview_tests {
         }
         std::fs::write(&path, out).unwrap();
         println!("wrote {path}");
+    }
+
+    /// Composes what the emulator path actually shows after a game is loaded:
+    /// the core renders in the orientation `load_game` installs, `blit_lcd`
+    /// places it on the panel. Guards the regression where `load_game` used the
+    /// unswapped orientation map and every game screen came out as streaks.
+    ///   BBKEMU_PREVIEW=/tmp/game.ppm BBKEMU_GAME=...gam \
+    ///   BBKEMU_FIRMWARE=.../roms/4980 cargo test -p bbkemu-vita --release \
+    ///       preview_game_screen -- --ignored --nocapture
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW and BBKEMU_GAME"]
+    fn preview_game_screen() {
+        let (Ok(out_path), Ok(game_path), Ok(fw_dir)) = (
+            std::env::var("BBKEMU_PREVIEW"),
+            std::env::var("BBKEMU_GAME"),
+            std::env::var("BBKEMU_FIRMWARE"),
+        ) else {
+            return;
+        };
+        let data = std::fs::read(&game_path).unwrap();
+
+        let mut emu = Emulator::new(&MODEL_4980);
+        emu.set_fast_step(true);
+        emu.set_lcd_orientation(core_orientation(true));
+        emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::YELLOW);
+        if let Ok(rom) = std::fs::read(format!("{fw_dir}/8.BIN")) {
+            emu.cpu.memory_mut().load_rom_8(&rom);
+        }
+        if let Ok(rom) = std::fs::read(format!("{fw_dir}/E.BIN")) {
+            emu.cpu.memory_mut().load_rom_e(&rom);
+        }
+        emu.load_gam(&data).unwrap();
+        let frames: u64 = std::env::var("BBKEMU_FRAMES")
+            .ok()
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(300);
+        for _ in 0..frames {
+            emu.run_frame();
+        }
+
+        let mut lcd = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut lcd, true);
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 0);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
+        for px in &fb {
+            out.push((*px & 0xFF) as u8);
+            out.push(((*px >> 8) & 0xFF) as u8);
+            out.push(((*px >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(&out_path, out).unwrap();
+        println!("wrote {out_path}");
     }
 }

@@ -163,7 +163,8 @@ pub struct SceTouchReport {
 // ---------------------------------------------------------------------------
 
 pub const SCE_AUDIO_SAMPLE_ALIGN: SceInt32 = 64;
-pub const SCE_AUDIO_MAX_VOLUME: u8 = 100;
+/// 0 dB gain on the hardware mixer, which takes 0..=32768 per channel.
+pub const SCE_AUDIO_MAX_VOLUME: c_int = 0x8000;
 pub const SCE_AUDIO_OUT_PORT_TYPE_BGM: c_int = 1;
 pub const SCE_AUDIO_OUT_MODE_MONO: c_int = 1;
 
@@ -198,7 +199,7 @@ extern "C" {
         mode: c_int,
     ) -> SceUID;
     fn sceAudioOutOutput(port: SceUID, buffer: *const c_void) -> c_int;
-    fn sceAudioOutSetVolume(port: SceUID, vol_flag: c_int, vol: *const u8) -> c_int;
+    fn sceAudioOutSetVolume(port: SceUID, vol_flag: c_int, vol: *const c_int) -> c_int;
     fn sceIoMkdir(path: *const u8, mode: u32) -> c_int;
     fn sceKernelGetProcessTimeWide() -> u64;
     fn sceKernelDelayThread(micros: u32) -> c_int;
@@ -264,7 +265,7 @@ mod host_stubs {
     pub unsafe fn sceAudioOutOutput(_port: SceUID, _buffer: *const c_void) -> c_int {
         unimplemented!("host build")
     }
-    pub unsafe fn sceAudioOutSetVolume(_port: SceUID, _vol_flag: c_int, _vol: *const u8) -> c_int {
+    pub unsafe fn sceAudioOutSetVolume(_port: SceUID, _vol_flag: c_int, _vol: *const c_int) -> c_int {
         unimplemented!("host build")
     }
     pub unsafe fn sceIoMkdir(_path: *const u8, _mode: u32) -> c_int {
@@ -379,7 +380,10 @@ pub fn audio_out_output(port: SceUID, buffer: *const c_void) -> c_int {
     unsafe { sceAudioOutOutput(port, buffer) }
 }
 
-pub fn audio_out_set_volume(port: SceUID, vol: &[u8; 2]) -> c_int {
+/// Sets left/right gain in 0..=32768 units. The SDK takes an `int[2]`; passing
+/// a byte array here made the console read past it, reject the gain and leave
+/// the mixer at whatever happened to be in memory.
+pub fn audio_out_set_volume(port: SceUID, vol: &[c_int; 2]) -> c_int {
     unsafe { sceAudioOutSetVolume(port, 0x1 | 0x2, vol.as_ptr()) }
 }
 
