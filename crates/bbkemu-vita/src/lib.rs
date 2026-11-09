@@ -40,7 +40,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.18";
+const BUILD_TAG: &str = "BBKEMU V0.19";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -188,11 +188,15 @@ pub fn app_new() -> Box<AppState> {
     state
 }
 
+/// Path of the A4988 OS ROM, used to resolve `ModelKind::Auto`.
+const FIRMWARE_4988_OS: &str = "ux0:/data/bbkemu/firmware/a4988/E.BIN";
+
+fn a4988_firmware_present() -> bool {
+    Path::new(FIRMWARE_4988_OS).exists()
+}
+
 fn model_from_config(cfg: &Config) -> &'static BbkModel {
-    // Stored in config.txt as last_game suffix or default; the model is
-    // re-detected per game (see load_game), so this is only the boot default.
-    let _ = cfg;
-    &MODEL_4980
+    cfg.model.resolve(a4988_firmware_present())
 }
 
 /// Detect firmware presence and pick the model by which directory exists.
@@ -218,16 +222,17 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     let data = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
     GamFile::parse(&data).map_err(|e| format!("bad GAM: {e}"))?;
 
-    // Model selection: A4988 firmware dir wins if present, else A4980.
-    let model = if Path::new("ux0:/data/bbkemu/firmware/a4988/E.BIN").exists() {
-        &MODEL_4988
-    } else {
-        &MODEL_4980
-    };
+    // Model selection: explicit setting if the user picked one, otherwise the
+    // A4988 firmware directory wins when installed and A4980 is the fallback.
+    let model = model_from_config(&state.cfg);
     // Fresh emulator (drop any previous machine state), then firmware.
     state.emu = Emulator::new(model);
     state.emu.set_fast_step(true);
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
+    state.emu.set_timer_rate(state.cfg.timer_rate);
+    state
+        .emu
+        .set_key_repeat_interval(state.cfg.key_repeat_ms);
     state
         .emu
         .set_lcd_orientation(core_orientation(state.cfg.landscape));
@@ -242,6 +247,16 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
         .emu
         .load_gam(&data)
         .map_err(|e| format!("load_gam: {e}"))?;
+
+    // Optional cheat list: ux0:/data/bbkemu/cheats/<game stem>.txt
+    if state.cfg.cheats {
+        let count = load_cheats(&mut state.emu, path);
+        if count > 0 {
+            state
+                .ui
+                .set_message(&format!("{count} cheats"), now_micros() / 1000);
+        }
+    }
 
     // Restore the flash save area (sram.bin holds the physical save block)
     if let Ok(sram) = fs::read(SAVE_SRAM) {
@@ -279,6 +294,70 @@ pub fn try_load_state(state: &mut AppState) -> bool {
         return false;
     };
     state.emu.load_save_state(&state_data).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Cheat files
+// ---------------------------------------------------------------------------
+
+/// Directory scanned for per-game cheat lists.
+pub const CHEATS_DIR: &str = "ux0:/data/bbkemu/cheats";
+
+/// Cheat list path for a game: `cheats/<stem>.txt`.
+pub fn cheats_path_for(game_path: &str) -> String {
+    let stem = Path::new(game_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("{CHEATS_DIR}/{stem}.txt")
+}
+
+/// Normalise one cheat line to the core's `AAAAAAVV` form.
+///
+/// Accepts `AABBCC=12`, `AABBCC:12`, `AABBCC 12` and plain `AABBCC12`;
+/// everything after `#` is a comment. Returns `None` for blank/other lines.
+pub fn parse_cheat_line(line: &str) -> Option<String> {
+    let code: String = line
+        .split(['#', ';'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '=' && *c != ':')
+        .collect();
+    if code.len() != 8 || !code.is_ascii() || !code.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(code.to_ascii_uppercase())
+}
+
+/// Read `<stem>.txt` and register every valid code. Returns how many were added.
+pub fn load_cheats(emu: &mut Emulator, game_path: &str) -> usize {
+    let Ok(text) = fs::read_to_string(cheats_path_for(game_path)) else {
+        return 0;
+    };
+    let mut added = 0;
+    for line in text.lines() {
+        let Some(code) = parse_cheat_line(line) else {
+            continue;
+        };
+        if emu.cheat.add_cheat(&code).is_some() {
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Toggle the cheat list for the loaded game without a reload.
+pub fn set_cheats_enabled(state: &mut AppState, enabled: bool) {
+    state.cfg.cheats = enabled;
+    state.emu.cheat.clear();
+    if enabled {
+        let game = state.cfg.last_game.clone();
+        if !game.is_empty() {
+            load_cheats(&mut state.emu, &game);
+        }
+    }
+    state.cfg.save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,8 +1142,12 @@ const SET_SCALE: usize = 0;
 const SET_THEME: usize = 1;
 const SET_GHOSTING: usize = 2;
 const SET_SCREEN: usize = 3;
-const SET_CPU: usize = 4;
-const SET_KEYBOARD: usize = 5;
+const SET_MODEL: usize = 4;
+const SET_CPU: usize = 5;
+const SET_TIMER: usize = 6;
+const SET_KEY_REPEAT: usize = 7;
+const SET_CHEATS: usize = 8;
+const SET_KEYBOARD: usize = 9;
 
 fn on_off(value: bool) -> String {
     if value { "on".to_string() } else { "off".to_string() }
@@ -1082,7 +1165,18 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
             "Screen".to_string(),
             if cfg.landscape { "landscape" } else { "portrait" }.to_string(),
         ),
+        ("Model".to_string(), cfg.model.name().to_string()),
         ("CPU speed".to_string(), format!("{}x", cfg.cpu_rate)),
+        ("Timer speed".to_string(), format!("{}x", cfg.timer_rate)),
+        (
+            "Key repeat".to_string(),
+            if cfg.key_repeat_ms == 0 {
+                "off".to_string()
+            } else {
+                format!("{} ms", cfg.key_repeat_ms)
+            },
+        ),
+        ("Cheats".to_string(), on_off(cfg.cheats)),
         ("Keyboard on boot".to_string(), on_off(cfg.keyboard_on_boot)),
     ];
     if running {
@@ -1100,14 +1194,36 @@ fn cycle_theme(theme: config::UiTheme, delta: i32) -> config::UiTheme {
     all[next]
 }
 
-fn cycle_cpu(rate: f32, delta: i32) -> f32 {
-    const STEPS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
-    let pos = STEPS
+/// Speed steps shared by CPU and timer rate.
+///
+/// The core clamps to 0.25..=8.0 (same range as the desktop flags), so the
+/// cycle covers the whole usable span rather than only slowing down.
+const RATE_STEPS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0, 8.0];
+
+fn cycle_rate(rate: f32, delta: i32) -> f32 {
+    let pos = RATE_STEPS
         .iter()
         .position(|r| (r - rate).abs() < 0.01)
-        .unwrap_or(2) as i32;
-    let next = (pos + delta).rem_euclid(STEPS.len() as i32) as usize;
-    STEPS[next]
+        .unwrap_or(3) as i32;
+    let next = (pos + delta).rem_euclid(RATE_STEPS.len() as i32) as usize;
+    RATE_STEPS[next]
+}
+
+fn cycle_cpu(rate: f32, delta: i32) -> f32 {
+    cycle_rate(rate, delta)
+}
+
+/// Key repeat steps in milliseconds; 0 disables the limiter like the desktop
+/// `--key-repeat-interval 0` default.
+const KEY_REPEAT_STEPS: [u64; 6] = [0, 40, 80, 120, 200, 300];
+
+fn cycle_key_repeat(ms: u64, delta: i32) -> u64 {
+    let pos = KEY_REPEAT_STEPS
+        .iter()
+        .position(|m| *m == ms)
+        .unwrap_or(0) as i32;
+    let next = (pos + delta).rem_euclid(KEY_REPEAT_STEPS.len() as i32) as usize;
+    KEY_REPEAT_STEPS[next]
 }
 
 /// Push the live settings into the running emulator and persist them.
@@ -1115,6 +1231,8 @@ fn apply_config(state: &mut AppState) {
     state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
     state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
+    state.emu.set_timer_rate(state.cfg.timer_rate);
+    state.emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
     state.cfg.save();
 }
 
@@ -1195,9 +1313,30 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
             state.cfg.scale = state.cfg.scale.clamp(2, max);
             apply_config(state);
         }
+        SET_MODEL => {
+            // The model is baked into the machine at construction time, so a
+            // change only takes effect after the game is reloaded.
+            state.cfg.model = state.cfg.model.cycle(delta);
+            state.cfg.save();
+            if state.running_game {
+                restart_game(state);
+            }
+        }
         SET_CPU => {
             state.cfg.cpu_rate = cycle_cpu(state.cfg.cpu_rate, delta);
             apply_config(state);
+        }
+        SET_TIMER => {
+            state.cfg.timer_rate = cycle_rate(state.cfg.timer_rate, delta);
+            apply_config(state);
+        }
+        SET_KEY_REPEAT => {
+            state.cfg.key_repeat_ms = cycle_key_repeat(state.cfg.key_repeat_ms, delta);
+            apply_config(state);
+        }
+        SET_CHEATS => {
+            let enabled = !state.cfg.cheats;
+            set_cheats_enabled(state, enabled);
         }
         SET_KEYBOARD => {
             state.cfg.keyboard_on_boot = !state.cfg.keyboard_on_boot;
@@ -1237,6 +1376,10 @@ mod settings_tests {
         assert_eq!(rows[SET_SCREEN].1, "portrait");
         assert_eq!(rows[SET_THEME].1, "grey");
         assert_eq!(rows[SET_CPU].1, "1x");
+        assert_eq!(rows[SET_MODEL].1, "auto");
+        assert_eq!(rows[SET_TIMER].1, "1x");
+        assert_eq!(rows[SET_KEY_REPEAT].1, "off");
+        assert_eq!(rows[SET_CHEATS].1, "off");
     }
 
     #[test]
@@ -1251,8 +1394,86 @@ mod settings_tests {
     fn cpu_steps_cycle_and_wrap() {
         assert_eq!(cycle_cpu(1.0, 1), 1.5);
         assert_eq!(cycle_cpu(1.0, -1), 0.75);
-        assert_eq!(cycle_cpu(2.0, 1), 0.5);
-        assert_eq!(cycle_cpu(0.5, -1), 2.0);
+        assert_eq!(cycle_cpu(8.0, 1), 0.25);
+        assert_eq!(cycle_cpu(0.25, -1), 8.0);
+        // Every step must stay inside the core's clamp range.
+        for step in RATE_STEPS {
+            assert!((0.25..=8.0).contains(&step));
+        }
+    }
+
+    #[test]
+    fn timer_rate_uses_the_same_steps_as_cpu() {
+        assert_eq!(cycle_rate(1.0, 1), 1.5);
+        assert_eq!(cycle_rate(1.0, -1), 0.75);
+        assert_eq!(cycle_rate(8.0, 1), 0.25);
+    }
+
+    #[test]
+    fn key_repeat_cycles_through_disabled_and_delays() {
+        assert_eq!(cycle_key_repeat(0, 1), 40);
+        assert_eq!(cycle_key_repeat(0, -1), 300);
+        assert_eq!(cycle_key_repeat(300, 1), 0);
+        // An unknown value falls back to the first step instead of panicking.
+        assert_eq!(cycle_key_repeat(12345, 1), 40);
+    }
+
+    #[test]
+    fn model_cycles_and_resolves() {
+        use config::ModelKind;
+        assert_eq!(ModelKind::Auto.cycle(1), ModelKind::A4980);
+        assert_eq!(ModelKind::A4988.cycle(1), ModelKind::Auto);
+        assert_eq!(ModelKind::Auto.cycle(-1), ModelKind::A4988);
+        // Explicit choices never probe the firmware directory.
+        assert_eq!(ModelKind::A4988.resolve(false).id, "a4988");
+        assert_eq!(ModelKind::A4980.resolve(true).id, "a4980");
+        // Auto follows what is installed.
+        assert_eq!(ModelKind::Auto.resolve(false).id, "a4980");
+        assert_eq!(ModelKind::Auto.resolve(true).id, "a4988");
+    }
+
+    #[test]
+    fn cheat_lines_are_normalised_to_the_core_format() {
+        assert_eq!(parse_cheat_line("AABBCC12").as_deref(), Some("AABBCC12"));
+        assert_eq!(parse_cheat_line("aabbcc=12").as_deref(), Some("AABBCC12"));
+        assert_eq!(parse_cheat_line("  AABBCC : 12  ").as_deref(), Some("AABBCC12"));
+        assert_eq!(parse_cheat_line("AABBCC12  # hp freeze").as_deref(), Some("AABBCC12"));
+        assert_eq!(parse_cheat_line("# comment only"), None);
+        assert_eq!(parse_cheat_line(""), None);
+        assert_eq!(parse_cheat_line("AABBCC"), None);
+        assert_eq!(parse_cheat_line("ZZZZZZZZ"), None);
+    }
+
+    #[test]
+    fn cheat_path_is_derived_from_the_game_name() {
+        assert_eq!(
+            cheats_path_for("ux0:/data/bbkemu/games/七剑.gam"),
+            "ux0:/data/bbkemu/cheats/七剑.txt"
+        );
+    }
+
+    #[test]
+    fn every_option_has_a_row() {
+        let cfg = Config::default();
+        let rows = settings_rows(&cfg, false);
+        let labels: Vec<&str> = rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Scale",
+                "Theme",
+                "Ghosting",
+                "Screen",
+                "Model",
+                "CPU speed",
+                "Timer speed",
+                "Key repeat",
+                "Cheats",
+                "Keyboard on boot",
+                "Back",
+            ]
+        );
+        assert_eq!(SET_KEYBOARD, labels.len() - 2);
     }
 
     /// Changing orientation must clamp the scale, or the blit code would ask

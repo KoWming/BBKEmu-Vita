@@ -69,26 +69,52 @@ ux0:/data/bbkemu/
 
 菜单内：方向键导航，×确认，○返回，**△ 打开设置页**。
 
-### 设置页（v0.17 起）
+### 设置页（v0.19 起：覆盖上游全部选项）
 
-游戏列表里按 △ 进入，改动即时生效并写回 `ux0:/data/bbkemu/config.txt`：
+游戏列表里按 △ 进入，改动即时生效并写回 `ux0:/data/bbkemu/config.txt`。
 
-| 项 | 取值 |
-|---|---|
-| Scale | 2x–5x（上限随横竖屏自动夹紧） |
-| Theme | grey / green / blue / yellow |
-| Ghosting | on / off（LCD 残影，关掉可减少画面"发虚"） |
-| Screen | landscape（159×96 横向铺满）/ portrait（旋转 90°） |
-| CPU speed | 0.5x / 0.75x / 1x / 1.5x / 2x（相对 4 MHz） |
-| Keyboard on boot | 开机自动显示虚拟键盘 |
-| Restart game | 重新载入当前游戏 |
-| Back | 回到游戏列表 |
+上游桌面版 **没有图形设置界面**，全部能力都在命令行里（官方 v1 二进制
+`bbk-emu --help` 一览：`--system-dir --scale --fullscreen --model --debug
+--output --frames --swap-lcd --cpu-rate --timer-rate --key-repeat-interval
+--cheat --screenshot --screenshot-frames`）。Vita 没有命令行，所以这里把
+**所有对用户有意义的选项**都做成了设置行：
+
+| 设置行 | 取值 | 对应上游参数 |
+|---|---|---|
+| Scale | 2x–5x（上限随横竖屏自动夹紧） | `-s/--scale` |
+| Theme | grey / green / blue / yellow | 无（Vita 端独有配色） |
+| Ghosting | on / off（LCD 残影） | 核心 `render_lcd(ghosting)` |
+| Screen | landscape（159×96 铺满）/ portrait（旋转 90°） | `--swap-lcd` |
+| Model | auto / a4980 / a4988 | `-m/--model` |
+| CPU speed | 0.25x … 8x（8 档） | `--cpu-rate` |
+| Timer speed | 0.25x … 8x（8 档） | `--timer-rate` |
+| Key repeat | off / 40 / 80 / 120 / 200 / 300 ms | `--key-repeat-interval` |
+| Cheats | on / off（读取 `cheats/<游戏名>.txt`） | `--cheat` |
+| Keyboard on boot | 开机自动显示虚拟键盘 | 无（Vita 端独有） |
+| Restart game | 重新载入当前游戏 | 无 |
+| Back | 回到游戏列表 | 无 |
+
+`--system-dir` 在 Vita 上固定为 `ux0:/data/bbkemu/firmware/<model>/`；
+`--fullscreen` 恒为真；`--output` / `--frames` / `-S/--screenshot` 是桌面
+无头截图用的开发选项，Vita 端没有对应物；`--debug` 在 Vita 上改为屏内
+fps 读数（菜单页脚）。
 
 操作：上下选项，左右改值（× 也可正向改值），○ 返回列表。
+**Model 修改会立即重新载入游戏**（模型在 `Emulator::new` 时确定，热切换无意义）。
 
-上游桌面版 `bbkemu` **没有图形设置界面**，只有 CLI 参数
-（`--scale` `--model` `--cpu-rate` `--fullscreen` `--cheat` `--screenshot`
-`--frames` 等）；上面的设置页是 Vita 前端独有的。
+### 作弊码
+
+把金手指文件放到 `ux0:/data/bbkemu/cheats/<游戏名>.txt`（与 .gam 同名），
+设置页把 Cheats 打开即生效：
+
+```
+# 每行一条；AABBCC=12 表示把 12 写到地址 AABBCC
+AABBCC=12
+A1B2C3=FF   # 行尾注释也支持
+```
+
+`=` 可以写成 `:`、空格或直接省略（`AABBCC12`）；开关 Cheats 会即时
+增删作弊码，不需要重开游戏。
 
 ### 中文名与字库
 

@@ -48,6 +48,60 @@ impl UiTheme {
     }
 }
 
+/// Which BBK model to emulate.
+///
+/// The desktop build takes this from `--model`; on Vita there is no command
+/// line, so the settings page cycles the same choices. `Auto` keeps the
+/// historical behaviour of preferring A4988 when its firmware directory
+/// exists and falling back to A4980.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModelKind {
+    Auto,
+    A4980,
+    A4988,
+}
+
+impl ModelKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "a4980" => Some(Self::A4980),
+            "a4988" => Some(Self::A4988),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::A4980 => "a4980",
+            Self::A4988 => "a4988",
+        }
+    }
+
+    /// Resolve to a concrete model; `Auto` probes which firmware is installed.
+    pub fn resolve(&self, a4988_firmware_present: bool) -> &'static bbkemu_core::model::BbkModel {
+        use bbkemu_core::model::{MODEL_4980, MODEL_4988};
+        match self {
+            Self::A4980 => &MODEL_4980,
+            Self::A4988 => &MODEL_4988,
+            Self::Auto => {
+                if a4988_firmware_present {
+                    &MODEL_4988
+                } else {
+                    &MODEL_4980
+                }
+            }
+        }
+    }
+
+    pub fn cycle(&self, delta: i32) -> Self {
+        let all = [Self::Auto, Self::A4980, Self::A4988];
+        let pos = all.iter().position(|m| m == self).unwrap_or(0) as i32;
+        all[(pos + delta).rem_euclid(all.len() as i32) as usize]
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// LCD color scheme
@@ -56,6 +110,14 @@ pub struct Config {
     pub ghosting: bool,
     /// CPU speed multiplier (1.0 = stock 4 MHz)
     pub cpu_rate: f32,
+    /// Timer speed multiplier (desktop: `--timer-rate`)
+    pub timer_rate: f32,
+    /// Minimum key repeat interval in ms (desktop: `--key-repeat-interval`)
+    pub key_repeat_ms: u64,
+    /// Apply cheat codes found in `ux0:/data/bbkemu/cheats/<game>.txt`
+    pub cheats: bool,
+    /// Model selection (desktop: `--model`)
+    pub model: ModelKind,
     /// Landscape orientation (rotates the 159x96 LCD 90 degrees)
     pub landscape: bool,
     /// Show the touch keyboard overlay on boot
@@ -72,6 +134,10 @@ impl Default for Config {
             theme: UiTheme::Grey,
             ghosting: true,
             cpu_rate: 1.0,
+            timer_rate: 1.0,
+            key_repeat_ms: 0,
+            cheats: false,
+            model: ModelKind::Auto,
             landscape: true,
             keyboard_on_boot: false,
             last_game: String::new(),
@@ -105,6 +171,22 @@ impl Config {
                         cfg.cpu_rate = rate.clamp(0.25, 8.0);
                     }
                 }
+                "timer_rate" => {
+                    if let Ok(rate) = value.parse::<f32>() {
+                        cfg.timer_rate = rate.clamp(0.25, 8.0);
+                    }
+                }
+                "key_repeat" | "key_repeat_ms" => {
+                    if let Ok(ms) = value.parse::<u64>() {
+                        cfg.key_repeat_ms = ms.min(1000);
+                    }
+                }
+                "cheats" => cfg.cheats = value == "1" || value.eq_ignore_ascii_case("true"),
+                "model" => {
+                    if let Some(m) = ModelKind::parse(value) {
+                        cfg.model = m;
+                    }
+                }
                 "landscape" => cfg.landscape = value == "1" || value.eq_ignore_ascii_case("true"),
                 "keyboard_on_boot" => {
                     cfg.keyboard_on_boot = value == "1" || value.eq_ignore_ascii_case("true")
@@ -123,10 +205,14 @@ impl Config {
 
     pub fn save(&self) {
         let body = format!(
-            "theme={}\nghosting={}\ncpu_rate={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
+            "theme={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
             self.theme.name(),
             if self.ghosting { 1 } else { 0 },
             self.cpu_rate,
+            self.timer_rate,
+            self.key_repeat_ms,
+            if self.cheats { 1 } else { 0 },
+            self.model.name(),
             if self.landscape { 1 } else { 0 },
             if self.keyboard_on_boot { 1 } else { 0 },
             self.scale,
