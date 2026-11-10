@@ -19,6 +19,7 @@ pub const APP_NAME_PAUSED: &str = "步步高模拟器 - 暂停";
 
 /// 设置页标题。
 pub const SETTINGS_TITLE: &str = "设置";
+pub const SETTINGS_CARD_TITLE: &str = "全部选项";
 
 /// 文件浏览器里返回上级目录的条目。
 pub const ENTRY_PARENT: &str = "..  上级目录";
@@ -30,7 +31,7 @@ pub const NO_GAMES: &str = "(该目录没有 .gam 游戏文件)";
 pub const KEYBOARD_FOOTER: &str = "SELECT: 显示/隐藏键盘";
 
 /// 设置页页脚。
-pub const SETTINGS_HINT: &str = "上下:选择  左右:修改  ×:确认  ○:返回";
+pub const SETTINGS_HINT: &str = "上下 选择   左右 修改   × 确认   ○ 返回";
 
 /// 存读档、载入等瞬时提示。
 pub const MSG_LOADED: &str = "已载入";
@@ -40,7 +41,66 @@ pub const MSG_NO_GAME: &str = "尚未载入游戏";
 
 /// 游戏列表页脚：操作提示 + 实时帧率。
 pub fn menu_hint(fps: f64) -> String {
-    format!("×:打开  ○:关闭  △:设置  {fps:.0} 帧/秒")
+    format!("× 启动   △ 设置   L/R 翻页   {fps:.0} 帧/秒")
+}
+
+/// 主页两栏的标题。
+pub const GAME_LIST_TITLE: &str = "游戏列表";
+pub const GAME_INFO_TITLE: &str = "游戏信息";
+
+/// 右侧信息栏的字段名。
+pub const FIELD_MODEL: &str = "机型";
+pub const FIELD_SIZE: &str = "大小";
+pub const FIELD_SAVE: &str = "存档";
+pub const FIELD_PATH: &str = "位置";
+
+/// 没有存档 / 有存档。
+pub const SAVE_PRESENT: &str = "有";
+pub const SAVE_MISSING: &str = "无";
+
+/// 信息栏底部的两个按钮。
+pub const BTN_START: &str = "启动游戏";
+pub const BTN_SETTINGS: &str = "设置";
+pub const BTN_OPEN: &str = "进入目录";
+
+/// 列表为空或没有选中游戏时，信息栏的占位文案。
+pub const INFO_EMPTY: &str = "选择一个游戏，× 启动";
+pub const INFO_DIR: &str = "目录";
+
+/// 设置页页脚改成与主页一致的按键写法。
+pub fn settings_hint() -> &'static str {
+    SETTINGS_HINT
+}
+
+/// 残影强度名称。
+pub fn ghost_level(level: u8) -> &'static str {
+    match level {
+        0 => "关",
+        1 => "弱",
+        2 => "中",
+        _ => "强",
+    }
+}
+
+/// 残影强度对应的淡化时长（60Hz 帧数），供核心使用。
+pub fn ghost_frames(level: u8) -> u8 {
+    match level {
+        0 => 0,
+        1 => 12,
+        2 => 22,
+        _ => 36,
+    }
+}
+
+/// 字节数 → `304.9 KB`。
+pub fn file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// 开机横幅：版本号 + 两个常用快捷键。
@@ -163,6 +223,26 @@ mod tests {
             MSG_NO_GAME.to_string(),
             menu_hint(60.0),
             banner("BBKEMU V0.20"),
+            GAME_LIST_TITLE.to_string(),
+            GAME_INFO_TITLE.to_string(),
+            FIELD_MODEL.to_string(),
+            FIELD_SIZE.to_string(),
+            FIELD_SAVE.to_string(),
+            FIELD_PATH.to_string(),
+            SAVE_PRESENT.to_string(),
+            SAVE_MISSING.to_string(),
+            BTN_START.to_string(),
+            BTN_SETTINGS.to_string(),
+            BTN_OPEN.to_string(),
+            INFO_EMPTY.to_string(),
+            INFO_DIR.to_string(),
+            settings_hint().to_string(),
+            file_size(304_900),
+            file_size(1_500_000),
+            ghost_level(0).to_string(),
+            ghost_level(1).to_string(),
+            ghost_level(2).to_string(),
+            ghost_level(3).to_string(),
             on_off(true).to_string(),
             rate(1.5),
             scale(5),

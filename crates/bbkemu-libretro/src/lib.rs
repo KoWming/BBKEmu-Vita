@@ -1063,7 +1063,7 @@ pub extern "C" fn retro_run() {
 
                 // 4. Render LCD with orientation support
                 #[allow(static_mut_refs)]
-                emu.render_lcd_with_orientation(&mut FRAMEBUFFER, false);
+                emu.render_lcd_with_orientation(&mut FRAMEBUFFER, 0);
 
                 // 5. Send video frame to frontend
                 if let Some(video_cb) = VIDEO_CB {

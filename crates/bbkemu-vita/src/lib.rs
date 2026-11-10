@@ -34,7 +34,7 @@ use bbkemu_core::save::SaveState;
 use config::Config;
 use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
 use text as ui_text;
-use ui::{MenuEntry, Ui};
+use ui::{InfoPanel, MenuEntry, Ui};
 use ui as ui_helpers;
 use vita::*;
 
@@ -42,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.20";
+const BUILD_TAG: &str = "BBKEMU V0.21";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -67,6 +67,9 @@ struct AppState {
     audio_ring: &'static AudioRing,
     audio_port: SceUID,
     last_frame_us: u64,
+    /// Measured frame period, fed to the LCD ghosting model so the trail
+    /// fades over a fixed number of milliseconds rather than frames.
+    frame_dt_us: u64,
     keyboard_visible: bool,
     menu_open: bool,
     menu_index: usize,
@@ -103,6 +106,8 @@ struct FileBrowser {
 struct FileEntry {
     name: String,
     is_dir: bool,
+    /// Size in bytes, shown in the list and the details card.
+    size: u64,
 }
 
 const SAVE_SRAM: &str = "ux0:/data/bbkemu/saves/sram.bin";
@@ -167,6 +172,7 @@ pub fn app_new() -> Box<AppState> {
         audio_ring,
         audio_port,
         last_frame_us: now_micros(),
+        frame_dt_us: FRAME_US,
         keyboard_visible: false,
         menu_open: false,
         menu_index: 0,
@@ -372,6 +378,7 @@ pub fn run_frame(state: &mut AppState) {
     // True frame period (start-to-start) for the on-screen fps readout.
     let dt = now_us.saturating_sub(state.last_frame_us);
     if dt > 0 && dt < 1_000_000 {
+        state.frame_dt_us = dt;
         let inst = 1_000_000.0 / dt as f64;
         state.fps = if state.fps <= 0.0 { inst } else { state.fps * 0.9 + inst * 0.1 };
     }
@@ -547,8 +554,13 @@ fn refresh_browser(browser: &mut FileBrowser) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_game = !is_dir && name.to_ascii_lowercase().ends_with(".gam");
         if is_dir || is_game {
+            let size = if is_game {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
             let list = if is_dir { &mut dirs } else { &mut games };
-            list.push(FileEntry { name, is_dir });
+            list.push(FileEntry { name, is_dir, size });
         }
     }
     dirs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -565,15 +577,88 @@ fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
     }
     for e in browser.entries.iter() {
         // Names are shown verbatim: the embedded 16x16 CJK font covers the
-        // GB2312 range, so "白中传奇.gam" no longer needs a "Game 03" alias.
+        // GB2312 range, so "一中传奇.gam" no longer needs a "Game 03" alias.
         let prefix = if e.is_dir { "[目录] " } else { "" };
-        items.push(MenuEntry::new(&format!("{prefix}{}", e.name)));
+        let label = format!("{prefix}{}", e.name);
+        items.push(if e.is_dir {
+            MenuEntry::new(&label)
+        } else {
+            // Right-aligned size, like the launcher the layout follows.
+            MenuEntry::with_value(&label, &ui_text::file_size(e.size))
+        });
     }
     if items.is_empty() {
         items.push(MenuEntry::new(ui_text::NO_GAMES));
     }
     items
 }
+
+/// Details card for the highlighted row: what it is, which machine it will
+/// run on, how big it is, whether a save exists and where it lives.
+fn info_panel(state: &AppState, browser: &FileBrowser) -> InfoPanel {
+    let offset = usize::from(browser.cwd != GAMES_DIR);
+    let idx = state.menu_index;
+
+    if offset == 1 && idx == 0 {
+        let parent = Path::new(&browser.cwd)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| GAMES_DIR.to_string());
+        return InfoPanel {
+            title: ui_text::ENTRY_PARENT.trim_start_matches('.').trim().to_string(),
+            fields: vec![(ui_text::FIELD_PATH.to_string(), parent)],
+            primary: ui_text::BTN_OPEN.to_string(),
+            empty: None,
+        };
+    }
+
+    let Some(entry) = browser.entries.get(idx.saturating_sub(offset)) else {
+        return InfoPanel::empty(ui_text::INFO_EMPTY);
+    };
+
+    if entry.is_dir {
+        return InfoPanel {
+            title: format!("[{}] {}", ui_text::INFO_DIR, entry.name),
+            fields: vec![(ui_text::FIELD_PATH.to_string(), browser.cwd.clone())],
+            primary: ui_text::BTN_OPEN.to_string(),
+            empty: None,
+        };
+    }
+
+    // Saves are per machine, not per cartridge: sram.bin/state.bin belong to
+    // the game that was loaded last, so a save only exists for that one.
+    let target = format!("{}/{}", browser.cwd, entry.name);
+    let saved = state.cfg.last_game == target && Path::new(SAVE_STATE).exists();
+    InfoPanel {
+        title: entry.name.clone(),
+        fields: vec![
+            (
+                ui_text::FIELD_MODEL.to_string(),
+                model_from_config(&state.cfg).id.to_string(),
+            ),
+            (
+                ui_text::FIELD_SIZE.to_string(),
+                ui_text::file_size(entry.size),
+            ),
+            (
+                ui_text::FIELD_SAVE.to_string(),
+                if saved {
+                    ui_text::SAVE_PRESENT
+                } else {
+                    ui_text::SAVE_MISSING
+                }
+                .to_string(),
+            ),
+            (ui_text::FIELD_PATH.to_string(), browser.cwd.clone()),
+        ],
+        primary: ui_text::BTN_START.to_string(),
+        empty: None,
+    }
+}
+
+/// Rows a single shoulder press skips; matches the list viewport
+/// (`(CARD_H - HEAD_H - 8) / ROW_H` in the UI layout).
+const LIST_PAGE: usize = 10;
 
 fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
     if state.menu_page == MenuPage::Settings {
@@ -613,6 +698,13 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
     }
     if down && prev & SCE_CTRL_DOWN == 0 {
         nav(&mut state.menu_index, 1, item_count);
+    }
+    // Shoulders jump a whole page, like the launcher the layout follows.
+    if buttons & SCE_CTRL_LTRIGGER != 0 && prev & SCE_CTRL_LTRIGGER == 0 {
+        nav(&mut state.menu_index, -(LIST_PAGE as i32), item_count);
+    }
+    if buttons & SCE_CTRL_RTRIGGER != 0 && prev & SCE_CTRL_RTRIGGER == 0 {
+        nav(&mut state.menu_index, LIST_PAGE as i32, item_count);
     }
     if confirm && prev & SCE_CTRL_CROSS == 0 {
         menu_activate(state);
@@ -685,10 +777,23 @@ fn render(state: &mut AppState) {
         // from one frame to the next, so the menu has no source of flicker.
         compose_menu(state);
     } else {
+        // Fade duration is expressed in milliseconds on the core side; passing
+        // the measured frame period keeps the trail equally smooth whether the
+        // host runs at 60 Hz or drops frames.
+        let dt_us = state.frame_dt_us.clamp(1_000, 200_000) as u32;
+        state.emu.set_lcd_frame_dt_us(dt_us);
         let fb = &mut state.frame_fb;
         let mut lcd_buf = vec![0u16; 159 * 96];
-        state.emu.render_lcd_with_orientation(&mut lcd_buf, state.cfg.ghosting);
+        let ghost = ui_text::ghost_frames(state.cfg.ghosting);
+        state.emu.render_lcd_with_orientation(&mut lcd_buf, ghost);
         blit_lcd(fb, &lcd_buf, state.cfg.landscape, state.cfg.scale as u8);
+        // Bezel: the LCD reads as a screen set into the machine, not a
+        // rectangle floating on black. Drawn after the blit so the inner black
+        // edge overlaps the panel by one pixel.
+        let (bx, by, bw, bh) = lcd_rect(state.cfg.landscape, state.cfg.scale as u8);
+        state
+            .ui
+            .draw_bezel(fb, bx, by, bw, bh);
         if state.keyboard_visible {
             state.ui.draw_keyboard(fb);
         }
@@ -709,6 +814,28 @@ fn render(state: &mut AppState) {
 /// Paint the menu over an opaque backdrop. Kept apart from [`render`] so the
 /// menu path provably never touches the emulated LCD.
 fn compose_menu(state: &mut AppState) {
+    // Page contents are assembled *before* the framebuffer is borrowed: the
+    // details panel reads the config and the file browser, which would clash
+    // with the mutable borrow of `frame_fb` used for drawing.
+    let fps = state.fps;
+    let games = matches!(state.menu_page, MenuPage::Games).then(|| {
+        let title = if state.running_game {
+            ui_text::APP_NAME_PAUSED
+        } else {
+            ui_text::APP_NAME
+        };
+        let (items, info) = match state.file_browser.as_ref() {
+            Some(browser) => (browser_items(browser), info_panel(state, browser)),
+            None => (Vec::new(), InfoPanel::empty(ui_text::INFO_EMPTY)),
+        };
+        (title.to_string(), items, info, state.menu_index)
+    });
+    let settings = matches!(state.menu_page, MenuPage::Settings).then(|| {
+        let rows = settings_rows(&state.cfg, state.running_game);
+        let selected = state.settings_index.min(rows.len().saturating_sub(1));
+        (rows, selected)
+    });
+
     let fb: &mut [u32] = &mut state.frame_fb;
     ui_helpers::fill_rect(
         fb,
@@ -718,32 +845,15 @@ fn compose_menu(state: &mut AppState) {
         SCREEN_HEIGHT as i32,
         ui_helpers::MENU_BG,
     );
-    match state.menu_page {
-        MenuPage::Games => {
-            let title = if state.running_game {
-                ui_text::APP_NAME_PAUSED
-            } else {
-                ui_text::APP_NAME
-            };
-            let items = match state.file_browser.as_ref() {
-                Some(browser) => browser_items(browser),
-                None => Vec::new(),
-            };
-            let hint = ui_text::menu_hint(state.fps);
-            let index = state.menu_index;
-            state.ui.draw_menu(fb, title, &items, index, &hint);
-        }
-        MenuPage::Settings => {
-            let rows = settings_rows(&state.cfg, state.running_game);
-            let selected = state.settings_index.min(rows.len().saturating_sub(1));
-            state.ui.draw_settings(
-                fb,
-                ui_text::SETTINGS_TITLE,
-                &rows,
-                selected,
-                ui_text::SETTINGS_HINT,
-            );
-        }
+
+    if let Some((title, items, info, index)) = games {
+        let index = index.min(items.len().saturating_sub(1));
+        let hint = ui_text::menu_hint(fps);
+        state.ui.draw_home(fb, &title, &items, index, &info, &hint);
+    } else if let Some((rows, selected)) = settings {
+        state
+            .ui
+            .draw_settings(fb, ui_text::SETTINGS_TITLE, &rows, selected, ui_text::settings_hint());
     }
 }
 
@@ -899,6 +1009,20 @@ fn max_scale(landscape: bool) -> usize {
     (crate::vita::SCREEN_WIDTH / w).min(crate::vita::SCREEN_HEIGHT / h).max(1)
 }
 
+/// Where the emulated panel lands on screen: `(x, y, width, height)` in
+/// pixels, centred, after applying the requested integer upscale. Shared by
+/// the blit and the bezel so the frame is drawn around the picture that is
+/// actually there.
+fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
+    let (lw, lh) = lcd_dims(landscape);
+    let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
+    let dw = (lw * scale) as i32;
+    let dh = (lh * scale) as i32;
+    let ox = (crate::vita::SCREEN_WIDTH as i32 - dw).max(0) / 2;
+    let oy = (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2;
+    (ox, oy, dw, dh)
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::lcd_dims;
@@ -949,14 +1073,12 @@ mod layout_tests {
 /// panel, so `landscape == true` keeps 159x96.
 pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
     let (lw, lh) = lcd_dims(landscape);
+    let (ox, oy, _dw, _dh) = lcd_rect(landscape, scale_cfg);
     let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
+    let ox = ox as usize;
+    let oy = oy as usize;
 
     fb.iter_mut().for_each(|p| *p = 0xFF1A1A1A);
-
-    let dw = lw * scale;
-    let dh = lh * scale;
-    let ox = ((SCREEN_WIDTH as i32 - dw as i32) / 2).max(0) as usize;
-    let oy = ((SCREEN_HEIGHT as i32 - dh as i32) / 2).max(0) as usize;
 
     for y in 0..lh {
         let src_row = &lcd[y * lw..(y + 1) * lw];
@@ -985,12 +1107,26 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
 mod preview_tests {
     use super::*;
     use crate::input_map::touch_keyboard;
-    use crate::ui::{MenuEntry, Ui};
+    use crate::ui::{InfoPanel, MenuEntry, Ui};
 
-    /// Composes the real boot screen (menu over the LCD panel) and writes a
-    /// PPM so the layout can be inspected without a Vita. Run with:
-    ///   BBKEMU_PREVIEW=/tmp/menu.ppm cargo test -p bbkemu-vita --release \
-    ///       preview -- --ignored --nocapture
+    /// Writes the framebuffer as a binary PPM; `script/preview-to-png.sh` (or
+    /// PIL on the host) turns it into a PNG for inspection.
+    fn write_ppm(path: &str, fb: &[u32]) {
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
+        for px in fb {
+            out.push((*px & 0xFF) as u8);
+            out.push(((*px >> 8) & 0xFF) as u8);
+            out.push(((*px >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(path, out).unwrap();
+        println!("wrote {path}");
+    }
+
+    /// Composes the real home screen (two panes over the opaque menu backdrop)
+    /// so the layout can be inspected without a Vita. Run with:
+    ///   BBKEMU_PREVIEW=/tmp/menu.ppm BBKEMU_GAMES=.../games \
+    ///       cargo test -p bbkemu-vita --release preview_menu_screen -- --ignored --nocapture
     #[test]
     #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
     fn preview_menu_screen() {
@@ -998,42 +1134,46 @@ mod preview_tests {
             return;
         };
 
-        let mut emu = Emulator::new(&MODEL_4980);
-        emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::GREY);
-        let mut lcd = vec![0u16; 159 * 96];
-        emu.render_lcd_with_orientation(&mut lcd, false);
-
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5);
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
+
+        let games = sample_games();
+        let items: Vec<MenuEntry> = games
+            .iter()
+            .map(|(name, size)| MenuEntry::with_value(name, &ui_text::file_size(*size)))
+            .collect();
+        let selected = 3.min(items.len().saturating_sub(1));
+        let (title, size) = games.get(selected).cloned().unwrap_or_default();
+        let info = InfoPanel {
+            title,
+            fields: vec![
+                (ui_text::FIELD_MODEL.to_string(), "a4980".to_string()),
+                (ui_text::FIELD_SIZE.to_string(), ui_text::file_size(size)),
+                (ui_text::FIELD_SAVE.to_string(), ui_text::SAVE_MISSING.to_string()),
+                (ui_text::FIELD_PATH.to_string(), GAMES_DIR.to_string()),
+            ],
+            primary: ui_text::BTN_START.to_string(),
+            empty: None,
+        };
 
         let ui = Ui::new(&touch_keyboard());
-        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
-        let items: Vec<MenuEntry> = sample_games()
-            .iter()
-            .map(|name| MenuEntry::new(name))
-            .collect();
-        ui.draw_menu(&mut fb, ui_text::APP_NAME, &items, 3, &ui_text::menu_hint(60.0));
-
-        let mut out = Vec::new();
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
-        for px in &fb {
-            out.push((*px & 0xFF) as u8);
-            out.push(((*px >> 8) & 0xFF) as u8);
-            out.push(((*px >> 16) & 0xFF) as u8);
-        }
-        std::fs::write(&path, out).unwrap();
-        println!("wrote {path}");
+        ui.draw_home(&mut fb, ui_text::APP_NAME, &items, selected, &info, &ui_text::menu_hint(60.0));
+        write_ppm(&path, &fb);
     }
 
     /// Game names used by the previews: the real bundled list when
-    /// `BBKEMU_GAMES` points at it, otherwise a representative sample.
-    fn sample_games() -> Vec<String> {
+    /// `BBKEMU_GAMES` points at it, otherwise a representative sample with
+    /// plausible cartridge sizes.
+    fn sample_games() -> Vec<(String, u64)> {
         if let Ok(dir) = std::env::var("BBKEMU_GAMES") {
-            let mut names: Vec<String> = std::fs::read_dir(&dir)
+            let mut names: Vec<(String, u64)> = std::fs::read_dir(&dir)
                 .map(|entries| {
                     entries
                         .filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .map(|e| {
+                            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                            (e.file_name().to_string_lossy().into_owned(), size)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1045,7 +1185,7 @@ mod preview_tests {
         [
             "DIYtheGAME.gam",
             "Eros\u{65b9}\u{5757}.gam",
-            "\u{767d}\u{4e2d}\u{4f20}\u{5947}.gam",
+            "\u{4e00}\u{4e2d}\u{4f20}\u{5947}.gam",
             "\u{642c}\u{8fd0}\u{5de5}.gam",
             "\u{6bd4}\u{5927}\u{5c0f}.gam",
             "\u{6b65}\u{6b65}\u{9ad8}\u{7f51}\u{53cb}\u{4ff1}\u{4e50}\u{90e8}.gam",
@@ -1054,7 +1194,7 @@ mod preview_tests {
             "\u{5927}\u{8bdd}\u{4e09}\u{56fd}.gam",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| (s.to_string(), 312_000))
         .collect()
     }
 
@@ -1075,18 +1215,9 @@ mod preview_tests {
             ui_text::SETTINGS_TITLE,
             &rows,
             2,
-            ui_text::SETTINGS_HINT,
+            ui_text::settings_hint(),
         );
-
-        let mut out = Vec::new();
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
-        for px in &fb {
-            out.push((*px & 0xFF) as u8);
-            out.push(((*px >> 8) & 0xFF) as u8);
-            out.push(((*px >> 16) & 0xFF) as u8);
-        }
-        std::fs::write(&path, out).unwrap();
-        println!("wrote {path}");
+        write_ppm(&path, &fb);
     }
 
     /// Soft keyboard preview: checks that the Chinese key captions fit inside
@@ -1099,32 +1230,17 @@ mod preview_tests {
             return;
         };
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        ui::fill_rect(
-            &mut fb,
-            0,
-            0,
-            SCREEN_WIDTH as i32,
-            SCREEN_HEIGHT as i32,
-            ui::MENU_BG,
-        );
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
         let ui = Ui::new(&touch_keyboard());
         ui.draw_keyboard(&mut fb);
-
-        let mut out = Vec::new();
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
-        for px in &fb {
-            out.push((*px & 0xFF) as u8);
-            out.push(((*px >> 8) & 0xFF) as u8);
-            out.push(((*px >> 16) & 0xFF) as u8);
-        }
-        std::fs::write(&path, out).unwrap();
-        println!("wrote {path}");
+        write_ppm(&path, &fb);
     }
 
     /// Composes what the emulator path actually shows after a game is loaded:
     /// the core renders in the orientation `load_game` installs, `blit_lcd`
-    /// places it on the panel. Guards the regression where `load_game` used the
-    /// unswapped orientation map and every game screen came out as streaks.
+    /// places it on the panel and the bezel frames it. Guards the regression
+    /// where `load_game` used the unswapped orientation map and every game
+    /// screen came out as streaks.
     ///   BBKEMU_PREVIEW=/tmp/game.ppm BBKEMU_GAME=...gam \
     ///   BBKEMU_FIRMWARE=.../roms/4980 cargo test -p bbkemu-vita --release \
     ///       preview_game_screen -- --ignored --nocapture
@@ -1159,20 +1275,60 @@ mod preview_tests {
             emu.run_frame();
         }
 
+        // Same upscale the frontend uses by default, so the preview shows the
+        // picture at the size a player actually sees.
+        let scale = std::env::var("BBKEMU_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5u8);
         let mut lcd = vec![0u16; 159 * 96];
-        emu.render_lcd_with_orientation(&mut lcd, true);
+        emu.render_lcd_with_orientation(&mut lcd, 0);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 0);
+        blit_lcd(&mut fb, &lcd, true, scale);
+        let (bx, by, bw, bh) = lcd_rect(true, scale);
+        Ui::new(&touch_keyboard()).draw_bezel(&mut fb, bx, by, bw, bh);
+        write_ppm(&out_path, &fb);
+    }
 
-        let mut out = Vec::new();
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
-        for px in &fb {
-            out.push((*px & 0xFF) as u8);
-            out.push(((*px >> 8) & 0xFF) as u8);
-            out.push(((*px >> 16) & 0xFF) as u8);
+    /// Ghosting preview: the same frame faded for a few frames after a full
+    /// black refresh, so the trail can be inspected for banding. Writes the
+    /// raw panel at 1x.
+    ///   BBKEMU_PREVIEW=/tmp/ghost.ppm cargo test -p bbkemu-vita --release \
+    ///       preview_ghosting -- --ignored --nocapture
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
+    fn preview_ghosting() {
+        let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
+            return;
+        };
+        let mut lcd = bbkemu_core::lcd::Lcd::new();
+        let mut theme = bbkemu_core::lcd::LcdTheme::GREEN;
+        theme.ghosting = ui_text::ghost_frames(3);
+        let mut buf = vec![0u16; 159 * 96];
+        let mut pixels = [false; 159 * 96];
+
+        // A three-column bar sweeps across the panel one column per frame; the
+        // still is taken mid-sweep, so what lands in the picture is the trail
+        // the bar leaves behind.
+        for step in 0..260 {
+            pixels = [false; 159 * 96];
+            let head = (step as i32 % 200) - 20;
+            for y in 0..96 {
+                for dx in 0..3 {
+                    let x = head + dx;
+                    if x >= 0 && (x as usize) < 159 {
+                        pixels[y * 159 + x as usize] = true;
+                    }
+                }
+            }
+            lcd.render_with_ghosting(&mut buf, &pixels, &theme);
         }
-        std::fs::write(&out_path, out).unwrap();
-        println!("wrote {out_path}");
+
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &buf, true, 5);
+        let (bx, by, bw, bh) = lcd_rect(true, 5);
+        Ui::new(&[]).draw_bezel(&mut fb, bx, by, bw, bh);
+        write_ppm(&path, &fb);
     }
 }
 
@@ -1217,7 +1373,10 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
     let mut rows = vec![
         (SETTING_LABELS[SET_SCALE].to_string(), ui_text::scale(cfg.scale)),
         (SETTING_LABELS[SET_THEME].to_string(), cfg.theme.label().to_string()),
-        (SETTING_LABELS[SET_GHOSTING].to_string(), on_off(cfg.ghosting)),
+        (
+            SETTING_LABELS[SET_GHOSTING].to_string(),
+            ui_text::ghost_level(cfg.ghosting).to_string(),
+        ),
         (SETTING_LABELS[SET_SCREEN].to_string(), ui_text::screen(cfg.landscape).to_string()),
         (SETTING_LABELS[SET_MODEL].to_string(), cfg.model.label().to_string()),
         (SETTING_LABELS[SET_CPU].to_string(), ui_text::rate(cfg.cpu_rate)),
@@ -1357,7 +1516,11 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
             apply_config(state);
         }
         SET_GHOSTING => {
-            state.cfg.ghosting = !state.cfg.ghosting;
+            // Four steps rather than on/off: the trail is the part of the
+            // picture users tune most, and a single toggle either shows none
+            // or too much.
+            let next = state.cfg.ghosting as i32 + delta;
+            state.cfg.ghosting = next.rem_euclid(4) as u8;
             apply_config(state);
         }
         SET_SCREEN => {
@@ -1421,7 +1584,7 @@ mod settings_tests {
     fn values_reflect_config() {
         let mut cfg = Config::default();
         cfg.scale = 4;
-        cfg.ghosting = false;
+        cfg.ghosting = 0;
         cfg.landscape = false;
         let rows = settings_rows(&cfg, false);
         assert_eq!(rows[SET_SCALE].0, "缩放");

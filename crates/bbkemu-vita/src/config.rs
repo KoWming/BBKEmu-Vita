@@ -127,8 +127,10 @@ impl ModelKind {
 pub struct Config {
     /// LCD color scheme
     pub theme: UiTheme,
-    /// Emulated LCD ghosting effect (true = on)
-    pub ghosting: bool,
+    /// Emulated LCD ghosting strength: 0 = off, 1 = light, 2 = normal,
+    /// 3 = strong. Stored as a number; the old `true`/`false` spelling is
+    /// still accepted when loading so existing config files keep working.
+    pub ghosting: u8,
     /// CPU speed multiplier (1.0 = stock 4 MHz)
     pub cpu_rate: f32,
     /// Timer speed multiplier (desktop: `--timer-rate`)
@@ -153,7 +155,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: UiTheme::Grey,
-            ghosting: true,
+            ghosting: 2,
             cpu_rate: 1.0,
             timer_rate: 1.0,
             key_repeat_ms: 0,
@@ -185,7 +187,15 @@ impl Config {
                         cfg.theme = t;
                     }
                 }
-                "ghosting" => cfg.ghosting = value != "0" && !value.eq_ignore_ascii_case("false"),
+                "ghosting" => {
+                    cfg.ghosting = if value.eq_ignore_ascii_case("true") {
+                        2
+                    } else if value.eq_ignore_ascii_case("false") {
+                        0
+                    } else {
+                        value.parse::<u8>().unwrap_or(2).min(3)
+                    }
+                }
                 "cpu_rate" => {
                     if let Ok(rate) = value.parse::<f32>() {
                         // clamped by core on use; keep sane bounds here too
@@ -228,7 +238,7 @@ impl Config {
         let body = format!(
             "theme={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
             self.theme.name(),
-            if self.ghosting { 1 } else { 0 },
+            self.ghosting,
             self.cpu_rate,
             self.timer_rate,
             self.key_repeat_ms,

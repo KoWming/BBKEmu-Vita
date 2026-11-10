@@ -582,6 +582,11 @@ impl Emulator {
         self.input.min_repeat_interval()
     }
 
+    /// Reported frame duration, used to keep the ghosting fade time-based.
+    pub fn set_lcd_frame_dt_us(&mut self, dt_us: u32) {
+        self.lcd.set_frame_dt_us(dt_us);
+    }
+
     /// Render LCD to boolean buffer (true = foreground, false = background)
     pub fn render_lcd_buffer(&mut self) -> [bool; 159 * 96] {
         let mut pixels = [false; 159 * 96];
@@ -610,12 +615,16 @@ impl Emulator {
         pixels
     }
 
-    /// Render LCD to RGB565 buffer
-    pub fn render_lcd(&mut self, buf: &mut [u16], ghosting: bool) {
-        let theme = self.lcd_theme;
+    /// Render LCD to RGB565 buffer.
+    ///
+    /// `ghosting` is the fade length in 60 Hz frames (0 turns the effect off
+    /// entirely), so callers can offer several strengths instead of a toggle.
+    pub fn render_lcd(&mut self, buf: &mut [u16], ghosting: u8) {
+        let mut theme = self.lcd_theme;
+        theme.ghosting = ghosting;
         let pixels = self.render_lcd_buffer();
 
-        if ghosting {
+        if theme.ghosting > 0 {
             self.lcd.render_with_ghosting(buf, &pixels, &theme);
         } else {
             for i in 0..159 * 96 {
@@ -624,14 +633,16 @@ impl Emulator {
         }
     }
 
-    /// Render LCD to RGB565 buffer with orientation support
-    pub fn render_lcd_with_orientation(&mut self, buf: &mut [u16], ghosting: bool) {
-        let theme = self.lcd_theme;
+    /// Render LCD to RGB565 buffer with orientation support. `ghosting` is
+    /// the fade length in 60 Hz frames (0 disables the effect).
+    pub fn render_lcd_with_orientation(&mut self, buf: &mut [u16], ghosting: u8) {
+        let mut theme = self.lcd_theme;
+        theme.ghosting = ghosting;
         let pixels = self.render_lcd_buffer();
 
         match self.lcd_orientation {
             LcdOrientation::Portrait => {
-                if ghosting {
+                if theme.ghosting > 0 {
                     self.lcd.render_with_ghosting(buf, &pixels, &theme);
                 } else {
                     for i in 0..159 * 96 {
@@ -641,7 +652,7 @@ impl Emulator {
             }
             LcdOrientation::Landscape => {
                 let mut portrait = [0u16; 159 * 96];
-                if ghosting {
+                if theme.ghosting > 0 {
                     self.lcd
                         .render_with_ghosting(&mut portrait, &pixels, &theme);
                 } else {

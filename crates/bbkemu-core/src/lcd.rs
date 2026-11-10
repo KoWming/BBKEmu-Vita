@@ -102,12 +102,83 @@ impl LcdTheme {
     }
 }
 
+/// Resolution of the ghosting accumulator. The fade is tracked with 512
+/// steps instead of one step per frame, so the residual image can advance by
+/// fractions of a step every frame and still land on a clean endpoint. With
+/// only ~20 steps (the old `i8` model) each frame of the fade jumped more than
+/// one 5-bit colour level, which reads as a coarse staircase rather than a
+/// smooth decay.
+const GHOST_STEPS: u16 = 512;
+const GHOST_LUT_LEN: usize = GHOST_STEPS as usize + 1;
+
+/// Perceived brightness of a ghosting pixel, in 0..=255.
+///
+/// The LCD cell responds asymmetrically: turning on is fast (charge driven),
+/// turning off is a slow discharge. `RISE` therefore eases out (bright
+/// immediately, then settles) and `FALL` eases in (drops quickly, then leaves
+/// a long faint tail), which is what the panel actually looks like.
+const fn build_rise_lut() -> [u8; GHOST_LUT_LEN] {
+    let mut lut = [0u8; GHOST_LUT_LEN];
+    let mut i = 0usize;
+    while i < GHOST_LUT_LEN {
+        let f = (i as u32 * 255) / GHOST_STEPS as u32;
+        let inv = 255 - f;
+        lut[i] = (255 - (inv * inv) / 255) as u8;
+        i += 1;
+    }
+    lut
+}
+
+const fn build_fall_lut() -> [u8; GHOST_LUT_LEN] {
+    let mut lut = [0u8; GHOST_LUT_LEN];
+    let mut i = 0usize;
+    while i < GHOST_LUT_LEN {
+        let f = (i as u32 * 255) / GHOST_STEPS as u32;
+        lut[i] = ((f * f) / 255) as u8;
+        i += 1;
+    }
+    lut
+}
+
+static GHOST_RISE: [u8; GHOST_LUT_LEN] = build_rise_lut();
+
+/// Frames a freshly lit dot needs to reach full ink at 60 Hz.
+///
+/// The discharge tail is what the eye reads as ghosting, so it gets the whole
+/// configured span; the charge is quick (a couple of frames) - otherwise new
+/// content would fade in through a haze and the picture would never look
+/// crisp.
+const GHOST_RISE_FRAMES: u64 = 2;
+static GHOST_FALL: [u8; GHOST_LUT_LEN] = build_fall_lut();
+
+/// Expand a 5- or 6-bit colour channel to 8 bits (bit replication).
+#[inline(always)]
+const fn expand5(v: u16) -> u32 {
+    let c = (v & 0x1F) as u32;
+    (c << 3) | (c >> 2)
+}
+
+#[inline(always)]
+const fn expand6(v: u16) -> u32 {
+    let c = (v & 0x3F) as u32;
+    (c << 2) | (c >> 4)
+}
+
+/// x / 255 for x <= 65535 without a division.
+#[inline(always)]
+const fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
 /// LCD framebuffer
 pub struct Lcd {
     /// Pixel buffer (true = foreground, false = background)
     pixels: [bool; FRAMEBUFFER_SIZE],
-    /// Ghosting effect accumulator
-    ghosting: [i8; FRAMEBUFFER_SIZE],
+    /// Ghosting effect accumulator, 0..=GHOST_STEPS
+    ghost: [u16; FRAMEBUFFER_SIZE],
+    /// Time covered by the last rendered frame, used to advance the fade so
+    /// its duration in milliseconds is frame-rate independent.
+    frame_dt_us: u32,
     /// Cursor X position
     cursor_x: u8,
     /// Cursor Y position
@@ -126,7 +197,8 @@ impl Lcd {
     pub fn new() -> Self {
         Self {
             pixels: [false; FRAMEBUFFER_SIZE],
-            ghosting: [0; FRAMEBUFFER_SIZE],
+            ghost: [0; FRAMEBUFFER_SIZE],
+            frame_dt_us: 16_667,
             cursor_x: 0,
             cursor_y: 0,
             dirty: true,
@@ -246,43 +318,61 @@ impl Lcd {
         }
     }
 
-    /// Render with ghosting effect
+    /// Tell the LCD how much wall-clock time the next rendered frame covers,
+    /// so the ghosting fade keeps a constant duration in milliseconds no
+    /// matter whether the frontend runs at 30, 60 or 120 Hz.
+    pub fn set_frame_dt_us(&mut self, dt_us: u32) {
+        self.frame_dt_us = dt_us.clamp(1_000, 200_000);
+    }
+
+    /// Advance the ghosting accumulator for one frame and blend the result
+    /// into an RGB565 buffer.
+    ///
+    /// `theme.ghosting` is the fade length in 60 Hz frames (0 disables the
+    /// effect). Blending happens in 8-bit linear space and is quantised once
+    /// at the end, so the ramp between the two panel colours keeps every
+    /// intermediate level instead of stepping through the 5-bit targets.
     pub fn render_with_ghosting(
         &mut self,
         buf: &mut [u16],
         pixels: &[bool; FRAMEBUFFER_SIZE],
         theme: &LcdTheme,
     ) {
-        let bg_r = ((theme.bg >> 11) & 0x1F) as i32;
-        let bg_g = ((theme.bg >> 6) & 0x1F) as i32;
-        let bg_b = (theme.bg & 0x1F) as i32;
-        let fg_r = ((theme.fg >> 11) & 0x1F) as i32;
-        let fg_g = ((theme.fg >> 6) & 0x1F) as i32;
-        let fg_b = (theme.fg & 0x1F) as i32;
+        let bg_r = expand5(theme.bg >> 11);
+        let bg_g = expand6(theme.bg >> 5);
+        let bg_b = expand5(theme.bg);
+        let fg_r = expand5(theme.fg >> 11);
+        let fg_g = expand6(theme.fg >> 5);
+        let fg_b = expand5(theme.fg);
 
-        // Integer blend: alpha in 1/256 units replaces the previous
-        // per-pixel-per-channel f32 division. ghosting ranges 0..=ghost_max
-        // (theme value, at least 1), so scaling by 256/ghost_max keeps the
-        // mapping exact at both endpoints and never overflows i32.
-        let ghost_max = (theme.ghosting.max(1)) as i32;
-        let scale = 256 / ghost_max;
+        let fall_span_us = theme.ghosting.max(1) as u64 * 16_667;
+        // Both advances are derived from the measured frame period, so a fade
+        // lasts the same number of milliseconds at 30, 60 or 120 Hz.
+        let dt = self.frame_dt_us as u64;
+        let rise = (dt * GHOST_STEPS as u64 / (GHOST_RISE_FRAMES * 16_667)).clamp(1, GHOST_STEPS as u64) as u16;
+        let fall = (dt * GHOST_STEPS as u64 / fall_span_us).clamp(1, 64) as u16;
 
         for (i, pixel) in buf.iter_mut().enumerate().take(FRAMEBUFFER_SIZE) {
-            // Update ghosting accumulator
-            if pixels[i] {
-                if self.ghosting[i] < theme.ghosting as i8 {
-                    self.ghosting[i] += 1;
+            let g = &mut self.ghost[i];
+            let lit = pixels[i];
+            if lit {
+                if *g < GHOST_STEPS {
+                    *g = (*g + rise).min(GHOST_STEPS);
                 }
-            } else if self.ghosting[i] > 0 {
-                self.ghosting[i] -= 1;
+            } else if *g > 0 {
+                *g = g.saturating_sub(fall);
             }
 
-            // Blend colors (a = coverage of foreground in 1/256 units)
-            let a = self.ghosting[i] as i32 * scale;
-            let r = ((bg_r * (256 - a) + fg_r * a) >> 8) & 0x1F;
-            let g = ((bg_g * (256 - a) + fg_g * a) >> 8) & 0x1F;
-            let b = ((bg_b * (256 - a) + fg_b * a) >> 8) & 0x1F;
-            *pixel = ((r as u16) << 11) | ((g as u16) << 6) | b as u16;
+            let a = if lit {
+                GHOST_RISE[*g as usize] as u32
+            } else {
+                GHOST_FALL[*g as usize] as u32
+            };
+            let inv = 255 - a;
+            let r = div255(bg_r * inv + fg_r * a);
+            let g8 = div255(bg_g * inv + fg_g * a);
+            let b = div255(bg_b * inv + fg_b * a);
+            *pixel = (((r as u16) >> 3) << 11) | (((g8 as u16) >> 2) << 5) | ((b as u16) >> 3);
         }
     }
 
@@ -356,5 +446,132 @@ impl<'a> GlyphView<'a> {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod ghosting_tests {
+    use super::*;
+
+    /// Both ramps must be monotonically brightening and cover the full range,
+    /// otherwise a lit dot could settle below full ink (washed-out picture) or
+    /// a dark dot could never fully clear.
+    #[test]
+    fn ramps_cover_the_full_range_monotonically() {
+        for lut in [&GHOST_RISE, &GHOST_FALL] {
+            assert_eq!(lut[0], 0, "ramp must start at the background");
+            assert_eq!(lut[GHOST_LUT_LEN - 1], 255, "ramp must reach full ink");
+            for w in lut.windows(2) {
+                assert!(w[1] >= w[0], "ramp is not monotonic: {w:?}");
+            }
+        }
+    }
+
+    fn theme(frames: u8) -> LcdTheme {
+        let mut theme = LcdTheme::GREY;
+        theme.ghosting = frames;
+        theme
+    }
+
+    fn channel565(rgb: u16, shift: u16, mask: u16) -> u32 {
+        ((rgb >> shift) & mask) as u32
+    }
+
+    /// A dot held on must sit at full ink; the fog must not leak into content
+    /// that never changes.
+    #[test]
+    fn steady_light_stays_at_full_ink() {
+        let mut lcd = Lcd::new();
+        let lit = [true; FRAMEBUFFER_SIZE];
+        let th = theme(22);
+        let mut buf = [0u16; FRAMEBUFFER_SIZE];
+        for _ in 0..60 {
+            lcd.render_with_ghosting(&mut buf, &lit, &th);
+        }
+        let fg = th.fg;
+        let got = buf[0];
+        // Within one 5-bit level of the theme ink.
+        assert!(
+            (channel565(got, 11, 0x1F) as i32 - channel565(fg, 11, 0x1F) as i32).abs() <= 1,
+            "steady dot is not at full ink: {got:04x} vs {fg:04x}"
+        );
+    }
+
+    /// Sum of the three channels, i.e. how the pixel reads to the eye. On a
+    /// light panel with dark ink the value climbs back to the background
+    /// level as the trail drains.
+    fn lum(rgb: u16) -> i32 {
+        (channel565(rgb, 11, 0x1F) + channel565(rgb, 5, 0x3F) + channel565(rgb, 0, 0x1F)) as i32
+    }
+
+    /// The whole point of the accumulator: the trail has to fade away through
+    /// many small steps rather than a handful of jumps.
+    #[test]
+    fn trail_decays_smoothly_and_reaches_background() {
+        let mut lcd = Lcd::new();
+        let th = theme(22);
+        let lit = [true; FRAMEBUFFER_SIZE];
+        let dark = [false; FRAMEBUFFER_SIZE];
+        let mut buf = [0u16; FRAMEBUFFER_SIZE];
+        for _ in 0..60 {
+            lcd.render_with_ghosting(&mut buf, &lit, &th);
+        }
+        let full_ink = lum(buf[0]);
+        assert!(full_ink < 10, "lit dot is not at full ink: {full_ink}");
+
+        let mut samples = Vec::new();
+        for _ in 0..40 {
+            lcd.render_with_ghosting(&mut buf, &dark, &th);
+            samples.push(lum(buf[0]));
+        }
+        for w in samples.windows(2) {
+            assert!(w[1] >= w[0], "trail darkened while fading out: {w:?}");
+        }
+        // 22 frames to cross ~106 luminance levels: a coarse ramp would jump a
+        // quarter of the range at a time, a smooth one stays under a tenth.
+        let worst = samples
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 12, "fade steps by {worst} levels per frame: {samples:?}");
+        let distinct = {
+            let mut seen = samples.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            seen.len()
+        };
+        assert!(distinct >= 10, "fade only produced {distinct} distinct levels: {samples:?}");
+        assert_eq!(samples[samples.len() - 1], lum(th.bg), "trail never cleared");
+        assert!(samples[0] > full_ink, "first faded frame was still at full ink");
+    }
+
+    /// Same fade duration at half the frame rate: the accumulator advance is
+    /// scaled by the measured frame period, so 30 fps needs about half as many
+    /// frames to clear.
+    #[test]
+    fn fade_duration_is_frame_rate_independent() {
+        fn frames_to_clear(dt_us: u32) -> usize {
+            let mut lcd = Lcd::new();
+            lcd.set_frame_dt_us(dt_us);
+            let th = theme(22);
+            let lit = [true; FRAMEBUFFER_SIZE];
+            let dark = [false; FRAMEBUFFER_SIZE];
+            let mut buf = [0u16; FRAMEBUFFER_SIZE];
+            for _ in 0..120 {
+                lcd.render_with_ghosting(&mut buf, &lit, &th);
+            }
+            let bg = channel565(th.bg, 11, 0x1F);
+            for frame in 1..120 {
+                lcd.render_with_ghosting(&mut buf, &dark, &th);
+                if channel565(buf[0], 11, 0x1F) == bg {
+                    return frame;
+                }
+            }
+            120
+        }
+        let at60 = frames_to_clear(16_667);
+        let at30 = frames_to_clear(33_333);
+        assert!(at30 * 2 <= at60 + 4, "30 fps cleared in {at30}, 60 fps in {at60}");
     }
 }

@@ -1,17 +1,23 @@
-//! Software rasterized UI overlay drawn directly into the 960x544 ABGR
-//! framebuffer: touch keyboard, on-screen messages, emulator menu.
+//! Software rasterized UI drawn directly into the 960x544 ABGR framebuffer:
+//! the two-pane home screen, the settings page, the touch keyboard, the
+//! in-game bezel and transient messages.
 //!
 //! Text uses the 8x8 ASCII font from `bbkemu-core::font_data` plus the
 //! embedded 16x16 CJK bitmap font (see [`crate::cjk_font`]), so game names
-//! such as `白中传奇.gam` render verbatim; no external font library is needed.
+//! such as `一中传奇.gam` render verbatim; no external font library is needed.
+//!
+//! Layout follows the reference launcher the user asked for: a title strip on
+//! top, a scrolling game list on the left, a details card on the right with
+//! the launch button, and a key-hint strip along the bottom. The palette is
+//! BBK-flavoured - deep slate chrome, a green "LCD" accent for selection and
+//! the primary action, amber for values (the machine's own label ink).
 
 use bbkemu_core::font_data::{get_font_bitmap, FONT_DATA};
 use bbkemu_core::input::BbkKey;
 
 use crate::cjk_font;
-use crate::text;
-
 use crate::input_map::TouchKey;
+use crate::text;
 use crate::vita::SCREEN_HEIGHT;
 use crate::vita::SCREEN_WIDTH;
 
@@ -21,21 +27,99 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | (r as u32)
 }
 
-const KEYBOARD_BG: u32 = rgba(24, 24, 28, 216);
-const KEYBOARD_KEY: u32 = rgba(58, 58, 66, 230);
+// --- palette ---------------------------------------------------------------
+
+/// Page background behind the cards (also the opaque menu backdrop).
+pub const MENU_BG: u32 = rgba(16, 18, 22, 255);
+/// Title strip / key-hint strip.
+const BAR_BG: u32 = rgba(23, 26, 32, 255);
+/// Card body.
+const PANEL_BG: u32 = rgba(31, 35, 43, 255);
+/// Card header strip.
+const PANEL_HEAD: u32 = rgba(38, 43, 52, 255);
+/// Hairline borders and dividers.
+const LINE: u32 = rgba(56, 63, 75, 255);
+/// Scrollbar groove, deliberately darker than a border.
+const TRACK: u32 = rgba(40, 45, 54, 255);
+/// Selected row fill.
+pub const MENU_SEL: u32 = rgba(33, 84, 122, 255);
+/// LCD-green accent (selection edge, primary button rim).
+const GREEN: u32 = rgba(126, 217, 87, 255);
+/// Primary button fill.
+const PRIMARY: u32 = rgba(36, 112, 70, 255);
+/// Values / highlights.
+pub const ACCENT: u32 = rgba(255, 200, 87, 255);
+pub const TEXT_MAIN: u32 = rgba(236, 240, 246, 255);
+pub const TEXT_DIM: u32 = rgba(146, 154, 166, 255);
+
+const KEYBOARD_BG: u32 = rgba(20, 22, 27, 235);
+const KEYBOARD_KEY: u32 = rgba(56, 62, 72, 245);
 const KEYBOARD_KEY_PRESSED: u32 = rgba(210, 210, 120, 255);
-pub const MENU_BG: u32 = rgba(28, 30, 34, 255);
-const MENU_BORDER: u32 = rgba(120, 200, 255, 255);
-const MENU_SEL: u32 = rgba(60, 110, 170, 255);
-const TEXT_MAIN: u32 = rgba(235, 235, 235, 255);
-const TEXT_DIM: u32 = rgba(150, 150, 158, 255);
-const ACCENT: u32 = rgba(255, 200, 80, 255);
+
+// --- geometry --------------------------------------------------------------
+
+const TOP_H: i32 = 46;
+const BOTTOM_H: i32 = 44;
+const PAD: i32 = 14;
+/// Left (list) card width; the details card takes the rest.
+const LIST_W: i32 = 424;
+const CARD_Y: i32 = TOP_H + 6;
+const CARD_H: i32 = SCREEN_HEIGHT as i32 - BOTTOM_H - 6 - CARD_Y;
+const HEAD_H: i32 = 30;
+const ROW_H: i32 = 38;
 
 pub struct Ui {
     /// Keys with their live pressed state for highlight rendering.
     pub keyboard: Vec<(TouchKey, bool)>,
     /// Optional translucent message line with expiry (ms since boot).
     message: Option<(String, u64)>,
+}
+
+/// One row of the game list.
+#[derive(Clone)]
+pub struct MenuEntry {
+    pub label: String,
+    /// Right-aligned secondary text (usually the file size).
+    pub value: Option<String>,
+}
+
+impl MenuEntry {
+    pub fn new(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            value: None,
+        }
+    }
+
+    pub fn with_value(label: &str, value: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            value: Some(value.to_string()),
+        }
+    }
+}
+
+/// Everything the right-hand card shows about the highlighted entry.
+#[derive(Clone, Default)]
+pub struct InfoPanel {
+    /// Big heading: game name, directory name, or empty.
+    pub title: String,
+    /// Formatted `字段 / 值` rows.
+    pub fields: Vec<(String, String)>,
+    /// Label of the primary button (`启动游戏` / `进入目录`); empty when the
+    /// highlighted row cannot be launched.
+    pub primary: String,
+    /// Placeholder text when nothing is highlighted.
+    pub empty: Option<String>,
+}
+
+impl InfoPanel {
+    pub fn empty(message: &str) -> Self {
+        Self {
+            empty: Some(message.to_string()),
+            ..Default::default()
+        }
+    }
 }
 
 impl Ui {
@@ -50,6 +134,7 @@ impl Ui {
         self.message = Some((msg.to_string(), now_ms));
     }
 
+    #[allow(dead_code)]
     pub fn clear_message(&mut self) {
         self.message = None;
     }
@@ -68,13 +153,257 @@ impl Ui {
         }
     }
 
+    // -- home screen --------------------------------------------------------
+
+    /// Two-pane home screen: game list on the left, details on the right.
+    ///
+    /// The list is a scrolling viewport, not a panel sized to the item count:
+    /// a directory easily holds 150+ games, and a panel that tall used to be
+    /// centred at a negative y and vanish off-screen entirely.
+    pub fn draw_home(
+        &self,
+        fb: &mut [u32],
+        title: &str,
+        items: &[MenuEntry],
+        selected: usize,
+        info: &InfoPanel,
+        hint: &str,
+    ) {
+        self.draw_shell(fb, title, &format!("{}/{}", (selected + 1).min(items.len()), items.len()), hint);
+
+        let list_x = PAD;
+        let info_x = PAD + LIST_W + 10;
+        let info_w = SCREEN_WIDTH as i32 - info_x - PAD;
+
+        self.draw_card(fb, list_x, CARD_Y, LIST_W, CARD_H, text::GAME_LIST_TITLE);
+        self.draw_card(fb, info_x, CARD_Y, info_w, CARD_H, text::GAME_INFO_TITLE);
+
+        self.draw_list(fb, list_x, items, selected);
+        self.draw_info(fb, info_x, info_w, info);
+    }
+
+    /// Title strip + key-hint strip shown on every page.
+    fn draw_shell(&self, fb: &mut [u32], title: &str, counter: &str, hint: &str) {
+        fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, TOP_H, BAR_BG);
+        fill_rect(fb, 0, TOP_H - 2, SCREEN_WIDTH as i32, 2, LINE);
+        // Green tick before the title, echoing the LCD edge of the machine.
+        fill_rect(fb, PAD, TOP_H / 2 - 8, 4, 16, GREEN);
+        let tx = PAD + 12;
+        draw_text(fb, tx, 15, clip_text(title, 600, 2), TEXT_MAIN, 2);
+        let cw = text_width(counter, 2);
+        draw_text(fb, SCREEN_WIDTH as i32 - PAD - cw, 15, counter, ACCENT, 2);
+
+        fill_rect(fb, 0, SCREEN_HEIGHT as i32 - BOTTOM_H, SCREEN_WIDTH as i32, BOTTOM_H, BAR_BG);
+        fill_rect(fb, 0, SCREEN_HEIGHT as i32 - BOTTOM_H, SCREEN_WIDTH as i32, 2, LINE);
+        draw_text(
+            fb,
+            PAD,
+            SCREEN_HEIGHT as i32 - BOTTOM_H + 14,
+            clip_text(hint, SCREEN_WIDTH as i32 - 2 * PAD, 2),
+            TEXT_DIM,
+            2,
+        );
+    }
+
+    /// Card frame: header strip with a title and a hairline body border.
+    fn draw_card(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, title: &str) {
+        fill_rect(fb, x, y, w, h, PANEL_BG);
+        fill_rect(fb, x, y, w, HEAD_H, PANEL_HEAD);
+        fill_rect(fb, x, y + HEAD_H, w, 1, LINE);
+        // 1px outline, drawn last so the header cannot cover it.
+        for (px, py, pw, ph) in [
+            (x, y, w, 1),
+            (x, y + h - 1, w, 1),
+            (x, y, 1, h),
+            (x + w - 1, y, 1, h),
+        ] {
+            fill_rect(fb, px, py, pw, ph, LINE);
+        }
+        draw_text(fb, x + 14, y + 8, clip_text(title, w - 28, 2), TEXT_DIM, 2);
+    }
+
+    fn draw_list(&self, fb: &mut [u32], x: i32, items: &[MenuEntry], selected: usize) {
+        let top = CARD_Y + HEAD_H + 4;
+        let visible = ((CARD_H - HEAD_H - 8) / ROW_H).max(1) as usize;
+        let rows = items.len().min(visible);
+        let first = if items.len() <= visible {
+            0
+        } else {
+            let half = visible / 2;
+            selected.saturating_sub(half).min(items.len() - visible)
+        };
+
+        for (row, idx) in (first..first + rows).enumerate() {
+            let item = &items[idx];
+            let iy = top + row as i32 * ROW_H;
+            let is_sel = idx == selected;
+            if is_sel {
+                fill_rect(fb, x + 4, iy, LIST_W - 8, ROW_H - 4, MENU_SEL);
+                fill_rect(fb, x + 4, iy, 4, ROW_H - 4, GREEN);
+            }
+            let color = if is_sel { TEXT_MAIN } else { TEXT_DIM };
+            let text_x = x + 18;
+            let value_w = item.value.as_deref().map(|v| text_width(v, 2) + 26).unwrap_or(0);
+            let label = clip_text(&item.label, LIST_W - 36 - value_w, 2);
+            draw_text(fb, text_x, iy + 10, label, color, 2);
+            if let Some(value) = item.value.as_deref() {
+                let vx = x + LIST_W - 24 - text_width(value, 2);
+                draw_text(fb, vx, iy + 10, value, TEXT_DIM, 2);
+            }
+        }
+
+        if items.is_empty() {
+            draw_text(fb, x + 18, top + 10, text::NO_GAMES, TEXT_DIM, 2);
+        }
+
+        // Thin scrollbar on the card's right edge: with 150+ cartridges the
+        // viewport only ever shows a slice, so the position needs to be
+        // visible at a glance.
+        if items.len() > visible {
+            let track_x = x + LIST_W - 9;
+            let track_h = rows as i32 * ROW_H - 6;
+            fill_rect(fb, track_x, top, 3, track_h, TRACK);
+            let thumb_h = ((visible as i32 * track_h) / items.len() as i32).max(24);
+            let span = (track_h - thumb_h).max(1);
+            let pos = (first as i32 * span) / (items.len() - visible).max(1) as i32;
+            fill_rect(fb, track_x, top + pos, 3, thumb_h, TEXT_DIM);
+        }
+    }
+
+    fn draw_info(&self, fb: &mut [u32], x: i32, w: i32, info: &InfoPanel) {
+        let inner = w - 36;
+        let mut y = CARD_Y + HEAD_H + 16;
+
+        if info.title.is_empty() {
+            if let Some(msg) = info.empty.as_deref() {
+                draw_text(fb, x + 18, y, clip_text(msg, inner, 2), TEXT_DIM, 2);
+            }
+            self.draw_buttons(fb, x, w, info);
+            return;
+        }
+
+        // Heading: scale 4 keeps ASCII and 16px CJK at the same 32px height.
+        draw_text(fb, x + 18, y, clip_text(&info.title, inner, 4), ACCENT, 4);
+        y += 44;
+        fill_rect(fb, x + 18, y, inner, 1, LINE);
+        y += 14;
+
+        for (label, value) in &info.fields {
+            draw_text(fb, x + 18, y, clip_text(label, 80, 2), TEXT_DIM, 2);
+            draw_text(
+                fb,
+                x + 100,
+                y,
+                clip_text(value, inner - 82, 2),
+                TEXT_MAIN,
+                2,
+            );
+            y += 28;
+        }
+
+        self.draw_buttons(fb, x, w, info);
+    }
+
+    /// Primary (launch) and secondary (settings) buttons along the card floor.
+    fn draw_buttons(&self, fb: &mut [u32], x: i32, w: i32, info: &InfoPanel) {
+        let h = 44;
+        let by = CARD_Y + CARD_H - h - 16;
+        let gap = 12;
+        let bw = (w - 36 - gap) / 2;
+
+        if !info.primary.is_empty() {
+            let bx = x + 18;
+            fill_rect(fb, bx, by, bw, h, PRIMARY);
+            fill_rect(fb, bx, by, bw, 2, GREEN);
+            self.center_label(fb, bx, by, bw, h, &format!("\u{00D7} {}", info.primary), TEXT_MAIN);
+        }
+
+        let bx = x + 18 + bw + gap;
+        fill_rect(fb, bx, by, bw, h, PANEL_HEAD);
+        fill_rect(fb, bx, by, bw, 1, LINE);
+        fill_rect(fb, bx, by + h - 1, bw, 1, LINE);
+        fill_rect(fb, bx, by, 1, h, LINE);
+        fill_rect(fb, bx + bw - 1, by, 1, h, LINE);
+        self.center_label(fb, bx, by, bw, h, &format!("\u{25B3} {}", text::BTN_SETTINGS), TEXT_MAIN);
+    }
+
+    fn center_label(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str, color: u32) {
+        let tw = text_width(label, 2);
+        draw_text(fb, x + (w - tw).max(2) / 2, y + (h - 16) / 2, label, color, 2);
+    }
+
+    // -- settings page ------------------------------------------------------
+
+    /// Settings page: label on the left, current value right aligned.
+    pub fn draw_settings(
+        &self,
+        fb: &mut [u32],
+        title: &str,
+        rows: &[(String, String)],
+        selected: usize,
+        hint: &str,
+    ) {
+        self.draw_shell(fb, title, &format!("{}/{}", selected + 1, rows.len()), hint);
+
+        let x = 130;
+        let w = SCREEN_WIDTH as i32 - 260;
+        self.draw_card(fb, x, CARD_Y, w, CARD_H, text::SETTINGS_CARD_TITLE);
+
+        let row_h = 30;
+        let top = CARD_Y + HEAD_H + 4;
+        let visible = ((CARD_H - HEAD_H - 8) / row_h).max(1) as usize;
+        let count = rows.len().min(visible);
+        let first = if rows.len() <= visible {
+            0
+        } else {
+            let half = visible / 2;
+            selected.saturating_sub(half).min(rows.len() - visible)
+        };
+
+        for (row, idx) in (first..first + count).enumerate() {
+            let (label, value) = &rows[idx];
+            let iy = top + row as i32 * row_h;
+            let is_sel = idx == selected;
+            if is_sel {
+                fill_rect(fb, x + 4, iy, w - 8, row_h - 2, MENU_SEL);
+                fill_rect(fb, x + 4, iy, 4, row_h - 2, GREEN);
+            }
+            let color = if is_sel { TEXT_MAIN } else { TEXT_DIM };
+            draw_text(fb, x + 18, iy + 7, clip_text(label, w / 2 - 40, 2), color, 2);
+            if !value.is_empty() {
+                let v = clip_text(value, w / 2 - 60, 2);
+                let vx = x + w - 22 - text_width(v, 2);
+                draw_text(fb, vx, iy + 7, v, ACCENT, 2);
+            }
+        }
+    }
+
+    // -- in-game chrome -----------------------------------------------------
+
+    /// Thin bezel around the emulated LCD so it reads as a screen set into the
+    /// machine instead of a rectangle floating on black.
+    pub fn draw_bezel(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32) {
+        // Outer frame, then a darker gap, then the LCD itself.
+        for i in 0..3 {
+            fill_rect(fb, x - 4 - i, y - 4 - i, w + 8 + 2 * i, 1, LINE);
+            fill_rect(fb, x - 4 - i, y + h + 3 + i, w + 8 + 2 * i, 1, LINE);
+            fill_rect(fb, x - 4 - i, y - 4 - i, 1, h + 8 + 2 * i, LINE);
+            fill_rect(fb, x + w + 3 + i, y - 4 - i, 1, h + 8 + 2 * i, LINE);
+        }
+        fill_rect(fb, x - 1, y - 1, w + 2, 1, rgba(0, 0, 0, 255));
+        fill_rect(fb, x - 1, y + h, w + 2, 1, rgba(0, 0, 0, 255));
+        fill_rect(fb, x - 1, y - 1, 1, h + 2, rgba(0, 0, 0, 255));
+        fill_rect(fb, x + w, y - 1, 1, h + 2, rgba(0, 0, 0, 255));
+    }
+
+    // -- overlays -----------------------------------------------------------
+
     /// Draw the touch keyboard overlay.
     pub fn draw_keyboard(&self, fb: &mut [u32]) {
         let origin_x = SCREEN_WIDTH as i32 - 510; // right aligned
         let origin_y = SCREEN_HEIGHT as i32 - 480; // bottom aligned
         let scale = 3; // 8px glyph * 3 = 24px cells
 
-        // Panel background
         fill_rect(fb, origin_x, origin_y, 500, 470, KEYBOARD_BG);
 
         for (k, pressed) in &self.keyboard {
@@ -86,7 +415,6 @@ impl Ui {
             fill_rect(fb, x, y, w, h, color);
 
             // 按键名走 `text::key_label`：功能键是中文，字母数字保持原样。
-            // 中文按 16px 一字宽，因此用真实字宽居中（原来按字节数估宽会偏）。
             let label = clip_text(text::key_label(k.key), w - 8, 2);
             let label_w = text_width(label, 2);
             let tx = x + ((w - label_w).max(2)) / 2;
@@ -104,156 +432,17 @@ impl Ui {
         );
     }
 
-    /// Draw the emulator menu with a scrolling viewport.
-    ///
-    /// A game directory easily holds 100+ entries; a panel sized to the item
-    /// count would be taller than the screen and get pushed off it entirely
-    /// (y goes negative). So the panel is capped to the screen and only a
-    /// window of rows around `selected` is drawn.
-    pub fn draw_menu(
-        &self,
-        fb: &mut [u32],
-        title: &str,
-        items: &[MenuEntry],
-        selected: usize,
-        hint: &str,
-    ) {
-        let width = 700.min(SCREEN_WIDTH as i32 - 40);
-        let item_h = 34;
-        let header_h = 54;
-        let footer_h = 34;
-        let max_height = SCREEN_HEIGHT as i32 - 40;
-
-        let visible_rows = (((max_height - header_h - footer_h) / item_h).max(1)) as usize;
-        let rows_shown = items.len().min(visible_rows);
-        let height = header_h + rows_shown as i32 * item_h + footer_h;
-
-        let x = (SCREEN_WIDTH as i32 - width) / 2;
-        let y = (SCREEN_HEIGHT as i32 - height) / 2;
-
-        self.draw_panel(fb, x, y, width, height, title);
-
-        // Scroll window: keep `selected` centred where possible.
-        let first = if items.len() <= visible_rows {
-            0
-        } else {
-            let half = visible_rows / 2;
-            selected.saturating_sub(half).min(items.len() - visible_rows)
-        };
-
-        for (row, idx) in (first..first + rows_shown).enumerate() {
-            let item = &items[idx];
-            let iy = y + header_h + row as i32 * item_h;
-            if idx == selected {
-                fill_rect(fb, x + 12, iy - 2, width - 24, item_h - 2, MENU_SEL);
-            }
-            let color = if idx == selected { TEXT_MAIN } else { TEXT_DIM };
-            let label = clip_text(&item.label, width - 80, 2);
-            draw_text(fb, x + 28, iy + 8, label, color, 2);
-            if let Some(value) = item.value.as_deref() {
-                let clipped = clip_text(value, 200, 2);
-                let vx = x + width - 28 - text_width(clipped, 2);
-                draw_text(fb, vx, iy + 8, clipped, color, 2);
-            }
-        }
-
-        // Scroll position / count indicator on the footer line.
-        let pos = format!("{}/{}", selected + 1, items.len());
-        let footer = format!("{pos}  {hint}");
-        let footer = clip_text(&footer, width - 40, 2);
-        draw_text(fb, x + 20, y + height - 26, footer, TEXT_DIM, 2);
-    }
-
-    /// Settings page: label on the left, current value right aligned.
-    pub fn draw_settings(
-        &self,
-        fb: &mut [u32],
-        title: &str,
-        rows: &[(String, String)],
-        selected: usize,
-        hint: &str,
-    ) {
-        let width = 700.min(SCREEN_WIDTH as i32 - 40);
-        let item_h = 34;
-        let header_h = 54;
-        let footer_h = 34;
-        let max_height = SCREEN_HEIGHT as i32 - 40;
-        let visible_rows = (((max_height - header_h - footer_h) / item_h).max(1)) as usize;
-        let rows_shown = rows.len().min(visible_rows);
-        let height = header_h + rows_shown as i32 * item_h + footer_h;
-        let x = (SCREEN_WIDTH as i32 - width) / 2;
-        let y = (SCREEN_HEIGHT as i32 - height) / 2;
-
-        self.draw_panel(fb, x, y, width, height, title);
-
-        let first = if rows.len() <= visible_rows {
-            0
-        } else {
-            let half = visible_rows / 2;
-            selected.saturating_sub(half).min(rows.len() - visible_rows)
-        };
-        for (row, idx) in (first..first + rows_shown).enumerate() {
-            let (label, value) = &rows[idx];
-            let iy = y + header_h + row as i32 * item_h;
-            if idx == selected {
-                fill_rect(fb, x + 12, iy - 2, width - 24, item_h - 2, MENU_SEL);
-            }
-            let color = if idx == selected { TEXT_MAIN } else { TEXT_DIM };
-            let label = clip_text(label, width / 2, 2);
-            draw_text(fb, x + 28, iy + 8, label, color, 2);
-            if !value.is_empty() {
-                let value_clipped = clip_text(value, width / 2 - 60, 2);
-                let vx = x + width - 28 - text_width(value_clipped, 2);
-                draw_text(fb, vx, iy + 8, value_clipped, ACCENT, 2);
-            }
-        }
-        draw_text(fb, x + 20, y + height - 26, clip_text(hint, width - 40, 2), TEXT_DIM, 2);
-    }
-
-    /// Border + opaque background + title, shared by both panels.
-    fn draw_panel(&self, fb: &mut [u32], x: i32, y: i32, width: i32, height: i32, title: &str) {
-        for i in 0..4 {
-            fill_rect(fb, x - i, y - i, width + 2 * i, height + 2 * i, MENU_BORDER);
-        }
-        fill_rect(fb, x, y, width, height, MENU_BG);
-        // 标题用 scale 4：ASCII 与 16x16 汉字都是 32px 高，混排不会一大一小。
-        draw_text(fb, x + 20, y + 12, clip_text(title, width - 40, 4), ACCENT, 4);
-    }
-
     /// Draw the transient status message at the top of the screen.
     pub fn draw_message(&self, fb: &mut [u32], now_ms: u64) {
         if let Some((msg, at)) = &self.message {
-            // 2 second toast
             if now_ms.saturating_sub(*at) > 2000 {
                 return;
             }
-            // 中文一字 16px、ASCII 两字节才 16px，必须按真实字宽量，不能按字节数。
             let w = (text_width(msg, 2) + 40).min(SCREEN_WIDTH as i32 - 20);
             let x = (SCREEN_WIDTH as i32 - w) / 2;
-            fill_rect(fb, x, 8, w, 40, MENU_BG);
-            draw_text(fb, x + 20, 18, clip_text(msg, w - 40, 2), TEXT_MAIN, 2);
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct MenuEntry {
-    pub label: String,
-    pub value: Option<String>,
-}
-
-impl MenuEntry {
-    pub fn new(label: &str) -> Self {
-        Self {
-            label: label.to_string(),
-            value: None,
-        }
-    }
-
-    pub fn with_value(label: &str, value: &str) -> Self {
-        Self {
-            label: label.to_string(),
-            value: Some(value.to_string()),
+            fill_rect(fb, x, 56, w, 40, BAR_BG);
+            fill_rect(fb, x, 94, w, 2, GREEN);
+            draw_text(fb, x + 20, 66, clip_text(msg, w - 40, 2), TEXT_MAIN, 2);
         }
     }
 }
@@ -317,8 +506,8 @@ pub fn clip_text(text: &str, max_px: i32, scale: u32) -> &str {
 ///
 /// ASCII uses the 8x8 core font at `scale`; every other character uses the
 /// embedded 16x16 CJK bitmap at `scale / 2` so both are the same height.
-/// Characters with no glyph fall back to a small box, keeping the advance
-/// predictable for column alignment.
+/// Characters with no glyph fall back to a small double dash, keeping the
+/// advance predictable for column alignment.
 pub fn draw_text(fb: &mut [u32], x: i32, y: i32, text: &str, color: u32, scale: u32) -> i32 {
     let mut cursor = x;
     for c in text.chars() {
@@ -391,6 +580,7 @@ fn draw_glyph(fb: &mut [u32], x: i32, y: i32, glyph: &[u8; 8], color: u32, scale
 }
 
 /// Whether a byte sequence contains only drawable ASCII.
+#[allow(dead_code)]
 pub fn is_ascii_drawable(text: &str) -> bool {
     text.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
@@ -403,10 +593,23 @@ mod tests {
     use super::*;
     use crate::input_map::touch_keyboard;
 
-    const HINT: &str = "×:打开  ○:关闭";
+    const HINT: &str = "× 启动   △ 设置";
 
     fn fb() -> Vec<u32> {
         vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT]
+    }
+
+    fn info(name: &str) -> InfoPanel {
+        InfoPanel {
+            title: name.to_string(),
+            fields: vec![
+                ("机型".to_string(), "4980".to_string()),
+                ("大小".to_string(), "304.9 KB".to_string()),
+                ("存档".to_string(), "有".to_string()),
+            ],
+            primary: text::BTN_START.to_string(),
+            empty: None,
+        }
     }
 
     /// Long game lists used to produce a panel taller than the screen, which
@@ -419,11 +622,11 @@ mod tests {
 
         for selected in [0usize, 75, 151] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "步步高模拟器", &items, selected, HINT);
+            ui.draw_home(&mut buffer, "步步高模拟器", &items, selected, &info("Game 75"), HINT);
             let painted = buffer.iter().filter(|p| **p != 0).count();
             assert!(
-                painted > 100_000,
-                "menu with 152 items painted only {painted} px (selected={selected}) - off-screen?"
+                painted > 200_000,
+                "home with 152 items painted only {painted} px (selected={selected}) - off-screen?"
             );
         }
     }
@@ -435,8 +638,7 @@ mod tests {
         let items: Vec<MenuEntry> = (0..200).map(|i| MenuEntry::new(&format!("G{i}"))).collect();
         for selected in [0usize, 1, 50, 199] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "测", &items, selected, HINT);
-            // The selection highlight colour must appear somewhere on screen.
+            ui.draw_home(&mut buffer, "测", &items, selected, &info("G50"), HINT);
             assert!(
                 buffer.iter().any(|p| *p == MENU_SEL),
                 "selection highlight missing for selected={selected}"
@@ -449,20 +651,49 @@ mod tests {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let mut buffer = fb();
-        ui.draw_menu(&mut buffer, "步步高模拟器", &[], 0, HINT);
-        assert!(buffer.iter().any(|p| *p != 0), "empty menu drew nothing");
+        ui.draw_home(
+            &mut buffer,
+            "步步高模拟器",
+            &[],
+            0,
+            &InfoPanel::empty(text::INFO_EMPTY),
+            HINT,
+        );
+        assert!(buffer.iter().any(|p| *p != 0), "empty home drew nothing");
     }
 
-    /// CJK names used to collapse into "Game 03 .gam"; they must draw ink now
-    /// that the 16x16 bitmap font is embedded.
+    /// The two panes must not overlap: the list card ends before the info card
+    /// starts, otherwise long names would be painted twice on top of each
+    /// other.
+    #[test]
+    fn panes_do_not_overlap() {
+        let list_right = PAD + LIST_W;
+        let info_left = PAD + LIST_W + 10;
+        assert!(info_left > list_right);
+        assert_eq!(info_left + (SCREEN_WIDTH as i32 - info_left - PAD) + PAD, SCREEN_WIDTH as i32);
+    }
+
+    /// The launch button and the selected row share the green accent; both are
+    /// the primary affordances of the home screen.
+    #[test]
+    fn home_paints_primary_button_and_selection() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let items: Vec<MenuEntry> = (0..12).map(|i| MenuEntry::new(&format!("game{i}.gam"))).collect();
+        let mut buffer = fb();
+        ui.draw_home(&mut buffer, "步步高模拟器", &items, 3, &info("game3.gam"), HINT);
+        assert!(buffer.iter().any(|p| *p == PRIMARY), "no primary button");
+        assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selected row");
+        assert!(buffer.iter().any(|p| *p == GREEN), "no accent edge");
+    }
+
     #[test]
     fn cjk_labels_paint_pixels() {
         let mut buffer = fb();
         let before = buffer.iter().filter(|p| **p != 0).count();
-        let end = draw_text(&mut buffer, 40, 40, "白中传奇", TEXT_MAIN, 2);
+        let end = draw_text(&mut buffer, 40, 40, "一中传奇", TEXT_MAIN, 2);
         let after = buffer.iter().filter(|p| **p != 0).count();
         assert!(after > before + 200, "CJK text painted only {} px", after - before);
-        // Four 16px wide glyphs at scale 2.
         assert_eq!(end, 40 + 4 * 16);
     }
 
@@ -475,16 +706,14 @@ mod tests {
 
     #[test]
     fn clip_text_counts_cjk_as_two_columns() {
-        // 16px per CJK glyph at scale 2: 40px fits exactly two glyphs.
-        assert_eq!(clip_text("白中传奇", 40, 2), "白中");
+        assert_eq!(clip_text("一中传奇", 40, 2), "一中");
         assert_eq!(clip_text("abcdef", 40, 2), "ab");
         assert_eq!(clip_text("abc", 400, 2), "abc");
     }
 
     #[test]
     fn mixed_text_advance_matches_ascii_width() {
-        // "白" (16px) + "A" (16px) at scale 2.
-        assert_eq!(text_width("白A", 2), 32);
+        assert_eq!(text_width("中A", 2), 32);
     }
 
     #[test]
@@ -494,16 +723,16 @@ mod tests {
         let rows = vec![
             ("缩放".to_string(), "5倍".to_string()),
             ("主题".to_string(), "灰".to_string()),
-            ("残影".to_string(), "开".to_string()),
+            ("残影".to_string(), "中".to_string()),
         ];
         let mut buffer = fb();
-        ui.draw_settings(&mut buffer, "设置", &rows, 1, "上下:选择  左右:修改");
+        ui.draw_settings(&mut buffer, "设置", &rows, 1, text::settings_hint());
         assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selection highlight");
         assert!(buffer.iter().any(|p| *p == ACCENT), "no accent value text");
     }
 
-    /// The menu backdrop must be fully opaque: whatever was painted before
-    /// (in particular a game frame) may not survive underneath, otherwise a
+    /// The menu backdrop must be fully opaque: whatever was painted before (in
+    /// particular a game frame) may not survive underneath, otherwise a
     /// changing LCD image would show through as flicker.
     #[test]
     fn menu_backdrop_is_opaque() {
@@ -514,7 +743,7 @@ mod tests {
         let mut black = vec![0xFF000000u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         for fb in [&mut white, &mut black] {
             fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, MENU_BG);
-            ui.draw_menu(fb, "步步高模拟器", &items, 3, "hint");
+            ui.draw_home(fb, "步步高模拟器", &items, 3, &info("game3.gam"), HINT);
         }
         assert_eq!(white, black, "menu pixels depend on the previous frame");
     }
