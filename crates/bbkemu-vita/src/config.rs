@@ -59,6 +59,63 @@ impl UiTheme {
     }
 }
 
+/// How the 159x96 panel is blown up to the 960x544 screen.
+///
+/// The panel is 5.7 times smaller than the display, so the upscale is what the
+/// picture mostly looks like: a hard nearest-neighbour block can read as fat
+/// squares, while the dot matrix that faked the segment gaps darkened the whole
+/// field. `Bilinear` smooths it like the photo of a real panel and is the
+/// default; the block modes stay available for people who want crisp pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScreenFilter {
+    /// Bilinear smoothing (no grid, no darkening).
+    Bilinear,
+    /// Nearest neighbour with a soft, evenly blended cell border.
+    Soft,
+    /// Plain nearest neighbour: hard blocks.
+    Sharp,
+    /// Nearest neighbour with dark segment gaps drawn between the dots.
+    Dots,
+}
+
+impl ScreenFilter {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" | "bilinear" | "smooth" => Some(Self::Bilinear),
+            "soft" => Some(Self::Soft),
+            "sharp" | "nearest" => Some(Self::Sharp),
+            "dots" | "dot" | "grid" => Some(Self::Dots),
+            _ => None,
+        }
+    }
+
+    /// 写进 config.txt 的键值（保持英文，兼容旧存档）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::Soft => "soft",
+            Self::Sharp => "sharp",
+            Self::Dots => "dots",
+        }
+    }
+
+    /// 设置页上显示的中文名。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Bilinear => "双线性",
+            Self::Soft => "平滑",
+            Self::Sharp => "锐利",
+            Self::Dots => "点阵",
+        }
+    }
+
+    pub fn cycle(&self, delta: i32) -> Self {
+        let all = [Self::Bilinear, Self::Soft, Self::Sharp, Self::Dots];
+        let pos = all.iter().position(|f| f == self).unwrap_or(0) as i32;
+        all[(pos + delta).rem_euclid(all.len() as i32) as usize]
+    }
+}
+
 /// Which BBK model to emulate.
 ///
 /// The desktop build takes this from `--model`; on Vita there is no command
@@ -141,6 +198,8 @@ pub struct Config {
     pub cheats: bool,
     /// Model selection (desktop: `--model`)
     pub model: ModelKind,
+    /// How the panel is upscaled to the screen
+    pub render: ScreenFilter,
     /// Landscape orientation (rotates the 159x96 LCD 90 degrees)
     pub landscape: bool,
     /// Show the touch keyboard overlay on boot
@@ -161,6 +220,7 @@ impl Default for Config {
             key_repeat_ms: 0,
             cheats: false,
             model: ModelKind::Auto,
+            render: ScreenFilter::Bilinear,
             landscape: true,
             keyboard_on_boot: false,
             last_game: String::new(),
@@ -218,6 +278,11 @@ impl Config {
                         cfg.model = m;
                     }
                 }
+                "render" | "filter" => {
+                    if let Some(f) = ScreenFilter::parse(value) {
+                        cfg.render = f;
+                    }
+                }
                 "landscape" => cfg.landscape = value == "1" || value.eq_ignore_ascii_case("true"),
                 "keyboard_on_boot" => {
                     cfg.keyboard_on_boot = value == "1" || value.eq_ignore_ascii_case("true")
@@ -236,7 +301,7 @@ impl Config {
 
     pub fn save(&self) {
         let body = format!(
-            "theme={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
+            "theme={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
             self.theme.name(),
             self.ghosting,
             self.cpu_rate,
@@ -244,6 +309,7 @@ impl Config {
             self.key_repeat_ms,
             if self.cheats { 1 } else { 0 },
             self.model.name(),
+            self.render.name(),
             if self.landscape { 1 } else { 0 },
             if self.keyboard_on_boot { 1 } else { 0 },
             self.scale,

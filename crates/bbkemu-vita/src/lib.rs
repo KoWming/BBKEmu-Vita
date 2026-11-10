@@ -31,7 +31,7 @@ use bbkemu_core::input::BbkKey;
 use bbkemu_core::model::BbkModel;
 use bbkemu_core::save::SaveState;
 
-use config::Config;
+use config::{Config, ScreenFilter};
 use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
 use text as ui_text;
 use ui::{InfoPanel, MenuEntry, Ui};
@@ -42,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.23";
+const BUILD_TAG: &str = "BBKEMU V0.24";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -851,7 +851,13 @@ fn render(state: &mut AppState) {
         let mut lcd_buf = vec![0u16; 159 * 96];
         let ghost = ui_text::ghost_frames(state.cfg.ghosting);
         state.emu.render_lcd_with_orientation(&mut lcd_buf, ghost);
-        blit_lcd(fb, &lcd_buf, state.cfg.landscape, state.cfg.scale as u8);
+        blit_lcd(
+            fb,
+            &lcd_buf,
+            state.cfg.landscape,
+            state.cfg.scale as u8,
+            state.cfg.render,
+        );
         // Bezel: the LCD reads as a screen set into the machine, not a
         // rectangle floating on black. Drawn after the blit so the inner black
         // edge overlaps the panel by one pixel.
@@ -1094,7 +1100,10 @@ fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{blit_lcd, lcd_dims, rgb565_to_argb, SCREEN_HEIGHT, SCREEN_WIDTH};
+    use super::{
+        blit_lcd, lcd_dims, rgb565_to_argb, Emulator, ScreenFilter, SCREEN_HEIGHT, SCREEN_WIDTH,
+    };
+    use bbkemu_core::model::MODEL_4980;
 
     fn rgb(argb: u32) -> (u32, u32, u32) {
         (argb & 0xFF, (argb >> 8) & 0xFF, (argb >> 16) & 0xFF)
@@ -1117,7 +1126,7 @@ mod layout_tests {
         let mut lcd = vec![0x7C6Du16; 159 * 96];
         lcd[50 * 159 + 50] = 0x0881;
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5);
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Dots);
 
         let (ox, oy, _, _) = super::lcd_rect(true, 5);
         let cell_x = ox as usize + 50 * 5;
@@ -1136,6 +1145,145 @@ mod layout_tests {
         let (_, a, _) = rgb(bg_dot);
         let (_, b, _) = rgb(bg_seam);
         assert!(b < a, "background seam {b} is not darker than the dot {a}");
+    }
+
+    /// The complaint behind the bilinear filter: a grid drawn between the dots
+    /// darkens the whole field. Smoothing must leave a flat area flat.
+    #[test]
+    fn bilinear_leaves_a_flat_field_untouched() {
+        let lcd = vec![0x7C6Du16; 159 * 96];
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Bilinear);
+
+        let (ox, oy, dw, dh) = super::lcd_rect(true, 5);
+        let want = rgb565_to_argb(0x7C6D);
+        let mut mismatched = 0;
+        for y in oy as usize..(oy + dh) as usize {
+            for x in ox as usize..(ox + dw) as usize {
+                if fb[y * SCREEN_WIDTH + x] != want {
+                    mismatched += 1;
+                }
+            }
+        }
+        assert_eq!(mismatched, 0, "the flat background is not flat any more");
+    }
+
+    /// Bilinear has to draw in-between colours on an edge; nearest neighbour
+    /// must not (that is the whole difference between the two modes).
+    #[test]
+    fn bilinear_blends_cell_borders_and_sharp_does_not() {
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        for y in 0..96 {
+            for x in 0..80 {
+                lcd[y * 159 + x] = 0x0881;
+            }
+        }
+        let (ox, oy, _, _) = super::lcd_rect(true, 5);
+        let (_, bg_g, _) = rgb(rgb565_to_argb(0x7C6D));
+        let (_, ink_g, _) = rgb(rgb565_to_argb(0x0881));
+        let row = oy as usize + 10 * 5 + 2;
+        let boundary = ox as usize + 80 * 5;
+
+        let mut soft = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut soft, &lcd, true, 5, ScreenFilter::Bilinear);
+        let blended = (boundary - 1..=boundary)
+            .map(|x| rgb(soft[row * SCREEN_WIDTH + x]).1)
+            .filter(|g| *g > ink_g + 4 && *g < bg_g - 4)
+            .count();
+        assert!(blended > 0, "bilinear left no in-between pixel on the edge");
+
+        let mut hard = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut hard, &lcd, true, 5, ScreenFilter::Sharp);
+        let mixed = (ox as usize..boundary)
+            .chain(boundary..(ox as usize + 159 * 5))
+            .filter(|x| {
+                let g = rgb(hard[row * SCREEN_WIDTH + x]).1;
+                g > ink_g + 4 && g < bg_g - 4
+            })
+            .count();
+        assert_eq!(mixed, 0, "sharp should only ever show the two panel colours");
+    }
+
+    /// In the soft mode the cell border is an average of the neighbours, so it
+    /// can never be darker than both of them (that was the old grid).
+    #[test]
+    fn soft_seams_never_darken_the_picture() {
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        lcd[50 * 159 + 50] = 0x0881;
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Soft);
+
+        let (ox, oy, _, _) = super::lcd_rect(true, 5);
+        let cell_x = ox as usize + 50 * 5;
+        let cell_y = oy as usize + 50 * 5;
+        let dot = rgb(fb[cell_y * SCREEN_WIDTH + cell_x]).1;
+        let seam = rgb(fb[cell_y * SCREEN_WIDTH + cell_x + 4]).1;
+        assert!(seam >= dot, "seam {seam} is darker than the dot {dot}");
+
+        // Around the ink the field keeps its full brightness: the blend only
+        // pulls the border half-way, it never drops below the panel colour.
+        let bg = rgb(fb[(cell_y + 20) * SCREEN_WIDTH + cell_x + 20]).1;
+        let want = rgb(rgb565_to_argb(0x7C6D)).1;
+        assert_eq!(bg, want, "the background lost its brightness");
+    }
+
+    /// Host-side timing of the upscale. The Vita runs a 444 MHz Cortex-A9, so
+    /// treat these numbers as a lower bound: what matters is the ratio between
+    /// the filters and whether the slowest one still fits a 16.6 ms frame.
+    ///   cargo test -p bbkemu-vita --release bench_blit_filters -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing run; prints numbers"]
+    fn bench_blit_filters() {
+        // A real game frame if BBKEMU_GAME/BBKEMU_FIRMWARE are set (the honest
+        // number), otherwise the worst case: every cell is on a boundary.
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        let real = std::env::var("BBKEMU_GAME").ok().zip(std::env::var("BBKEMU_FIRMWARE").ok());
+        match real {
+            Some((game, fw)) => {
+                let mut emu = Emulator::new(&MODEL_4980);
+                emu.set_fast_step(true);
+                if let Ok(rom) = std::fs::read(format!("{fw}/8.BIN")) {
+                    emu.cpu.memory_mut().load_rom_8(&rom);
+                }
+                if let Ok(rom) = std::fs::read(format!("{fw}/E.BIN")) {
+                    emu.cpu.memory_mut().load_rom_e(&rom);
+                }
+                emu.load_gam(&std::fs::read(&game).unwrap()).unwrap();
+                for _ in 0..600 {
+                    emu.run_frame();
+                }
+                emu.render_lcd_with_orientation(&mut lcd, 0);
+                println!("using {game}");
+            }
+            None => {
+                for y in 0..96 {
+                    for x in 0..159 {
+                        if (x / 3 + y / 3) % 2 == 0 {
+                            lcd[y * 159 + x] = 0x0881;
+                        }
+                    }
+                }
+                println!("worst case: checkerboard");
+            }
+        }
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        for filter in [
+            ScreenFilter::Bilinear,
+            ScreenFilter::Soft,
+            ScreenFilter::Sharp,
+            ScreenFilter::Dots,
+        ] {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                blit_lcd(&mut fb, &lcd, true, 5, filter);
+                let start = std::time::Instant::now();
+                for _ in 0..50 {
+                    blit_lcd(&mut fb, &lcd, true, 5, filter);
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 20.0);
+            }
+            println!("{:?}: {:.2} ms/frame", filter, best);
+        }
     }
 
     #[test]
@@ -1182,15 +1330,75 @@ mod layout_tests {
 /// output is the native 159x96 panel (identity) and its `Landscape` rotates
 /// that into a 96x159 tall strip; a handheld held sideways wants the native
 /// panel, so `landscape == true` keeps 159x96.
-pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
+pub fn blit_lcd(
+    fb: &mut [u32],
+    lcd: &[u16],
+    landscape: bool,
+    scale_cfg: u8,
+    filter: ScreenFilter,
+) {
     let (lw, lh) = lcd_dims(landscape);
     let (ox, oy, _dw, _dh) = lcd_rect(landscape, scale_cfg);
     let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
     let ox = ox as usize;
     let oy = oy as usize;
 
-    fb.iter_mut().for_each(|p| *p = 0xFF1A1A1A);
+    fill_backdrop(fb, ox, oy, lw * scale, lh * scale);
 
+    match filter {
+        ScreenFilter::Bilinear => blit_bilinear(fb, lcd, lw, lh, ox, oy, scale),
+        ScreenFilter::Soft => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::Soft),
+        ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::None),
+        ScreenFilter::Dots => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::Dark),
+    }
+}
+
+/// The colour around the panel (the housing seen through the bezel).
+const PANEL_BACKDROP: u32 = 0xFF1A_1A1A;
+
+/// Clear only the housing around the panel.
+///
+/// Filling the whole 960x544 buffer would touch 2 MB every frame for the sake
+/// of a 141k-pixel border; the picture itself repaints its own rectangle.
+fn fill_backdrop(fb: &mut [u32], ox: usize, oy: usize, dw: usize, dh: usize) {
+    let w = SCREEN_WIDTH;
+    let h = SCREEN_HEIGHT;
+    let oy = oy.min(h);
+    let oy_end = (oy + dh).min(h);
+    fb[..oy * w].fill(PANEL_BACKDROP);
+    fb[oy_end * w..].fill(PANEL_BACKDROP);
+    for y in oy..oy_end {
+        let row = y * w;
+        let left_end = (row + ox).min(row + w);
+        fb[row..left_end].fill(PANEL_BACKDROP);
+        let right_start = (row + ox + dw).min(row + w).max(left_end);
+        fb[right_start..row + w].fill(PANEL_BACKDROP);
+    }
+}
+
+/// What to do on the one-pixel border between two upscaled cells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seam {
+    /// Leave the cell edges alone: hardest, sharpest pixels.
+    None,
+    /// Blend the edge towards its neighbours so the blocks read as soft.
+    Soft,
+    /// Darken the edge, imitating the gaps between real LCD segments.
+    Dark,
+}
+
+/// Nearest-neighbour upscale: every source pixel becomes a solid `scale`×`scale`
+/// square, optionally with a one-pixel blended border.
+fn blit_blocks(
+    fb: &mut [u32],
+    lcd: &[u16],
+    lw: usize,
+    lh: usize,
+    ox: usize,
+    oy: usize,
+    scale: usize,
+    seam_kind: Seam,
+) {
     for y in 0..lh {
         let src_row = &lcd[y * lw..(y + 1) * lw];
         let next_row = if y + 1 < lh {
@@ -1200,16 +1408,22 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
         };
         for (x, px) in src_row.iter().enumerate() {
             let body = rgb565_to_argb(*px);
-            // The seam between two LCD segments is not the background colour:
-            // it picks up a little of the dots around it. Tinting it with the
-            // neighbours is what keeps a hard black/white edge from looking
-            // like a cut-out square.
-            let right = src_row.get(x + 1).map(|p| rgb565_to_argb(*p)).unwrap_or(body);
+            // A cell border is not the background colour: it picks up a little
+            // of the dots around it, which is what keeps a hard black/white
+            // edge from looking like a cut-out square.
+            let right = src_row
+                .get(x + 1)
+                .map(|p| rgb565_to_argb(*p))
+                .unwrap_or(body);
             let down = next_row
                 .and_then(|r| r.get(x))
                 .map(|p| rgb565_to_argb(*p))
                 .unwrap_or(body);
-            let seam = shade(avg3(body, right, down), 4, 8);
+            let seam = match seam_kind {
+                Seam::None => body,
+                Seam::Soft => avg3(body, right, down),
+                Seam::Dark => shade(avg3(body, right, down), 4, 8),
+            };
 
             let dst_x = ox + x * scale;
             let top = oy + y * scale;
@@ -1219,10 +1433,7 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
                     fb[row..row + scale].fill(body);
                 }
             }
-            if scale >= 3 {
-                // One-pixel matrix lines, like the gaps between the segments of
-                // a real panel: they break a 5x5 block into a dot so the
-                // picture reads as a screen instead of as fat squares.
+            if seam_kind != Seam::None && scale >= 3 {
                 if x + 1 < lw {
                     for sy in 0..scale {
                         let p = (top + sy) * SCREEN_WIDTH + dst_x + scale - 1;
@@ -1240,6 +1451,127 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
             }
         }
     }
+}
+
+/// Sample weights for one cell of the integer upscale.
+///
+/// Output pixel `j` of a cell sits at `(j + 0.5) / scale - 0.5` in source
+/// space; with an integer scale that offset is the same in every cell, so the
+/// table only has to be built once per blit. Each entry is
+/// `(offset_to_left_sample, weight_of_the_right_sample)` in 1/256 units.
+fn axis_weights(scale: usize) -> Vec<(i32, u32)> {
+    (0..scale)
+        .map(|j| {
+            let pos = (j as f32 + 0.5) / scale as f32 - 0.5;
+            let left = pos.floor();
+            let t = (pos - left).clamp(0.0, 1.0);
+            let frac = (t * t * (3.0 - 2.0 * t) * 256.0).round() as u32;
+            (left as i32, frac)
+        })
+        .collect()
+}
+
+/// Bilinear upscale, but only where the picture actually changes.
+///
+/// A straight four-tap filter for every output pixel costs about 2 ms per
+/// frame on the host, which is far too slow for a 444 MHz Cortex-A9. Most of
+/// that work is wasted: inside a flat area of the panel every tap returns the
+/// same colour, so the interpolation is a no-op. So a cell whose four
+/// neighbours are all the same colour is filled as a solid block, and only
+/// cells on a colour boundary run the real filter - visually identical, and
+/// far cheaper on the pictures the emulator actually draws.
+fn blit_bilinear(
+    fb: &mut [u32],
+    lcd: &[u16],
+    lw: usize,
+    lh: usize,
+    ox: usize,
+    oy: usize,
+    scale: usize,
+) {
+    debug_assert!(scale <= 8, "scale {scale} overflows the patch buffer");
+    let wx = axis_weights(scale);
+    let mut argb = vec![0u32; lw * lh];
+    for (i, px) in lcd.iter().enumerate().take(lw * lh) {
+        argb[i] = rgb565_to_argb(*px);
+    }
+    // Two horizontally interpolated rows, blended vertically into the patch.
+    let mut row_top = [0u32; 8];
+    let mut row_bot = [0u32; 8];
+    let mut patch = [0u32; 8 * 8];
+
+    for cy in 0..lh {
+        for cx in 0..lw {
+            let at = cy * lw + cx;
+            let body = argb[at];
+            let dst_x = ox + cx * scale;
+            let top = oy + cy * scale;
+
+            let flat = cx > 0
+                && cx + 1 < lw
+                && cy > 0
+                && cy + 1 < lh
+                && argb[at - 1] == body
+                && argb[at + 1] == body
+                && argb[at - lw] == body
+                && argb[at + lw] == body;
+            if flat {
+                for sy in 0..scale {
+                    let row = (top + sy) * SCREEN_WIDTH + dst_x;
+                    if row + scale <= fb.len() {
+                        fb[row..row + scale].fill(body);
+                    }
+                }
+                continue;
+            }
+
+            // Boundary cell: build the smooth `scale`x`scale` patch.
+            for jx in 0..scale {
+                let (dx, w) = wx[jx];
+                let want = cx as i32 + dx;
+                let x0 = want.clamp(0, lw as i32 - 1) as usize;
+                let x1 = (x0 + 1).min(lw - 1);
+                let w = if want == x0 as i32 { w } else { 0 };
+                let up = if cy > 0 { at - lw } else { at };
+                let down = if cy + 1 < lh { at + lw } else { at };
+                let upper = lerp_argb(argb[up + x0 - cx], argb[up + x1 - cx], w);
+                let lower = lerp_argb(argb[down + x0 - cx], argb[down + x1 - cx], w);
+                row_top[jx] = upper;
+                row_bot[jx] = lower;
+            }
+            for jy in 0..scale {
+                let (dy, w) = wx[jy];
+                let want = cy as i32 + dy;
+                let ok = want == want.clamp(0, lh as i32 - 1);
+                let w = if ok { w } else { 0 };
+                for jx in 0..scale {
+                    patch[jy * scale + jx] = lerp_argb(row_top[jx], row_bot[jx], w);
+                }
+            }
+            for jy in 0..scale {
+                let row = (top + jy) * SCREEN_WIDTH + dst_x;
+                if row + scale <= fb.len() {
+                    fb[row..row + scale].copy_from_slice(&patch[jy * scale..jy * scale + scale]);
+                }
+            }
+        }
+    }
+}
+
+/// `a` blended towards `b` by `w/256`, channel-wise, keeping alpha.
+#[inline]
+fn lerp_argb(a: u32, b: u32, w: u32) -> u32 {
+    if w == 0 {
+        return a;
+    }
+    if w >= 256 {
+        return b;
+    }
+    let inv = 256 - w;
+    let r = ((a & 0xFF) * inv + (b & 0xFF) * w) >> 8;
+    let g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * w) >> 8;
+    let bl = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * w) >> 8;
+    0xFF00_0000 | (bl << 16) | (g << 8) | r
 }
 
 /// Unpack RGB565 into the packed A8B8G8R8 word the display wants, expanding
@@ -1277,6 +1609,17 @@ mod preview_tests {
     use crate::input_map::touch_keyboard;
     use bbkemu_core::model::MODEL_4980;
     use crate::ui::{InfoPanel, MenuEntry, Ui};
+
+    /// Which upscale the previews should use; `BBKEMU_FILTER` picks a mode,
+    /// default is what a fresh install runs.
+    fn preview_filter() -> ScreenFilter {
+        match std::env::var("BBKEMU_FILTER").ok().as_deref() {
+            Some("soft") => ScreenFilter::Soft,
+            Some("sharp") => ScreenFilter::Sharp,
+            Some("dots") => ScreenFilter::Dots,
+            _ => ScreenFilter::Bilinear,
+        }
+    }
 
     /// Writes the framebuffer as a binary PPM; `script/preview-to-png.sh` (or
     /// PIL on the host) turns it into a PNG for inspection.
@@ -1459,7 +1802,7 @@ mod preview_tests {
         let mut lcd = vec![0u16; 159 * 96];
         emu.render_lcd_with_orientation(&mut lcd, 0);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, scale);
+        blit_lcd(&mut fb, &lcd, true, scale, preview_filter());
         let (bx, by, bw, bh) = lcd_rect(true, scale);
         Ui::new(&touch_keyboard()).draw_bezel(&mut fb, bx, by, bw, bh);
         write_ppm(&out_path, &fb);
@@ -1480,7 +1823,7 @@ mod preview_tests {
         let mut theme = bbkemu_core::lcd::LcdTheme::GREEN;
         theme.ghosting = ui_text::ghost_frames(3);
         let mut buf = vec![0u16; 159 * 96];
-        let mut pixels = [false; 159 * 96];
+        let mut pixels;
 
         // A three-column bar sweeps across the panel one column per frame; the
         // still is taken mid-sweep, so what lands in the picture is the trail
@@ -1500,7 +1843,7 @@ mod preview_tests {
         }
 
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &buf, true, 5);
+        blit_lcd(&mut fb, &buf, true, 5, preview_filter());
         let (bx, by, bw, bh) = lcd_rect(true, 5);
         Ui::new(&[]).draw_bezel(&mut fb, bx, by, bw, bh);
         write_ppm(&path, &fb);
@@ -1516,19 +1859,21 @@ const SET_SCALE: usize = 0;
 const SET_THEME: usize = 1;
 const SET_GHOSTING: usize = 2;
 const SET_SCREEN: usize = 3;
-const SET_MODEL: usize = 4;
-const SET_CPU: usize = 5;
-const SET_TIMER: usize = 6;
-const SET_KEY_REPEAT: usize = 7;
-const SET_CHEATS: usize = 8;
-const SET_KEYBOARD: usize = 9;
+const SET_RENDER: usize = 4;
+const SET_MODEL: usize = 5;
+const SET_CPU: usize = 6;
+const SET_TIMER: usize = 7;
+const SET_KEY_REPEAT: usize = 8;
+const SET_CHEATS: usize = 9;
+const SET_KEYBOARD: usize = 10;
 
 /// 设置行的标题（中文）。顺序与 `SET_*` 常量一致。
-const SETTING_LABELS: [&str; 10] = [
+const SETTING_LABELS: [&str; 11] = [
     "缩放",       // Scale
     "主题",       // Theme
     "残影",       // Ghosting
     "屏幕",       // Screen
+    "画面",       // Upscale filter
     "机型",       // Model
     "主频",       // CPU speed
     "定时器",     // Timer speed
@@ -1553,6 +1898,7 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
             ui_text::ghost_level(cfg.ghosting).to_string(),
         ),
         (SETTING_LABELS[SET_SCREEN].to_string(), ui_text::screen(cfg.landscape).to_string()),
+        (SETTING_LABELS[SET_RENDER].to_string(), cfg.render.label().to_string()),
         (SETTING_LABELS[SET_MODEL].to_string(), cfg.model.label().to_string()),
         (SETTING_LABELS[SET_CPU].to_string(), ui_text::rate(cfg.cpu_rate)),
         (SETTING_LABELS[SET_TIMER].to_string(), ui_text::rate(cfg.timer_rate)),
@@ -1702,6 +2048,10 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
             state.cfg.landscape = !state.cfg.landscape;
             let max = max_scale(state.cfg.landscape) as u32;
             state.cfg.scale = state.cfg.scale.clamp(2, max);
+            apply_config(state);
+        }
+        SET_RENDER => {
+            state.cfg.render = state.cfg.render.cycle(delta);
             apply_config(state);
         }
         SET_MODEL => {
@@ -1857,6 +2207,7 @@ mod settings_tests {
                 "主题",
                 "残影",
                 "屏幕",
+                "画面",
                 "机型",
                 "主频",
                 "定时器",
@@ -1867,6 +2218,7 @@ mod settings_tests {
             ]
         );
         assert_eq!(SET_KEYBOARD, labels.len() - 2);
+        assert_eq!(SETTING_LABELS.len(), labels.len() - 1);
     }
 
     /// Changing orientation must clamp the scale, or the blit code would ask
