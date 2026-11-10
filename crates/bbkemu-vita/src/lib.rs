@@ -42,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.24";
+const BUILD_TAG: &str = "BBKEMU V0.25";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -1147,13 +1147,13 @@ mod layout_tests {
         assert!(b < a, "background seam {b} is not darker than the dot {a}");
     }
 
-    /// The complaint behind the bilinear filter: a grid drawn between the dots
-    /// darkens the whole field. Smoothing must leave a flat area flat.
+    /// The dot-matrix mode draws seams between the cells, so a flat field is
+    /// no longer one colour; the plain mode must leave it exactly flat.
     #[test]
-    fn bilinear_leaves_a_flat_field_untouched() {
+    fn sharp_keeps_a_flat_field_flat() {
         let lcd = vec![0x7C6Du16; 159 * 96];
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Bilinear);
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Sharp);
 
         let (ox, oy, dw, dh) = super::lcd_rect(true, 5);
         let want = rgb565_to_argb(0x7C6D);
@@ -1168,10 +1168,10 @@ mod layout_tests {
         assert_eq!(mismatched, 0, "the flat background is not flat any more");
     }
 
-    /// Bilinear has to draw in-between colours on an edge; nearest neighbour
-    /// must not (that is the whole difference between the two modes).
+    /// Only the seam mode may mix colours: the plain upscale has to show the
+    /// two panel colours and nothing in between.
     #[test]
-    fn bilinear_blends_cell_borders_and_sharp_does_not() {
+    fn sharp_shows_only_panel_colours_while_dots_mixes_seams() {
         let mut lcd = vec![0x7C6Du16; 159 * 96];
         for y in 0..96 {
             for x in 0..80 {
@@ -1184,14 +1184,6 @@ mod layout_tests {
         let row = oy as usize + 10 * 5 + 2;
         let boundary = ox as usize + 80 * 5;
 
-        let mut soft = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut soft, &lcd, true, 5, ScreenFilter::Bilinear);
-        let blended = (boundary - 1..=boundary)
-            .map(|x| rgb(soft[row * SCREEN_WIDTH + x]).1)
-            .filter(|g| *g > ink_g + 4 && *g < bg_g - 4)
-            .count();
-        assert!(blended > 0, "bilinear left no in-between pixel on the edge");
-
         let mut hard = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         blit_lcd(&mut hard, &lcd, true, 5, ScreenFilter::Sharp);
         let mixed = (ox as usize..boundary)
@@ -1202,34 +1194,48 @@ mod layout_tests {
             })
             .count();
         assert_eq!(mixed, 0, "sharp should only ever show the two panel colours");
+
+        let mut dots = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots);
+        let seams = (ox as usize..(ox as usize + 159 * 5))
+            .filter(|x| {
+                let g = rgb(dots[row * SCREEN_WIDTH + x]).1;
+                g > ink_g + 4 && g < bg_g - 4
+            })
+            .count();
+        assert!(seams > 0, "the dot mode drew no seam colour at all");
     }
 
-    /// In the soft mode the cell border is an average of the neighbours, so it
-    /// can never be darker than both of them (that was the old grid).
+    /// Both remaining modes are plain nearest neighbour, so they must agree on
+    /// every pixel that is not a seam.
     #[test]
-    fn soft_seams_never_darken_the_picture() {
+    fn dots_only_differ_from_sharp_on_the_seams() {
         let mut lcd = vec![0x7C6Du16; 159 * 96];
-        lcd[50 * 159 + 50] = 0x0881;
-        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Soft);
+        for y in 20..60 {
+            for x in 20..120 {
+                lcd[y * 159 + x] = 0x0881;
+            }
+        }
+        let mut sharp = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut dots = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut sharp, &lcd, true, 5, ScreenFilter::Sharp);
+        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots);
 
         let (ox, oy, _, _) = super::lcd_rect(true, 5);
-        let cell_x = ox as usize + 50 * 5;
-        let cell_y = oy as usize + 50 * 5;
-        let dot = rgb(fb[cell_y * SCREEN_WIDTH + cell_x]).1;
-        let seam = rgb(fb[cell_y * SCREEN_WIDTH + cell_x + 4]).1;
-        assert!(seam >= dot, "seam {seam} is darker than the dot {dot}");
-
-        // Around the ink the field keeps its full brightness: the blend only
-        // pulls the border half-way, it never drops below the panel colour.
-        let bg = rgb(fb[(cell_y + 20) * SCREEN_WIDTH + cell_x + 20]).1;
-        let want = rgb(rgb565_to_argb(0x7C6D)).1;
-        assert_eq!(bg, want, "the background lost its brightness");
+        // Interior of a cell, two pixels away from either seam.
+        let px = ox as usize + 40 * 5 + 2;
+        let py = oy as usize + 40 * 5 + 2;
+        assert_eq!(sharp[py * SCREEN_WIDTH + px], dots[py * SCREEN_WIDTH + px]);
+        // The seam column itself must be darker in dot mode.
+        let seam_x = ox as usize + 40 * 5 + 4;
+        let a = rgb(sharp[py * SCREEN_WIDTH + seam_x]).1;
+        let b = rgb(dots[py * SCREEN_WIDTH + seam_x]).1;
+        assert!(b < a, "dot seam {b} is not darker than the plain cell {a}");
     }
 
     /// Host-side timing of the upscale. The Vita runs a 444 MHz Cortex-A9, so
-    /// treat these numbers as a lower bound: what matters is the ratio between
-    /// the filters and whether the slowest one still fits a 16.6 ms frame.
+    /// treat these numbers as a lower bound: what matters is whether the
+    /// slowest mode still fits a 16.6 ms frame.
     ///   cargo test -p bbkemu-vita --release bench_blit_filters -- --ignored --nocapture
     #[test]
     #[ignore = "timing run; prints numbers"]
@@ -1267,12 +1273,7 @@ mod layout_tests {
             }
         }
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        for filter in [
-            ScreenFilter::Bilinear,
-            ScreenFilter::Soft,
-            ScreenFilter::Sharp,
-            ScreenFilter::Dots,
-        ] {
+        for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
             let mut best = f64::MAX;
             for _ in 0..5 {
                 blit_lcd(&mut fb, &lcd, true, 5, filter);
@@ -1346,10 +1347,8 @@ pub fn blit_lcd(
     fill_backdrop(fb, ox, oy, lw * scale, lh * scale);
 
     match filter {
-        ScreenFilter::Bilinear => blit_bilinear(fb, lcd, lw, lh, ox, oy, scale),
-        ScreenFilter::Soft => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::Soft),
-        ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::None),
-        ScreenFilter::Dots => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, Seam::Dark),
+        ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, false),
+        ScreenFilter::Dots => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, true),
     }
 }
 
@@ -1376,19 +1375,9 @@ fn fill_backdrop(fb: &mut [u32], ox: usize, oy: usize, dw: usize, dh: usize) {
     }
 }
 
-/// What to do on the one-pixel border between two upscaled cells.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Seam {
-    /// Leave the cell edges alone: hardest, sharpest pixels.
-    None,
-    /// Blend the edge towards its neighbours so the blocks read as soft.
-    Soft,
-    /// Darken the edge, imitating the gaps between real LCD segments.
-    Dark,
-}
-
 /// Nearest-neighbour upscale: every source pixel becomes a solid `scale`×`scale`
-/// square, optionally with a one-pixel blended border.
+/// square, optionally with a darkened one-pixel border that imitates the gaps
+/// between real LCD segments.
 fn blit_blocks(
     fb: &mut [u32],
     lcd: &[u16],
@@ -1397,7 +1386,7 @@ fn blit_blocks(
     ox: usize,
     oy: usize,
     scale: usize,
-    seam_kind: Seam,
+    dark_seams: bool,
 ) {
     for y in 0..lh {
         let src_row = &lcd[y * lw..(y + 1) * lw];
@@ -1419,11 +1408,7 @@ fn blit_blocks(
                 .and_then(|r| r.get(x))
                 .map(|p| rgb565_to_argb(*p))
                 .unwrap_or(body);
-            let seam = match seam_kind {
-                Seam::None => body,
-                Seam::Soft => avg3(body, right, down),
-                Seam::Dark => shade(avg3(body, right, down), 4, 8),
-            };
+            let seam = shade(avg3(body, right, down), 4, 8);
 
             let dst_x = ox + x * scale;
             let top = oy + y * scale;
@@ -1433,7 +1418,7 @@ fn blit_blocks(
                     fb[row..row + scale].fill(body);
                 }
             }
-            if seam_kind != Seam::None && scale >= 3 {
+            if dark_seams && scale >= 3 {
                 if x + 1 < lw {
                     for sy in 0..scale {
                         let p = (top + sy) * SCREEN_WIDTH + dst_x + scale - 1;
@@ -1451,127 +1436,6 @@ fn blit_blocks(
             }
         }
     }
-}
-
-/// Sample weights for one cell of the integer upscale.
-///
-/// Output pixel `j` of a cell sits at `(j + 0.5) / scale - 0.5` in source
-/// space; with an integer scale that offset is the same in every cell, so the
-/// table only has to be built once per blit. Each entry is
-/// `(offset_to_left_sample, weight_of_the_right_sample)` in 1/256 units.
-fn axis_weights(scale: usize) -> Vec<(i32, u32)> {
-    (0..scale)
-        .map(|j| {
-            let pos = (j as f32 + 0.5) / scale as f32 - 0.5;
-            let left = pos.floor();
-            let t = (pos - left).clamp(0.0, 1.0);
-            let frac = (t * t * (3.0 - 2.0 * t) * 256.0).round() as u32;
-            (left as i32, frac)
-        })
-        .collect()
-}
-
-/// Bilinear upscale, but only where the picture actually changes.
-///
-/// A straight four-tap filter for every output pixel costs about 2 ms per
-/// frame on the host, which is far too slow for a 444 MHz Cortex-A9. Most of
-/// that work is wasted: inside a flat area of the panel every tap returns the
-/// same colour, so the interpolation is a no-op. So a cell whose four
-/// neighbours are all the same colour is filled as a solid block, and only
-/// cells on a colour boundary run the real filter - visually identical, and
-/// far cheaper on the pictures the emulator actually draws.
-fn blit_bilinear(
-    fb: &mut [u32],
-    lcd: &[u16],
-    lw: usize,
-    lh: usize,
-    ox: usize,
-    oy: usize,
-    scale: usize,
-) {
-    debug_assert!(scale <= 8, "scale {scale} overflows the patch buffer");
-    let wx = axis_weights(scale);
-    let mut argb = vec![0u32; lw * lh];
-    for (i, px) in lcd.iter().enumerate().take(lw * lh) {
-        argb[i] = rgb565_to_argb(*px);
-    }
-    // Two horizontally interpolated rows, blended vertically into the patch.
-    let mut row_top = [0u32; 8];
-    let mut row_bot = [0u32; 8];
-    let mut patch = [0u32; 8 * 8];
-
-    for cy in 0..lh {
-        for cx in 0..lw {
-            let at = cy * lw + cx;
-            let body = argb[at];
-            let dst_x = ox + cx * scale;
-            let top = oy + cy * scale;
-
-            let flat = cx > 0
-                && cx + 1 < lw
-                && cy > 0
-                && cy + 1 < lh
-                && argb[at - 1] == body
-                && argb[at + 1] == body
-                && argb[at - lw] == body
-                && argb[at + lw] == body;
-            if flat {
-                for sy in 0..scale {
-                    let row = (top + sy) * SCREEN_WIDTH + dst_x;
-                    if row + scale <= fb.len() {
-                        fb[row..row + scale].fill(body);
-                    }
-                }
-                continue;
-            }
-
-            // Boundary cell: build the smooth `scale`x`scale` patch.
-            for jx in 0..scale {
-                let (dx, w) = wx[jx];
-                let want = cx as i32 + dx;
-                let x0 = want.clamp(0, lw as i32 - 1) as usize;
-                let x1 = (x0 + 1).min(lw - 1);
-                let w = if want == x0 as i32 { w } else { 0 };
-                let up = if cy > 0 { at - lw } else { at };
-                let down = if cy + 1 < lh { at + lw } else { at };
-                let upper = lerp_argb(argb[up + x0 - cx], argb[up + x1 - cx], w);
-                let lower = lerp_argb(argb[down + x0 - cx], argb[down + x1 - cx], w);
-                row_top[jx] = upper;
-                row_bot[jx] = lower;
-            }
-            for jy in 0..scale {
-                let (dy, w) = wx[jy];
-                let want = cy as i32 + dy;
-                let ok = want == want.clamp(0, lh as i32 - 1);
-                let w = if ok { w } else { 0 };
-                for jx in 0..scale {
-                    patch[jy * scale + jx] = lerp_argb(row_top[jx], row_bot[jx], w);
-                }
-            }
-            for jy in 0..scale {
-                let row = (top + jy) * SCREEN_WIDTH + dst_x;
-                if row + scale <= fb.len() {
-                    fb[row..row + scale].copy_from_slice(&patch[jy * scale..jy * scale + scale]);
-                }
-            }
-        }
-    }
-}
-
-/// `a` blended towards `b` by `w/256`, channel-wise, keeping alpha.
-#[inline]
-fn lerp_argb(a: u32, b: u32, w: u32) -> u32 {
-    if w == 0 {
-        return a;
-    }
-    if w >= 256 {
-        return b;
-    }
-    let inv = 256 - w;
-    let r = ((a & 0xFF) * inv + (b & 0xFF) * w) >> 8;
-    let g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * w) >> 8;
-    let bl = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * w) >> 8;
-    0xFF00_0000 | (bl << 16) | (g << 8) | r
 }
 
 /// Unpack RGB565 into the packed A8B8G8R8 word the display wants, expanding
@@ -1614,10 +1478,8 @@ mod preview_tests {
     /// default is what a fresh install runs.
     fn preview_filter() -> ScreenFilter {
         match std::env::var("BBKEMU_FILTER").ok().as_deref() {
-            Some("soft") => ScreenFilter::Soft,
-            Some("sharp") => ScreenFilter::Sharp,
             Some("dots") => ScreenFilter::Dots,
-            _ => ScreenFilter::Bilinear,
+            _ => ScreenFilter::Sharp,
         }
     }
 
