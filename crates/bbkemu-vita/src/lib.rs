@@ -28,7 +28,7 @@ use std::path::Path;
 use bbkemu_core::emulator::Emulator;
 use bbkemu_core::gam::GamFile;
 use bbkemu_core::input::BbkKey;
-use bbkemu_core::model::{BbkModel, MODEL_4980, MODEL_4988};
+use bbkemu_core::model::BbkModel;
 use bbkemu_core::save::SaveState;
 
 use config::Config;
@@ -42,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.21";
+const BUILD_TAG: &str = "BBKEMU V0.22";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -52,6 +52,55 @@ const AUDIO_SAMPLE_RATE: u32 = 44100;
 // established homebrew pattern; the audio thread only touches the
 // lock-free ring and the pre-computed SceAudioOutOptParam-free port id.
 // ---------------------------------------------------------------------------
+
+/// Filesystem answers the menu needs on every frame.
+///
+/// Each `Path::exists()` is a `stat` syscall. Probing from the render path
+/// means dozens of calls per second - on the Vita and under Vita3K that shows
+/// up as a wall of `Missing file ...` warnings, so the result is memoised and
+/// only re-probed when something actually changes.
+#[derive(Default)]
+struct ProbeCache {
+    /// Firmware cannot appear while the app runs, so one probe lasts the
+    /// whole session.
+    a4988_firmware: Option<bool>,
+    /// A save belongs to the game loaded last; invalidated whenever that can
+    /// change.
+    save_state: Option<bool>,
+    /// Number of stat syscalls issued, so a test can prove the render loop
+    /// does not repeat them.
+    #[cfg(test)]
+    probes: u32,
+}
+
+impl ProbeCache {
+    fn a4988(&mut self) -> bool {
+        if self.a4988_firmware.is_none() {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
+            self.a4988_firmware = Some(a4988_firmware_present());
+        }
+        self.a4988_firmware.unwrap_or(false)
+    }
+
+    fn save(&mut self) -> bool {
+        if self.save_state.is_none() {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
+            self.save_state = Some(Path::new(SAVE_STATE).exists());
+        }
+        self.save_state.unwrap_or(false)
+    }
+
+    /// The save files change on load and on exit; the firmware never does.
+    fn forget_save(&mut self) {
+        self.save_state = None;
+    }
+}
 
 struct AppState {
     emu: Emulator,
@@ -88,6 +137,7 @@ struct AppState {
     message_ms: u64,
     running_game: bool,
     frames: u64,
+    probe: ProbeCache,
 }
 
 /// The START menu has two pages: the game list and the settings panel.
@@ -137,7 +187,8 @@ pub fn app_new() -> Box<AppState> {
     io_mkdir(GAMES_DIR);
 
     let cfg = Config::load();
-    let model = model_from_config(&cfg);
+    // One probe at startup is fine; the render loop uses the cached answer.
+    let model = cfg.model.resolve(Path::new(FIRMWARE_4988_OS).exists());
     let mut emu = Emulator::new(model);
     emu.set_fast_step(true);
     emu.set_cpu_rate(cfg.cpu_rate);
@@ -188,6 +239,7 @@ pub fn app_new() -> Box<AppState> {
         message_ms: 0,
         running_game: false,
         frames: 0,
+        probe: ProbeCache::default(),
     });
 
     // Boot into the game browser. Resuming the last game silently skipped the
@@ -203,8 +255,21 @@ fn a4988_firmware_present() -> bool {
     Path::new(FIRMWARE_4988_OS).exists()
 }
 
-fn model_from_config(cfg: &Config) -> &'static BbkModel {
-    cfg.model.resolve(a4988_firmware_present())
+impl AppState {
+    /// Model to emulate, with `Auto` resolved against the installed firmware.
+    fn model(&mut self) -> &'static BbkModel {
+        let present = self.probe.a4988();
+        self.cfg.model.resolve(present)
+    }
+
+    fn save_state_present(&mut self) -> bool {
+        self.probe.save()
+    }
+
+    /// Write side (`sram.bin` / `state.bin`) - drop the memoised answer.
+    fn forget_save_probe(&mut self) {
+        self.probe.forget_save();
+    }
 }
 
 /// Detect firmware presence and pick the model by which directory exists.
@@ -232,7 +297,7 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
 
     // Model selection: explicit setting if the user picked one, otherwise the
     // A4988 firmware directory wins when installed and A4980 is the fallback.
-    let model = model_from_config(&state.cfg);
+    let model = state.model();
     // Fresh emulator (drop any previous machine state), then firmware.
     state.emu = Emulator::new(model);
     state.emu.set_fast_step(true);
@@ -275,6 +340,7 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
 
     state.cfg.last_game = path.to_string();
     state.cfg.save();
+    state.forget_save_probe();
     state.running_game = true;
     state.menu_open = false;
     state.file_browser = None;
@@ -291,6 +357,7 @@ pub fn save_progress(state: &mut AppState) {
 
     let bytes = state.emu.save_state().to_bytes();
     let _ = fs::write(SAVE_STATE, bytes);
+    state.forget_save_probe();
 }
 
 /// Restore a full save state written by `save_progress`.
@@ -502,7 +569,7 @@ pub fn run_frame(state: &mut AppState) {
     // exactly as reported. Painting, presenting and only then flipping keeps
     // the write target off-screen in both semantics (NEXTFRAME on hardware,
     // immediate switch on emulators).
-    let mut fb = SceDisplayFrameBuf {
+    let fb = SceDisplayFrameBuf {
         p_base: state.frame_fb.as_mut_ptr() as *mut _,
         pitch: SCREEN_WIDTH as u32,
         pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
@@ -595,7 +662,7 @@ fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
 
 /// Details card for the highlighted row: what it is, which machine it will
 /// run on, how big it is, whether a save exists and where it lives.
-fn info_panel(state: &AppState, browser: &FileBrowser) -> InfoPanel {
+fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
     let offset = usize::from(browser.cwd != GAMES_DIR);
     let idx = state.menu_index;
 
@@ -628,14 +695,12 @@ fn info_panel(state: &AppState, browser: &FileBrowser) -> InfoPanel {
     // Saves are per machine, not per cartridge: sram.bin/state.bin belong to
     // the game that was loaded last, so a save only exists for that one.
     let target = format!("{}/{}", browser.cwd, entry.name);
-    let saved = state.cfg.last_game == target && Path::new(SAVE_STATE).exists();
+    let saved = state.cfg.last_game == target && state.save_state_present();
+    let model_id = state.model().id.to_string();
     InfoPanel {
         title: entry.name.clone(),
         fields: vec![
-            (
-                ui_text::FIELD_MODEL.to_string(),
-                model_from_config(&state.cfg).id.to_string(),
-            ),
+            (ui_text::FIELD_MODEL.to_string(), model_id),
             (
                 ui_text::FIELD_SIZE.to_string(),
                 ui_text::file_size(entry.size),
@@ -824,10 +889,14 @@ fn compose_menu(state: &mut AppState) {
         } else {
             ui_text::APP_NAME
         };
-        let (items, info) = match state.file_browser.as_ref() {
-            Some(browser) => (browser_items(browser), info_panel(state, browser)),
+        // The browser is moved out for the duration of the call so the
+        // details panel can reach the probe cache through `&mut AppState`.
+        let browser = state.file_browser.take();
+        let (items, info) = match browser.as_ref() {
+            Some(b) => (browser_items(b), info_panel(state, b)),
             None => (Vec::new(), InfoPanel::empty(ui_text::INFO_EMPTY)),
         };
+        state.file_browser = browser;
         (title.to_string(), items, info, state.menu_index)
     });
     let settings = matches!(state.menu_page, MenuPage::Settings).then(|| {
@@ -1107,6 +1176,7 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
 mod preview_tests {
     use super::*;
     use crate::input_map::touch_keyboard;
+    use bbkemu_core::model::MODEL_4980;
     use crate::ui::{InfoPanel, MenuEntry, Ui};
 
     /// Writes the framebuffer as a binary PPM; `script/preview-to-png.sh` (or
@@ -1702,5 +1772,37 @@ mod settings_tests {
         let scale = 6u32;
         assert_eq!(scale.clamp(2, max), max);
         assert!(max < max_scale(true) as u32);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::ProbeCache;
+
+    /// The menu asks for both answers on every frame. Probing once and then
+    /// serving the memo is what keeps `stat` out of the render loop (and the
+    /// console free of `Missing file ...` walls).
+    #[test]
+    fn probes_run_once_until_invalidated() {
+        let mut cache = ProbeCache::default();
+        assert_eq!(cache.probes, 0);
+
+        let first = cache.a4988();
+        let saved_first = cache.save();
+        assert_eq!(cache.probes, 2, "each answer must come from one stat");
+
+        for _ in 0..100 {
+            assert_eq!(cache.a4988(), first);
+            assert_eq!(cache.save(), saved_first);
+        }
+        assert_eq!(cache.probes, 2, "repeated frames must not stat again");
+
+        // Loading a different game can create or drop the save, so that one
+        // answer is dropped - the firmware answer must survive.
+        cache.forget_save();
+        cache.a4988();
+        assert_eq!(cache.probes, 2, "firmware probe was repeated");
+        cache.save();
+        assert_eq!(cache.probes, 3, "save probe was not refreshed");
     }
 }
