@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.19
+APP_VER  := 00.20
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -31,9 +31,14 @@ STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
          -lSceAppMgr_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub \
          -lSceIofilemgr_stub -lSceSysmodule_stub
 
+# --gc-sections is deliberately OFF: with `-Wl,-q` LLD treats the Rust
+# staticlib's SHF_MERGE|SHF_STRINGS sections as collectable pieces and silently
+# drops string constants that are reachable only through the read-only pointer
+# tables rustc emits (observed: six of the ten settings labels vanished from
+# .rodata, so the panel would have shown stale/garbage text). Linking the full
+# staticlib costs ~140 KiB in the ELF and nothing at runtime.
 LDFLAGS := -Wl,-q \
-           -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096 \
-           -Wl,--gc-sections
+           -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096
 
 TARGET := bbkemu
 BUILD  := build

@@ -79,20 +79,25 @@ ux0:/data/bbkemu/
 --cheat --screenshot --screenshot-frames`）。Vita 没有命令行，所以这里把
 **所有对用户有意义的选项**都做成了设置行：
 
+界面文案全部为中文（v0.20 起），设置行显示如下：
+
 | 设置行 | 取值 | 对应上游参数 |
 |---|---|---|
-| Scale | 2x–5x（上限随横竖屏自动夹紧） | `-s/--scale` |
-| Theme | grey / green / blue / yellow | 无（Vita 端独有配色） |
-| Ghosting | on / off（LCD 残影） | 核心 `render_lcd(ghosting)` |
-| Screen | landscape（159×96 铺满）/ portrait（旋转 90°） | `--swap-lcd` |
-| Model | auto / a4980 / a4988 | `-m/--model` |
-| CPU speed | 0.25x … 8x（8 档） | `--cpu-rate` |
-| Timer speed | 0.25x … 8x（8 档） | `--timer-rate` |
-| Key repeat | off / 40 / 80 / 120 / 200 / 300 ms | `--key-repeat-interval` |
-| Cheats | on / off（读取 `cheats/<游戏名>.txt`） | `--cheat` |
-| Keyboard on boot | 开机自动显示虚拟键盘 | 无（Vita 端独有） |
-| Restart game | 重新载入当前游戏 | 无 |
-| Back | 回到游戏列表 | 无 |
+| 缩放 | 2倍–5倍（上限随横竖屏自动夹紧） | `-s/--scale` |
+| 主题 | 灰 / 绿 / 蓝 / 黄 | 无（Vita 端独有配色） |
+| 残影 | 开 / 关（LCD 残影） | 核心 `render_lcd(ghosting)` |
+| 屏幕 | 横屏（159×96 铺满）/ 竖屏（旋转 90°） | `--swap-lcd` |
+| 机型 | 自动 / 4980 / 4988 | `-m/--model` |
+| 主频 | 0.25倍 … 8倍（8 档） | `--cpu-rate` |
+| 定时器 | 0.25倍 … 8倍（8 档） | `--timer-rate` |
+| 按键重复 | 关 / 40 / 80 / 120 / 200 / 300 毫秒 | `--key-repeat-interval` |
+| 作弊码 | 开 / 关（读取 `cheats/<游戏名>.txt`） | `--cheat` |
+| 开机键盘 | 开机自动显示虚拟键盘 | 无（Vita 端独有） |
+| 重新开始游戏 | 重新载入当前游戏 | 无 |
+| 返回 | 回到游戏列表 | 无 |
+
+`config.txt` 里的键名仍是英文（`scale=`、`theme=grey` …），写盘格式不变，
+所以旧存档可以直接沿用。
 
 `--system-dir` 在 Vita 上固定为 `ux0:/data/bbkemu/firmware/<model>/`；
 `--fullscreen` 恒为真；`--output` / `--frames` / `-S/--screenshot` 是桌面
@@ -100,7 +105,7 @@ ux0:/data/bbkemu/
 fps 读数（菜单页脚）。
 
 操作：上下选项，左右改值（× 也可正向改值），○ 返回列表。
-**Model 修改会立即重新载入游戏**（模型在 `Emulator::new` 时确定，热切换无意义）。
+**改「机型」会立即重新载入游戏**（模型在 `Emulator::new` 时确定，热切换无意义）。
 
 ### 作弊码
 
@@ -118,10 +123,18 @@ A1B2C3=FF   # 行尾注释也支持
 
 ### 中文名与字库
 
-游戏名按文件名原样显示（如 `白中传奇.gam`），不再退化成 `Game 03`。
+游戏名按文件名原样显示（如 `一中传奇.gam`），不再退化成 `Game 03`；
+菜单、设置页、提示条、虚拟键盘的按键名也全部是中文。
+
 字模在构建期由 `scripts/gen-cjk-font.py` 从 Droid Sans Fallback 生成：
-GB2312 一级字（3755 字）+ 全部分发包内出现的字符 + 按钮符号，
-16×16 位图，`assets/cjk16.bin` 120 KB + 查找表，已打进 eboot，运行时零依赖。
+GB2312 一级字（3755 字）+ 源码与游戏文件名里出现的所有字符，
+16×16 位图，`assets/cjk16.bin` 约 120 KB + 二分查找表，已打进 eboot，
+运行时零依赖。
+
+按钮符号（`△ ○ □ × ↑ ↓ ← → … ·`）在该字体里是 .notdef 方框，所以脚本
+对它们做**几何合成**（4× 超采样后缩到 16×16），不走字体。改 `text.rs`
+里的界面文案后要重跑脚本，否则新字没有字形（`text::tests::
+every_ui_string_has_a_glyph` 会在测试阶段拦住）。
 
 重新生成（宿主需 `python3` + `Pillow` + 该字体）：`python3 scripts/gen-cjk-font.py`
 
@@ -147,6 +160,7 @@ crates/bbkemu-vita/
 │   ├── ui.rs        2D 叠加层（键盘/菜单/设置页/toast，8x8 ASCII + 16x16 CJK）
 │   ├── cjk_font.rs  嵌入式 16×16 中文字库查询/绘制
 │   ├── cjk_data.rs  自动生成的字库索引（勿手改）
+│   ├── text.rs      全部界面文案（中文，改这里后要重跑字库脚本）
 │   └── config.rs    配置持久化
 └── vita/            main.c shim + Makefile（链接+VPK 打包）
 ```
@@ -154,3 +168,21 @@ crates/bbkemu-vita/
 - 渲染：软件 blit 159×96 RGB565 → 960×544 ABGR（`sceDisplaySetFrameBuf`，vblank 同步），无 GPU 依赖。
 - 音频：`mix_samples` 方波 → SPSC 无锁环形缓冲 → 泵线程 `sceAudioOutOutput`（44.1kHz mono 735 样本/帧）。
 - 性能：`Emulator::set_fast_step(true)`（默认开）跳过调试探针、中断轮询稀疏化至每 64 指令；LCD 残影整数化混合；热路径 `#[inline]` + fat LTO + `codegen-units=1`。
+
+## 两个已知的构建陷阱（踩过，别再踩）
+
+1. **`--gc-sections` 会静默吃掉 Rust 静态库里的字符串常量。**
+   静态库 `.a` 里明明有 `缩放`/`主题`/`残影`/`屏幕`/`机型`/`主频`，链接出的
+   `eboot.bin` 里这些 UTF-8 字节一个都没有（同一批里 3–4 汉字的却没丢）。
+   原因是 rustc 把 `&str` 放在 `SHF_MERGE|SHF_STRINGS` 段、代码只通过只读
+   指针表间接引用，LLD 在 `-Wl,-q` 下把这些 6 字节的 piece 判成不可达。
+   `crates/bbkemu-vita/vita/Makefile` 的 `LDFLAGS` 因此**不加** `--gc-sections`
+   （代价：ELF 674 KB → 812 KB，运行时无影响）。
+   校验方法：中文不能用 `arm-vita-eabi-strings`（它只打 ASCII），
+   要用 `grep -ac '缩放' eboot.bin` 或 Python `bytes.count`。
+
+2. **GNU make 对含空格路径失效，所以静态库不能当 prerequisite。**
+   本仓库路径 `.../DeepSeek Work/...` 会被 make 切成两个词；因此
+   `RUST_LIB` 只能从命令行传入，且 `build/bbkemu.elf` 依赖一个 `FORCE`
+   虚目标强制重链接——否则改了 Rust 代码仍会留下旧的 `eboot.bin`，
+   表现为「param.sfo 写的是 0.14，屏上横幅还是 V0.13」。

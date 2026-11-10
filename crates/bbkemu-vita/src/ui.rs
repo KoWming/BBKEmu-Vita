@@ -9,6 +9,7 @@ use bbkemu_core::font_data::{get_font_bitmap, FONT_DATA};
 use bbkemu_core::input::BbkKey;
 
 use crate::cjk_font;
+use crate::text;
 
 use crate::input_map::TouchKey;
 use crate::vita::SCREEN_HEIGHT;
@@ -84,15 +85,23 @@ impl Ui {
             let color = if *pressed { KEYBOARD_KEY_PRESSED } else { KEYBOARD_KEY };
             fill_rect(fb, x, y, w, h, color);
 
-            let label = k.key.name().as_bytes();
-            // Centered label (truncate to fit key width)
-            let label_w = (label.len() as i32 * 8 * 2) / 3; // 2/3 scale approx
+            // 按键名走 `text::key_label`：功能键是中文，字母数字保持原样。
+            // 中文按 16px 一字宽，因此用真实字宽居中（原来按字节数估宽会偏）。
+            let label = clip_text(text::key_label(k.key), w - 8, 2);
+            let label_w = text_width(label, 2);
             let tx = x + ((w - label_w).max(2)) / 2;
             let ty = y + ((h - 16).max(0)) / 2;
-            draw_text_scaled(fb, tx, ty, label, TEXT_MAIN, 2);
+            draw_text(fb, tx, ty, label, TEXT_MAIN, 2);
         }
 
-        draw_text_scaled(fb, origin_x + 6, origin_y + 452, b"SELECT: hide/show keys", TEXT_DIM, 2);
+        draw_text(
+            fb,
+            origin_x + 6,
+            origin_y + 452,
+            text::KEYBOARD_FOOTER,
+            TEXT_DIM,
+            2,
+        );
     }
 
     /// Draw the emulator menu with a scrolling viewport.
@@ -207,7 +216,8 @@ impl Ui {
             fill_rect(fb, x - i, y - i, width + 2 * i, height + 2 * i, MENU_BORDER);
         }
         fill_rect(fb, x, y, width, height, MENU_BG);
-        draw_text(fb, x + 20, y + 14, clip_text(title, width - 40, 3), ACCENT, 3);
+        // 标题用 scale 4：ASCII 与 16x16 汉字都是 32px 高，混排不会一大一小。
+        draw_text(fb, x + 20, y + 12, clip_text(title, width - 40, 4), ACCENT, 4);
     }
 
     /// Draw the transient status message at the top of the screen.
@@ -217,10 +227,11 @@ impl Ui {
             if now_ms.saturating_sub(*at) > 2000 {
                 return;
             }
-            let w = (msg.len() as i32 * 16 + 40).min(SCREEN_WIDTH as i32 - 20);
+            // 中文一字 16px、ASCII 两字节才 16px，必须按真实字宽量，不能按字节数。
+            let w = (text_width(msg, 2) + 40).min(SCREEN_WIDTH as i32 - 20);
             let x = (SCREEN_WIDTH as i32 - w) / 2;
             fill_rect(fb, x, 8, w, 40, MENU_BG);
-            draw_text_scaled(fb, x + 20, 18, msg.as_bytes(), TEXT_MAIN, 2);
+            draw_text(fb, x + 20, 18, clip_text(msg, w - 40, 2), TEXT_MAIN, 2);
         }
     }
 }
@@ -332,12 +343,6 @@ pub fn draw_text(fb: &mut [u32], x: i32, y: i32, text: &str, color: u32, scale: 
     cursor
 }
 
-/// Convenience wrapper for call sites that already hold ASCII bytes.
-pub fn draw_text_scaled(fb: &mut [u32], x: i32, y: i32, text: &[u8], color: u32, scale: u32) {
-    let text = String::from_utf8_lossy(text);
-    draw_text(fb, x, y, &text, color, scale);
-}
-
 fn draw_cjk_glyph(fb: &mut [u32], x: i32, y: i32, bits: &[u8], color: u32, scale: u32) {
     let s = scale as i32;
     let w = cjk_font::WIDTH;
@@ -398,7 +403,7 @@ mod tests {
     use super::*;
     use crate::input_map::touch_keyboard;
 
-    const HINT: &str = "UP/DOWN  X:open  O:close";
+    const HINT: &str = "×:打开  ○:关闭";
 
     fn fb() -> Vec<u32> {
         vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT]
@@ -414,7 +419,7 @@ mod tests {
 
         for selected in [0usize, 75, 151] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "BBKEMU", &items, selected, HINT);
+            ui.draw_menu(&mut buffer, "步步高模拟器", &items, selected, HINT);
             let painted = buffer.iter().filter(|p| **p != 0).count();
             assert!(
                 painted > 100_000,
@@ -430,7 +435,7 @@ mod tests {
         let items: Vec<MenuEntry> = (0..200).map(|i| MenuEntry::new(&format!("G{i}"))).collect();
         for selected in [0usize, 1, 50, 199] {
             let mut buffer = fb();
-            ui.draw_menu(&mut buffer, "T", &items, selected, HINT);
+            ui.draw_menu(&mut buffer, "测", &items, selected, HINT);
             // The selection highlight colour must appear somewhere on screen.
             assert!(
                 buffer.iter().any(|p| *p == MENU_SEL),
@@ -444,7 +449,7 @@ mod tests {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let mut buffer = fb();
-        ui.draw_menu(&mut buffer, "BBKEMU", &[], 0, HINT);
+        ui.draw_menu(&mut buffer, "步步高模拟器", &[], 0, HINT);
         assert!(buffer.iter().any(|p| *p != 0), "empty menu drew nothing");
     }
 
@@ -487,12 +492,12 @@ mod tests {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let rows = vec![
-            ("Scale".to_string(), "5x".to_string()),
-            ("Theme".to_string(), "grey".to_string()),
-            ("Ghosting".to_string(), "on".to_string()),
+            ("缩放".to_string(), "5倍".to_string()),
+            ("主题".to_string(), "灰".to_string()),
+            ("残影".to_string(), "开".to_string()),
         ];
         let mut buffer = fb();
-        ui.draw_settings(&mut buffer, "SETTINGS", &rows, 1, "UP/DOWN  X:change  O:back");
+        ui.draw_settings(&mut buffer, "设置", &rows, 1, "上下:选择  左右:修改");
         assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selection highlight");
         assert!(buffer.iter().any(|p| *p == ACCENT), "no accent value text");
     }
@@ -509,7 +514,7 @@ mod tests {
         let mut black = vec![0xFF000000u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         for fb in [&mut white, &mut black] {
             fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, MENU_BG);
-            ui.draw_menu(fb, "BBKEMU", &items, 3, "hint");
+            ui.draw_menu(fb, "步步高模拟器", &items, 3, "hint");
         }
         assert_eq!(white, black, "menu pixels depend on the previous frame");
     }

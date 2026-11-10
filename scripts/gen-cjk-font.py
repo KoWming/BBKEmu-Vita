@@ -6,8 +6,9 @@ original LCD driver expects, and its index layout is undocumented.  The Vita
 menu therefore ships its own tiny bitmap font so game filenames such as
 "白中传奇.gam" can be shown verbatim instead of "Game 03 .gam".
 
-Coverage: GB2312 level-1 (3755 hanzi) plus every character that appears in the
-bundled game directory.  Output:
+Coverage: GB2312 level-1 (3755 hanzi) plus every character used by the Vita
+frontend sources (so all UI wording is guaranteed drawable) plus every
+character that appears in the bundled game directory.  Output:
 
   crates/bbkemu-vita/assets/cjk16.bin    N * 32 bytes, row-major 16x16, MSB first
   crates/bbkemu-vita/src/cjk_data.rs     sorted (codepoint, glyph index) table
@@ -34,6 +35,7 @@ DEFAULT_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
 EXTRA = "\u25b3\u25cb\u25a1\u00d7\u2191\u2193\u2190\u2192\u2026\u00b7\u3001\u3002\uff1a\uff0c"
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+SRC_DIR = REPO / "crates/bbkemu-vita/src"
 OUT_BIN = REPO / "crates/bbkemu-vita/assets/cjk16.bin"
 OUT_RS = REPO / "crates/bbkemu-vita/src/cjk_data.rs"
 
@@ -51,6 +53,21 @@ def gb2312_level1() -> list[str]:
     return chars
 
 
+def chars_from_sources(src: pathlib.Path) -> list[str]:
+    """Every non-ASCII character used by a Rust source file in the frontend.
+
+    The UI text lives in `text.rs` (and a few literals elsewhere); scanning the
+    sources guarantees each of those characters has a glyph, even if the
+    wording later moves into GB2312 level-2 or uses a rare symbol.
+    """
+    if not src.is_dir():
+        return []
+    found: set[str] = set()
+    for path in src.rglob("*.rs"):
+        found.update(c for c in path.read_text(encoding="utf-8") if ord(c) > 0x7F)
+    return sorted(found)
+
+
 def chars_from_games(games: pathlib.Path) -> list[str]:
     if not games.is_dir():
         return []
@@ -60,10 +77,79 @@ def chars_from_games(games: pathlib.Path) -> list[str]:
     return sorted(c for c in found if ord(c) > 0x7F)
 
 
+# DroidSansFallbackFull is a CJK-only fallback face: geometric shapes, arrows
+# and ASCII punctuation are missing and come out as the .notdef box.  Those few
+# glyphs are therefore drawn geometrically (4x supersampled, then thresholded)
+# so the Vita button names in the UI are real circles/triangles/crosses.
+SYNTH = "\u25b3\u25cb\u25a1\u00d7\u2191\u2193\u2190\u2192\u2026\u00b7"
+
+
+def draw_synth(ch: str) -> bytes:
+    """16x16 bitmap for a geometric symbol, drawn at 4x and downsampled."""
+    ss = 4  # supersample factor
+    size = GLYPH_W * ss
+    img = Image.new("L", (size, size), 0)
+    d = ImageDraw.Draw(img)
+
+    def c(v: float) -> int:  # 16px coordinate -> supersampled coordinate
+        return int(round(v * ss))
+
+    if ch == "\u25cb":  # ○
+        d.ellipse((c(3), c(3), c(13), c(13)), outline=255, width=c(1.4))
+    elif ch == "\u25b3":  # △
+        d.line((c(8), c(2.5), c(13), c(13)), fill=255, width=c(1.4))
+        d.line((c(13), c(13), c(3), c(13)), fill=255, width=c(1.4))
+        d.line((c(3), c(13), c(8), c(2.5)), fill=255, width=c(1.4))
+    elif ch == "\u25a1":  # □
+        d.rectangle((c(3), c(3), c(13), c(13)), outline=255, width=c(1.4))
+    elif ch == "\u00d7":  # ×
+        d.line((c(3), c(3), c(13), c(13)), fill=255, width=c(1.6))
+        d.line((c(13), c(3), c(3), c(13)), fill=255, width=c(1.6))
+    elif ch in "\u2191\u2193":  # ↑ ↓
+        up = ch == "\u2191"
+        y0, y1 = (c(2.5), c(13)) if up else (c(13), c(2.5))
+        d.line((c(8), y0, c(8), y1), fill=255, width=c(1.4))
+        tip = y0
+        base = y0 + (c(3.5) if up else -c(3.5))
+        d.line((c(4), base, c(8), tip), fill=255, width=c(1.4))
+        d.line((c(12), base, c(8), tip), fill=255, width=c(1.4))
+    elif ch in "\u2190\u2192":  # ← →
+        right = ch == "\u2192"
+        x0, x1 = (c(2.5), c(13)) if right else (c(13), c(2.5))
+        d.line((x0, c(8), x1, c(8)), fill=255, width=c(1.4))
+        tip = x0
+        base = x0 + (c(3.5) if right else -c(3.5))
+        d.line((base, c(4), tip, c(8)), fill=255, width=c(1.4))
+        d.line((base, c(12), tip, c(8)), fill=255, width=c(1.4))
+    elif ch == "\u2026":  # …
+        for x in (2.5, 8, 13.5):
+            d.ellipse((c(x - 1), c(10.5), c(x + 1), c(12.5)), fill=255)
+    elif ch == "\u00b7":  # ·
+        d.ellipse((c(6.5), c(7), c(9.5), c(10)), fill=255)
+    else:
+        raise ValueError(ch)
+
+    img = img.resize((GLYPH_W, GLYPH_H), Image.LANCZOS)
+    out = bytearray(GLYPH_BYTES)
+    for y in range(GLYPH_H):
+        row = 0
+        bits = 0
+        for x in range(GLYPH_W):
+            if img.getpixel((x, y)) > THRESHOLD:
+                row |= 0x80 >> (x % 8)
+            if x % 8 == 7:
+                out[y * 2 + bits] = row
+                bits += 1
+                row = 0
+    return bytes(out)
+
+
 def pick_crop(font: ImageFont.FreeTypeFont, chars: list[str]) -> int:
     """Vertical crop offset so every glyph fits the 16 pixel cell."""
     top_min, bottom_max = 99, -1
     for ch in chars:
+        if ch in SYNTH:
+            continue  # geometric glyphs are drawn inside the cell already
         bbox = font.getbbox(ch)
         if bbox is None:
             continue
@@ -111,7 +197,8 @@ def main() -> int:
     base = gb2312_level1()
     seen_base = set(base)
     extras = [c for c in EXTRA if c not in seen_base]
-    chars = base + extras + [c for c in chars_from_games(pathlib.Path(args.games)) if c not in seen_base and c not in extras]
+    wanted = chars_from_sources(SRC_DIR) + chars_from_games(pathlib.Path(args.games))
+    chars = base + extras + [c for c in wanted if c not in seen_base and c not in extras]
     # de-duplicate, keep the first occurrence order, then sort by codepoint
     seen: set[str] = set()
     unique = [c for c in chars if not (c in seen or seen.add(c))]
@@ -124,7 +211,7 @@ def main() -> int:
     blobs: list[bytes] = []
     index: list[tuple[int, int]] = []
     for i, ch in enumerate(unique):
-        blob = render(font, ch, crop)
+        blob = draw_synth(ch) if ch in SYNTH else render(font, ch, crop)
         if not any(blob):
             continue  # no visible ink: leave it out so callers fall back
         index.append((ord(ch), len(blobs)))

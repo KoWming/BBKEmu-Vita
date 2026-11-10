@@ -38,12 +38,23 @@ impl UiTheme {
         }
     }
 
+    /// 写进 config.txt 的键值（保持英文，兼容旧存档）。
     pub fn name(&self) -> &'static str {
         match self {
             Self::Grey => "grey",
             Self::Green => "green",
             Self::Blue => "blue",
             Self::Yellow => "yellow",
+        }
+    }
+
+    /// 设置页上显示的中文名。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Grey => "灰",
+            Self::Green => "绿",
+            Self::Blue => "蓝",
+            Self::Yellow => "黄",
         }
     }
 }
@@ -71,11 +82,21 @@ impl ModelKind {
         }
     }
 
+    /// 写进 config.txt 的键值（保持英文，兼容旧存档）。
     pub fn name(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::A4980 => "a4980",
             Self::A4988 => "a4988",
+        }
+    }
+
+    /// 设置页上显示的中文名。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::A4980 => "4980",
+            Self::A4988 => "4988",
         }
     }
 

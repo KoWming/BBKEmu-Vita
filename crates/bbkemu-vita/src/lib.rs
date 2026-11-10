@@ -18,6 +18,7 @@ mod cjk_data;
 mod cjk_font;
 mod config;
 mod input_map;
+mod text;
 mod ui;
 mod vita;
 
@@ -32,6 +33,7 @@ use bbkemu_core::save::SaveState;
 
 use config::Config;
 use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
+use text as ui_text;
 use ui::{MenuEntry, Ui};
 use ui as ui_helpers;
 use vita::*;
@@ -40,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.19";
+const BUILD_TAG: &str = "BBKEMU V0.20";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -219,8 +221,8 @@ fn load_firmware(emu: &mut Emulator, model: &BbkModel) -> bool {
 /// Load a .gam file by absolute Vita path. Returns an error string on
 /// failure so the UI can toast it.
 pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
-    let data = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
-    GamFile::parse(&data).map_err(|e| format!("bad GAM: {e}"))?;
+    let data = fs::read(path).map_err(|e| ui_text::read_failed(&e.to_string()))?;
+    GamFile::parse(&data).map_err(|e| ui_text::bad_gam(&e.to_string()))?;
 
     // Model selection: explicit setting if the user picked one, otherwise the
     // A4988 firmware directory wins when installed and A4980 is the fallback.
@@ -246,7 +248,7 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     state
         .emu
         .load_gam(&data)
-        .map_err(|e| format!("load_gam: {e}"))?;
+        .map_err(|e| ui_text::load_failed(&e.to_string()))?;
 
     // Optional cheat list: ux0:/data/bbkemu/cheats/<game stem>.txt
     if state.cfg.cheats {
@@ -254,7 +256,7 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
         if count > 0 {
             state
                 .ui
-                .set_message(&format!("{count} cheats"), now_micros() / 1000);
+                .set_message(&ui_text::cheat_count(count), now_micros() / 1000);
         }
     }
 
@@ -457,7 +459,7 @@ pub fn run_frame(state: &mut AppState) {
         if !state.emu.is_running() {
             state.running_game = false;
             save_progress(state);
-            state.ui.set_message("Game exited", now_us / 1000);
+            state.ui.set_message(ui_text::MSG_EXITED, now_us / 1000);
         }
     } else {
         // Still advance the frame counter for key repeat bookkeeping.
@@ -559,16 +561,16 @@ fn refresh_browser(browser: &mut FileBrowser) {
 fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
     let mut items = Vec::new();
     if browser.cwd != GAMES_DIR {
-        items.push(MenuEntry::new(".."));
+        items.push(MenuEntry::new(ui_text::ENTRY_PARENT));
     }
     for e in browser.entries.iter() {
         // Names are shown verbatim: the embedded 16x16 CJK font covers the
         // GB2312 range, so "白中传奇.gam" no longer needs a "Game 03" alias.
-        let prefix = if e.is_dir { "[D] " } else { "" };
+        let prefix = if e.is_dir { "[目录] " } else { "" };
         items.push(MenuEntry::new(&format!("{prefix}{}", e.name)));
     }
     if items.is_empty() {
-        items.push(MenuEntry::new("(no .gam files - see README)"));
+        items.push(MenuEntry::new(ui_text::NO_GAMES));
     }
     items
 }
@@ -654,23 +656,20 @@ fn menu_activate(state: &mut AppState) {
     } else {
         let path = target.clone();
         if let Err(e) = load_game(state, &path) {
-            state.ui.set_message(&truncate_ascii(&e, 34), now_micros() / 1000);
+            state.ui.set_message(&truncate_chars(&e, 40), now_micros() / 1000);
         } else {
             let _ = try_load_state(state);
-            state.ui.set_message("Loaded!", now_micros() / 1000);
+            state.ui.set_message(ui_text::MSG_LOADED, now_micros() / 1000);
         }
     }
 }
 
-fn truncate_ascii(s: &str, max: usize) -> String {
-    if s.len() <= max {
+/// 按字符（不是字节）截断，给提示条留一点余量；中文一字算一个字符。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
         return s.to_string();
     }
-    let mut cut = max;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s[..cut].to_string()
+    s.chars().take(max).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -699,9 +698,10 @@ fn render(state: &mut AppState) {
     // Boot banner: proves which build is running and gives the user a hint
     // about the controls (the emulator has no on-screen chrome otherwise).
     if now_ms < 6000 {
-        let msg = format!("{BUILD_TAG}  START: menu  SELECT: keys");
-        ui_helpers::fill_rect(fb, 8, 8, 10 + msg.len() as i32 * 16, 34, 0xFF000000);
-        ui_helpers::draw_text_scaled(fb, 18, 16, msg.as_bytes(), 0xFFFFC857, 2);
+        let msg = ui_text::banner(BUILD_TAG);
+        let w = ui_helpers::text_width(&msg, 2) + 20;
+        ui_helpers::fill_rect(fb, 8, 8, w, 34, 0xFF000000);
+        ui_helpers::draw_text(fb, 18, 16, &msg, 0xFFFFC857, 2);
     }
     state.ui.draw_message(fb, now_ms);
 }
@@ -721,23 +721,28 @@ fn compose_menu(state: &mut AppState) {
     match state.menu_page {
         MenuPage::Games => {
             let title = if state.running_game {
-                "BBKEMU - PAUSED"
+                ui_text::APP_NAME_PAUSED
             } else {
-                "BBKEMU"
+                ui_text::APP_NAME
             };
             let items = match state.file_browser.as_ref() {
                 Some(browser) => browser_items(browser),
                 None => Vec::new(),
             };
-            let hint = format!("X:open  O:close  \u{25B3}:set  {:.0}fps", state.fps);
+            let hint = ui_text::menu_hint(state.fps);
             let index = state.menu_index;
             state.ui.draw_menu(fb, title, &items, index, &hint);
         }
         MenuPage::Settings => {
             let rows = settings_rows(&state.cfg, state.running_game);
             let selected = state.settings_index.min(rows.len().saturating_sub(1));
-            let hint = "UP/DOWN  LEFT/RIGHT  X:change  O:back";
-            state.ui.draw_settings(fb, "SETTINGS", &rows, selected, hint);
+            state.ui.draw_settings(
+                fb,
+                ui_text::SETTINGS_TITLE,
+                &rows,
+                selected,
+                ui_text::SETTINGS_HINT,
+            );
         }
     }
 }
@@ -1007,7 +1012,7 @@ mod preview_tests {
             .iter()
             .map(|name| MenuEntry::new(name))
             .collect();
-        ui.draw_menu(&mut fb, "BBKEMU", &items, 3, "X:open  O:close  \u{25B3}:set  60fps");
+        ui.draw_menu(&mut fb, ui_text::APP_NAME, &items, 3, &ui_text::menu_hint(60.0));
 
         let mut out = Vec::new();
         out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
@@ -1065,7 +1070,45 @@ mod preview_tests {
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let ui = Ui::new(&touch_keyboard());
         ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
-        ui.draw_settings(&mut fb, "SETTINGS", &rows, 2, "UP/DOWN  LEFT/RIGHT  X:change  O:back");
+        ui.draw_settings(
+            &mut fb,
+            ui_text::SETTINGS_TITLE,
+            &rows,
+            2,
+            ui_text::SETTINGS_HINT,
+        );
+
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
+        for px in &fb {
+            out.push((*px & 0xFF) as u8);
+            out.push(((*px >> 8) & 0xFF) as u8);
+            out.push(((*px >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(&path, out).unwrap();
+        println!("wrote {path}");
+    }
+
+    /// Soft keyboard preview: checks that the Chinese key captions fit inside
+    /// their 57x21 px cells (a label wider than its key would bleed into the
+    /// neighbour and look like a layout bug).
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
+    fn preview_keyboard_screen() {
+        let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
+            return;
+        };
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        ui::fill_rect(
+            &mut fb,
+            0,
+            0,
+            SCREEN_WIDTH as i32,
+            SCREEN_HEIGHT as i32,
+            ui::MENU_BG,
+        );
+        let ui = Ui::new(&touch_keyboard());
+        ui.draw_keyboard(&mut fb);
 
         let mut out = Vec::new();
         out.extend_from_slice(format!("P6\n{} {}\n255\n", SCREEN_WIDTH, SCREEN_HEIGHT).as_bytes());
@@ -1149,8 +1192,22 @@ const SET_KEY_REPEAT: usize = 7;
 const SET_CHEATS: usize = 8;
 const SET_KEYBOARD: usize = 9;
 
+/// 设置行的标题（中文）。顺序与 `SET_*` 常量一致。
+const SETTING_LABELS: [&str; 10] = [
+    "缩放",       // Scale
+    "主题",       // Theme
+    "残影",       // Ghosting
+    "屏幕",       // Screen
+    "机型",       // Model
+    "主频",       // CPU speed
+    "定时器",     // Timer speed
+    "按键重复",   // Key repeat
+    "作弊码",     // Cheats
+    "开机键盘",   // Keyboard on boot
+];
+
 fn on_off(value: bool) -> String {
-    if value { "on".to_string() } else { "off".to_string() }
+    ui_text::on_off(value).to_string()
 }
 
 /// (label, value) pairs shown by the settings panel. Trailing rows are
@@ -1158,31 +1215,27 @@ fn on_off(value: bool) -> String {
 /// a game is loaded.
 fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
     let mut rows = vec![
-        ("Scale".to_string(), format!("{}x", cfg.scale)),
-        ("Theme".to_string(), cfg.theme.name().to_string()),
-        ("Ghosting".to_string(), on_off(cfg.ghosting)),
+        (SETTING_LABELS[SET_SCALE].to_string(), ui_text::scale(cfg.scale)),
+        (SETTING_LABELS[SET_THEME].to_string(), cfg.theme.label().to_string()),
+        (SETTING_LABELS[SET_GHOSTING].to_string(), on_off(cfg.ghosting)),
+        (SETTING_LABELS[SET_SCREEN].to_string(), ui_text::screen(cfg.landscape).to_string()),
+        (SETTING_LABELS[SET_MODEL].to_string(), cfg.model.label().to_string()),
+        (SETTING_LABELS[SET_CPU].to_string(), ui_text::rate(cfg.cpu_rate)),
+        (SETTING_LABELS[SET_TIMER].to_string(), ui_text::rate(cfg.timer_rate)),
         (
-            "Screen".to_string(),
-            if cfg.landscape { "landscape" } else { "portrait" }.to_string(),
+            SETTING_LABELS[SET_KEY_REPEAT].to_string(),
+            ui_text::key_repeat(cfg.key_repeat_ms),
         ),
-        ("Model".to_string(), cfg.model.name().to_string()),
-        ("CPU speed".to_string(), format!("{}x", cfg.cpu_rate)),
-        ("Timer speed".to_string(), format!("{}x", cfg.timer_rate)),
+        (SETTING_LABELS[SET_CHEATS].to_string(), on_off(cfg.cheats)),
         (
-            "Key repeat".to_string(),
-            if cfg.key_repeat_ms == 0 {
-                "off".to_string()
-            } else {
-                format!("{} ms", cfg.key_repeat_ms)
-            },
+            SETTING_LABELS[SET_KEYBOARD].to_string(),
+            on_off(cfg.keyboard_on_boot),
         ),
-        ("Cheats".to_string(), on_off(cfg.cheats)),
-        ("Keyboard on boot".to_string(), on_off(cfg.keyboard_on_boot)),
     ];
     if running {
-        rows.push(("Restart game".to_string(), String::new()));
+        rows.push(("重新开始游戏".to_string(), String::new()));
     }
-    rows.push(("Back".to_string(), String::new()));
+    rows.push(("返回".to_string(), String::new()));
     rows
 }
 
@@ -1239,15 +1292,15 @@ fn apply_config(state: &mut AppState) {
 fn restart_game(state: &mut AppState) {
     let path = state.cfg.last_game.clone();
     if path.is_empty() {
-        state.ui.set_message("no game loaded", now_micros() / 1000);
+        state.ui.set_message(ui_text::MSG_NO_GAME, now_micros() / 1000);
         return;
     }
     match load_game(state, &path) {
         Ok(()) => {
             state.menu_page = MenuPage::Games;
-            state.ui.set_message("Restarted", now_micros() / 1000);
+            state.ui.set_message(ui_text::MSG_RESTARTED, now_micros() / 1000);
         }
-        Err(e) => state.ui.set_message(&truncate_ascii(&e, 34), now_micros() / 1000),
+        Err(e) => state.ui.set_message(&truncate_chars(&e, 40), now_micros() / 1000),
     }
 }
 
@@ -1356,12 +1409,12 @@ mod settings_tests {
     fn back_is_last_and_restart_precedes_it() {
         let cfg = Config::default();
         let idle = settings_rows(&cfg, false);
-        assert_eq!(idle.last().unwrap().0, "Back");
-        assert!(!idle.iter().any(|(l, _)| l == "Restart game"));
+        assert_eq!(idle.last().unwrap().0, "返回");
+        assert!(!idle.iter().any(|(l, _)| l == "重新开始游戏"));
 
         let running = settings_rows(&cfg, true);
-        assert_eq!(running.last().unwrap().0, "Back");
-        assert_eq!(running[running.len() - 2].0, "Restart game");
+        assert_eq!(running.last().unwrap().0, "返回");
+        assert_eq!(running[running.len() - 2].0, "重新开始游戏");
     }
 
     #[test]
@@ -1371,15 +1424,17 @@ mod settings_tests {
         cfg.ghosting = false;
         cfg.landscape = false;
         let rows = settings_rows(&cfg, false);
-        assert_eq!(rows[SET_SCALE].1, "4x");
-        assert_eq!(rows[SET_GHOSTING].1, "off");
-        assert_eq!(rows[SET_SCREEN].1, "portrait");
-        assert_eq!(rows[SET_THEME].1, "grey");
-        assert_eq!(rows[SET_CPU].1, "1x");
-        assert_eq!(rows[SET_MODEL].1, "auto");
-        assert_eq!(rows[SET_TIMER].1, "1x");
-        assert_eq!(rows[SET_KEY_REPEAT].1, "off");
-        assert_eq!(rows[SET_CHEATS].1, "off");
+        assert_eq!(rows[SET_SCALE].0, "缩放");
+        assert_eq!(rows[SET_SCALE].1, "4倍");
+        assert_eq!(rows[SET_GHOSTING].1, "关");
+        assert_eq!(rows[SET_SCREEN].1, "竖屏");
+        assert_eq!(rows[SET_THEME].1, "灰");
+        assert_eq!(rows[SET_CPU].1, "1倍");
+        assert_eq!(rows[SET_MODEL].1, "自动");
+        assert_eq!(rows[SET_TIMER].1, "1倍");
+        assert_eq!(rows[SET_KEY_REPEAT].1, "关");
+        assert_eq!(rows[SET_CHEATS].1, "关");
+        assert_eq!(rows[SET_KEYBOARD].1, "关");
     }
 
     #[test]
@@ -1460,17 +1515,17 @@ mod settings_tests {
         assert_eq!(
             labels,
             vec![
-                "Scale",
-                "Theme",
-                "Ghosting",
-                "Screen",
-                "Model",
-                "CPU speed",
-                "Timer speed",
-                "Key repeat",
-                "Cheats",
-                "Keyboard on boot",
-                "Back",
+                "缩放",
+                "主题",
+                "残影",
+                "屏幕",
+                "机型",
+                "主频",
+                "定时器",
+                "按键重复",
+                "作弊码",
+                "开机键盘",
+                "返回",
             ]
         );
         assert_eq!(SET_KEYBOARD, labels.len() - 2);
