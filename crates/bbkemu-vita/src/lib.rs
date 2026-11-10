@@ -42,7 +42,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.22";
+const BUILD_TAG: &str = "BBKEMU V0.23";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -1094,7 +1094,49 @@ fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::lcd_dims;
+    use super::{blit_lcd, lcd_dims, rgb565_to_argb, SCREEN_HEIGHT, SCREEN_WIDTH};
+
+    fn rgb(argb: u32) -> (u32, u32, u32) {
+        (argb & 0xFF, (argb >> 8) & 0xFF, (argb >> 16) & 0xFF)
+    }
+
+    #[test]
+    fn rgb565_expands_to_the_exact_panel_colour() {
+        // The sage background sampled off a real panel: (120, 140, 104).
+        let (r, g, b) = rgb(rgb565_to_argb(0x7C6D));
+        assert!((r as i32 - 120).abs() <= 4, "red {r}");
+        assert!((g as i32 - 140).abs() <= 4, "green {g}");
+        assert!((b as i32 - 104).abs() <= 4, "blue {b}");
+    }
+
+    /// A 5x block of one colour must be broken up by the matrix seam, and the
+    /// seam has to be darker than the dot itself - otherwise the upscaled
+    /// picture is just fat squares again.
+    #[test]
+    fn upscaled_pixels_keep_a_dot_matrix() {
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        lcd[50 * 159 + 50] = 0x0881;
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 5);
+
+        let (ox, oy, _, _) = super::lcd_rect(true, 5);
+        let cell_x = ox as usize + 50 * 5;
+        let cell_y = oy as usize + 50 * 5;
+        let dot = fb[cell_y * SCREEN_WIDTH + cell_x];
+        let seam = fb[cell_y * SCREEN_WIDTH + cell_x + 4];
+        let (_, dot_g, _) = rgb(dot);
+        let (_, seam_g, _) = rgb(seam);
+        assert!(dot_g < 40, "dot is not ink: {dot:x}");
+        assert!(seam_g > dot_g, "seam {seam:x} is not lighter than the dot {dot:x}");
+
+        // Away from the ink the background is a grid of sage dots with darker
+        // seams, not a flat field.
+        let bg_dot = fb[(cell_y + 10) * SCREEN_WIDTH + cell_x + 10];
+        let bg_seam = fb[(cell_y + 10) * SCREEN_WIDTH + cell_x + 14];
+        let (_, a, _) = rgb(bg_dot);
+        let (_, b, _) = rgb(bg_seam);
+        assert!(b < a, "background seam {b} is not darker than the dot {a}");
+    }
 
     #[test]
     fn landscape_uses_native_panel() {
@@ -1151,20 +1193,48 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
 
     for y in 0..lh {
         let src_row = &lcd[y * lw..(y + 1) * lw];
-        let dst_base = (oy + y * scale) * SCREEN_WIDTH + ox;
+        let next_row = if y + 1 < lh {
+            Some(&lcd[(y + 1) * lw..(y + 2) * lw])
+        } else {
+            None
+        };
         for (x, px) in src_row.iter().enumerate() {
-            let r = ((px >> 11) & 0x1F) as u32;
-            let g = ((px >> 6) & 0x1F) as u32;
-            let b = (px & 0x1F) as u32;
-            let pix = (0xFFu32 << 24)
-                | ((b * 255 / 31) << 16)
-                | ((g * 255 / 31) << 8)
-                | (r * 255 / 31);
+            let body = rgb565_to_argb(*px);
+            // The seam between two LCD segments is not the background colour:
+            // it picks up a little of the dots around it. Tinting it with the
+            // neighbours is what keeps a hard black/white edge from looking
+            // like a cut-out square.
+            let right = src_row.get(x + 1).map(|p| rgb565_to_argb(*p)).unwrap_or(body);
+            let down = next_row
+                .and_then(|r| r.get(x))
+                .map(|p| rgb565_to_argb(*p))
+                .unwrap_or(body);
+            let seam = shade(avg3(body, right, down), 4, 8);
+
+            let dst_x = ox + x * scale;
+            let top = oy + y * scale;
             for sy in 0..scale {
-                let row = dst_base + sy * SCREEN_WIDTH;
-                for sx in 0..scale {
-                    if row + x * scale + sx < fb.len() {
-                        fb[row + x * scale + sx] = pix;
+                let row = (top + sy) * SCREEN_WIDTH + dst_x;
+                if row + scale <= fb.len() {
+                    fb[row..row + scale].fill(body);
+                }
+            }
+            if scale >= 3 {
+                // One-pixel matrix lines, like the gaps between the segments of
+                // a real panel: they break a 5x5 block into a dot so the
+                // picture reads as a screen instead of as fat squares.
+                if x + 1 < lw {
+                    for sy in 0..scale {
+                        let p = (top + sy) * SCREEN_WIDTH + dst_x + scale - 1;
+                        if p < fb.len() {
+                            fb[p] = seam;
+                        }
+                    }
+                }
+                if y + 1 < lh {
+                    let row = (top + scale - 1) * SCREEN_WIDTH + dst_x;
+                    if row + scale <= fb.len() {
+                        fb[row..row + scale].fill(seam);
                     }
                 }
             }
@@ -1172,6 +1242,35 @@ pub fn blit_lcd(fb: &mut [u32], lcd: &[u16], landscape: bool, scale_cfg: u8) {
     }
 }
 
+/// Unpack RGB565 into the packed A8B8G8R8 word the display wants, expanding
+/// each channel by bit replication so the panel colours survive exactly.
+#[inline]
+fn rgb565_to_argb(px: u16) -> u32 {
+    let r = ((px >> 11) & 0x1F) as u32;
+    let g = ((px >> 5) & 0x3F) as u32;
+    let b = (px & 0x1F) as u32;
+    let r8 = (r << 3) | (r >> 2);
+    let g8 = (g << 2) | (g >> 4);
+    let b8 = (b << 3) | (b >> 2);
+    0xFF00_0000 | (b8 << 16) | (g8 << 8) | r8
+}
+
+/// Average three packed colours channel-wise.
+#[inline]
+fn avg3(a: u32, b: u32, c: u32) -> u32 {
+    let ch = |x: u32, y: u32, z: u32| ((x & 0xFF) + (y & 0xFF) + (z & 0xFF)) / 3;
+    let r = ch(a, b, c);
+    let g = ch(a >> 8, b >> 8, c >> 8);
+    let bl = ch(a >> 16, b >> 16, c >> 16);
+    0xFF00_0000 | (bl << 16) | (g << 8) | r
+}
+
+/// `p * num / den` on every channel, keeping alpha.
+#[inline]
+fn shade(p: u32, num: u32, den: u32) -> u32 {
+    let ch = |shift: u32| (((p >> shift) & 0xFF) * num / den) & 0xFF;
+    0xFF00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
 #[cfg(test)]
 mod preview_tests {
     use super::*;
@@ -1329,7 +1428,13 @@ mod preview_tests {
         let mut emu = Emulator::new(&MODEL_4980);
         emu.set_fast_step(true);
         emu.set_lcd_orientation(core_orientation(true));
-        emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::YELLOW);
+        let theme = match std::env::var("BBKEMU_THEME").ok().as_deref() {
+            Some("green") => bbkemu_core::lcd::LcdTheme::GREEN,
+            Some("blue") => bbkemu_core::lcd::LcdTheme::BLUE,
+            Some("yellow") => bbkemu_core::lcd::LcdTheme::YELLOW,
+            _ => bbkemu_core::lcd::LcdTheme::GREY,
+        };
+        emu.set_lcd_theme(theme);
         if let Ok(rom) = std::fs::read(format!("{fw_dir}/8.BIN")) {
             emu.cpu.memory_mut().load_rom_8(&rom);
         }

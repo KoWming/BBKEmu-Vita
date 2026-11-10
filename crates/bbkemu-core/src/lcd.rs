@@ -43,24 +43,31 @@ pub struct LcdTheme {
 }
 
 impl LcdTheme {
+    // The palettes are sampled off photographs of real BBK panels: a
+    // desaturated sage green background with near-black ink, not the pale
+    // grey/白 that a plain monochrome mapping produces.
     pub const GREY: Self = Self {
-        bg: 0xD6DA,
-        fg: 0x0000,
+        // (120, 140, 104) on (13, 16, 12)
+        bg: 0x7C6D,
+        fg: 0x0881,
         ghosting: 20,
     };
     pub const GREEN: Self = Self {
-        bg: 0x96E1,
-        fg: 0x0882,
+        // (150, 168, 110) on (24, 32, 16)
+        bg: 0x954D,
+        fg: 0x1902,
         ghosting: 20,
     };
     pub const BLUE: Self = Self {
-        bg: 0x3EDD,
-        fg: 0x09A8,
+        // (110, 126, 152) on (16, 18, 26)
+        bg: 0x6BF3,
+        fg: 0x1083,
         ghosting: 20,
     };
     pub const YELLOW: Self = Self {
-        bg: 0xF72C,
-        fg: 0x2920,
+        // (196, 186, 120) on (36, 30, 14)
+        bg: 0xC5CF,
+        fg: 0x20E1,
         ghosting: 20,
     };
 
