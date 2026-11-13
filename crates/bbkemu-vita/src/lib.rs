@@ -43,7 +43,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.29";
+const BUILD_TAG: &str = "BBKEMU V0.30";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -86,13 +86,16 @@ impl ProbeCache {
         self.a4988_firmware.unwrap_or(false)
     }
 
-    fn save(&mut self) -> bool {
+    /// Whether `game` has a resumable state: the file has to exist *and* have
+    /// been written by that game, otherwise "存档 有" would promise a resume
+    /// that `try_load_state` then refuses.
+    fn save(&mut self, game: &str) -> bool {
         if self.save_state.is_none() {
             #[cfg(test)]
             {
                 self.probes += 1;
             }
-            self.save_state = Some(Path::new(SAVE_STATE).exists());
+            self.save_state = Some(state_belongs_to(game));
         }
         self.save_state.unwrap_or(false)
     }
@@ -163,6 +166,47 @@ struct FileEntry {
 
 const SAVE_SRAM: &str = "ux0:/data/bbkemu/saves/sram.bin";
 const SAVE_STATE: &str = "ux0:/data/bbkemu/saves/state.bin";
+
+/// Both save files start with the path of the game that wrote them.
+///
+/// A save belongs to exactly one title: restoring it while another game is
+/// loaded copies the first game's RAM, flash and program counter into the
+/// second one, which then "exits" on the next frame because the counter
+/// resumes after the foreign BRK. Files without the header (written before
+/// v0.30) are ignored, so an upgrade cannot resurrect the mix-up.
+const SAVE_MAGIC: &[u8; 6] = b"BBKSV1";
+
+fn encode_save(game: &str, payload: &[u8]) -> Vec<u8> {
+    let name = game.as_bytes();
+    let mut out = Vec::with_capacity(SAVE_MAGIC.len() + 4 + name.len() + payload.len());
+    out.extend_from_slice(SAVE_MAGIC);
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// True when `state.bin` exists and was written by `game`.
+fn state_belongs_to(game: &str) -> bool {
+    let Ok(bytes) = fs::read(SAVE_STATE) else {
+        return false;
+    };
+    matches!(decode_save(&bytes), Some((owner, _)) if owner == game)
+}
+
+fn decode_save(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let head = SAVE_MAGIC.len() + 4;
+    if bytes.len() < head || &bytes[..SAVE_MAGIC.len()] != SAVE_MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[SAVE_MAGIC.len()..head].try_into().ok()?) as usize;
+    let end = head.checked_add(len)?;
+    if bytes.len() < end {
+        return None;
+    }
+    let game = std::str::from_utf8(&bytes[head..end]).ok()?;
+    Some((game, &bytes[end..]))
+}
 /// Heartbeat: records which stage of the frame loop was last entered, so a
 /// crash (which on Vita is silent - panics abort without a message) can be
 /// diagnosed on the next launch instead of guessed at.
@@ -264,7 +308,8 @@ impl AppState {
     }
 
     fn save_state_present(&mut self) -> bool {
-        self.probe.save()
+        let game = self.cfg.last_game.clone();
+        self.probe.save(&game)
     }
 
     /// Write side (`sram.bin` / `state.bin`) - drop the memoised answer.
@@ -332,11 +377,16 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
         }
     }
 
-    // Restore the flash save area (sram.bin holds the physical save block)
+    // Restore the flash save area (sram.bin holds the physical save block),
+    // but only when it was written by this very game.
     if let Ok(sram) = fs::read(SAVE_SRAM) {
-        let flash = &mut state.emu.cpu.memory_mut().flash;
-        let n = sram.len().min(0x8000);
-        flash[0x1F8000..0x1F8000 + n].copy_from_slice(&sram[..n]);
+        if let Some((owner, block)) = decode_save(&sram) {
+            if owner == path {
+                let flash = &mut state.emu.cpu.memory_mut().flash;
+                let n = block.len().min(0x8000);
+                flash[0x1F8000..0x1F8000 + n].copy_from_slice(&block[..n]);
+            }
+        }
     }
 
     state.cfg.last_game = path.to_string();
@@ -353,11 +403,17 @@ pub fn save_progress(state: &mut AppState) {
     if !state.running_game {
         return;
     }
+    let game = state.cfg.last_game.clone();
     let flash = &state.emu.cpu.memory().flash;
-    let _ = fs::write(SAVE_SRAM, &flash[0x1F8000..0x200000]);
+    let block = flash[0x1F8000..0x200000].to_vec();
+    let _ = fs::write(SAVE_SRAM, encode_save(&game, &block));
 
-    let bytes = state.emu.save_state().to_bytes();
-    let _ = fs::write(SAVE_STATE, bytes);
+    // A machine that has already stopped is not resumable: writing it would
+    // make the next launch of this very game resume at the BRK that ended it.
+    if state.emu.is_running() {
+        let bytes = state.emu.save_state().to_bytes();
+        let _ = fs::write(SAVE_STATE, encode_save(&game, &bytes));
+    }
     state.forget_save_probe();
 }
 
@@ -380,7 +436,13 @@ pub fn try_load_state(state: &mut AppState) -> bool {
     let Ok(bytes) = fs::read(SAVE_STATE) else {
         return false;
     };
-    let Ok(state_data) = SaveState::from_bytes(&bytes) else {
+    let Some((owner, payload)) = decode_save(&bytes) else {
+        return false;
+    };
+    if owner != state.cfg.last_game {
+        return false;
+    }
+    let Ok(state_data) = SaveState::from_bytes(payload) else {
         return false;
     };
     state.emu.load_save_state(&state_data).is_ok()
@@ -1143,6 +1205,38 @@ fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
     let ox = (crate::vita::SCREEN_WIDTH as i32 - dw).max(0) / 2;
     let oy = (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2;
     (ox, oy, dw, dh)
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn a_save_knows_which_game_wrote_it() {
+        let bytes = encode_save("ux0:/data/bbkemu/games/B.gam", b"payload");
+        let (owner, payload) = decode_save(&bytes).expect("header must round-trip");
+        assert_eq!(owner, "ux0:/data/bbkemu/games/B.gam");
+        assert_eq!(payload, b"payload");
+    }
+
+    #[test]
+    fn a_save_written_before_the_header_existed_is_ignored() {
+        // Old files are raw bincode; restoring them is what made a freshly
+        // launched game exit on its first frame.
+        assert!(decode_save(&[0x20, 0x00, 0x01, 0x02]).is_none());
+        assert!(decode_save(b"BBKSV1").is_none(), "truncated header");
+        let mut short = encode_save("a.gam", b"x");
+        short[7] = 0xFF; // length longer than the file
+        assert!(decode_save(&short).is_none());
+    }
+
+    #[test]
+    fn another_games_save_is_not_applied() {
+        let bytes = encode_save("ux0:/data/bbkemu/games/A.gam", b"payload");
+        let (owner, _) = decode_save(&bytes).unwrap();
+        assert_ne!(owner, "ux0:/data/bbkemu/games/B.gam");
+        assert_eq!(owner, "ux0:/data/bbkemu/games/A.gam");
+    }
 }
 
 #[cfg(test)]
@@ -2295,12 +2389,12 @@ mod probe_tests {
         assert_eq!(cache.probes, 0);
 
         let first = cache.a4988();
-        let saved_first = cache.save();
+        let saved_first = cache.save("ux0:/data/bbkemu/games/x.gam");
         assert_eq!(cache.probes, 2, "each answer must come from one stat");
 
         for _ in 0..100 {
             assert_eq!(cache.a4988(), first);
-            assert_eq!(cache.save(), saved_first);
+            assert_eq!(cache.save("ux0:/data/bbkemu/games/x.gam"), saved_first);
         }
         assert_eq!(cache.probes, 2, "repeated frames must not stat again");
 
@@ -2309,7 +2403,7 @@ mod probe_tests {
         cache.forget_save();
         cache.a4988();
         assert_eq!(cache.probes, 2, "firmware probe was repeated");
-        cache.save();
+        cache.save("ux0:/data/bbkemu/games/x.gam");
         assert_eq!(cache.probes, 3, "save probe was not refreshed");
     }
 }
