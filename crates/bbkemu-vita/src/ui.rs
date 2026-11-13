@@ -2,9 +2,10 @@
 //! the two-pane home screen, the settings page, the touch keyboard, the
 //! in-game bezel and transient messages.
 //!
-//! Text uses the 8x8 ASCII font from `bbkemu-core::font_data` plus the
-//! embedded 16x16 CJK bitmap font (see [`crate::cjk_font`]), so game names
-//! such as `一中传奇.gam` render verbatim; no external font library is needed.
+//! Text uses two embedded anti-aliased bitmap fonts: 16x16 hanzi (see
+//! [`crate::cjk_font`]) and half-width 8x16 Latin (see [`crate::latin_font`]),
+//! so game names such as `一中传奇.gam` render verbatim and file sizes line up
+//! in a column; no external font library is needed.
 //!
 //! Layout follows the reference launcher the user asked for: a title strip on
 //! top, a scrolling game list on the left, a details card on the right with
@@ -12,10 +13,11 @@
 //! BBK-flavoured - deep slate chrome, a green "LCD" accent for selection and
 //! the primary action, amber for values (the machine's own label ink).
 
-use bbkemu_core::font_data::{get_font_bitmap, FONT_DATA};
+use bbkemu_core::font_data::FONT_DATA;
 use bbkemu_core::input::BbkKey;
 
 use crate::cjk_font;
+use crate::latin_font;
 use crate::input_map::TouchKey;
 use crate::text;
 use crate::vita::SCREEN_HEIGHT;
@@ -467,8 +469,10 @@ pub fn fill_rect(fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, color: u32) {
     }
 }
 
-/// CJK bitmaps are 16x16; at `scale` 2 an ASCII glyph is 16px tall, so CJK
-/// halves the scale to keep both scripts the same height on a menu row.
+/// Both embedded fonts are baked for a 16 pixel line grid, so the menu halves
+/// the caller's scale: `scale` 2 draws text at its native 16 px size and 4
+/// doubles it for titles. Hanzi and half-width Latin therefore share a line
+/// height, which is what keeps mixed strings like `白中传奇.gam` level.
 #[inline]
 fn cjk_scale(scale: u32) -> u32 {
     (scale / 2).max(1)
@@ -477,10 +481,11 @@ fn cjk_scale(scale: u32) -> u32 {
 /// Horizontal advance of `c` in pixels.
 #[inline]
 pub fn advance(c: char, scale: u32) -> i32 {
+    let s = cjk_scale(scale) as i32;
     if c.is_ascii() {
-        8 * scale as i32
+        latin_font::WIDTH as i32 * s
     } else {
-        cjk_font::WIDTH as i32 * cjk_scale(scale) as i32
+        cjk_font::WIDTH as i32 * s
     }
 }
 
@@ -502,81 +507,135 @@ pub fn clip_text(text: &str, max_px: i32, scale: u32) -> &str {
     text
 }
 
-/// Draw mixed ASCII/CJK text at 1x..3x. Returns the x cursor after the run.
+/// Draw mixed ASCII/CJK text at 1x..4x. Returns the x cursor after the run.
 ///
-/// ASCII uses the 8x8 core font at `scale`; every other character uses the
-/// embedded 16x16 CJK bitmap at `scale / 2` so both are the same height.
-/// Characters with no glyph fall back to a small double dash, keeping the
-/// advance predictable for column alignment.
+/// Both fonts are 16 pixels tall and carry 16 shades of coverage, so the whole
+/// run sits on one line: ASCII advances by half a hanzi (8 px), which is what
+/// makes `ux0:/data/bbkemu/games` fit in a panel. Characters with no glyph
+/// fall back to a small double dash, keeping the advance predictable for
+/// column alignment.
 pub fn draw_text(fb: &mut [u32], x: i32, y: i32, text: &str, color: u32, scale: u32) -> i32 {
     let mut cursor = x;
+    let s = cjk_scale(scale);
     for c in text.chars() {
         if c.is_ascii() {
-            if (0x20..=0x7E).contains(&(c as u32)) {
-                let glyph = get_font_bitmap(c as u8);
-                draw_glyph(fb, cursor, y, &glyph, color, scale);
+            if let Some(cell) = latin_cell(c as u8, s) {
+                draw_cell(fb, cursor, y, cell, color);
             }
-            cursor += 8 * scale as i32;
+            cursor += latin_font::WIDTH as i32 * s as i32;
             continue;
         }
-        match cjk_font::glyph(c) {
-            Some(bits) => draw_cjk_glyph(fb, cursor, y, bits, color, cjk_scale(scale)),
+        match cjk_cell(c, s) {
+            Some(cell) => draw_cell(fb, cursor, y, cell, color),
             None => {
-                let s = cjk_scale(scale) as i32;
+                let s = s as i32;
                 fill_rect(fb, cursor, y + 4 * s, 12 * s, s, color);
                 fill_rect(fb, cursor, y + 11 * s, 12 * s, s, color);
             }
         }
-        cursor += cjk_font::WIDTH as i32 * cjk_scale(scale) as i32;
+        cursor += cjk_font::WIDTH as i32 * s as i32;
     }
     cursor
 }
 
-fn draw_cjk_glyph(fb: &mut [u32], x: i32, y: i32, bits: &[u8], color: u32, scale: u32) {
-    let s = scale as i32;
-    let w = cjk_font::WIDTH;
-    for row in 0..cjk_font::HEIGHT {
-        let hi = bits[row * 2] as u16;
-        let lo = bits[row * 2 + 1] as u16;
-        let line = (hi << 8) | lo;
-        if line == 0 {
-            continue;
+/// A glyph ready to blit: coverage bits, cell size, and the integer upscale
+/// still needed (1 when a 2x raster was baked, otherwise the UI scale).
+type Cell = (&'static [u8], usize, usize, u32);
+
+fn latin_cell(b: u8, s: u32) -> Option<Cell> {
+    if s >= 2 {
+        if let Some(bits) = latin_font::glyph32(b) {
+            return Some((bits, latin_font::TITLE_W, latin_font::TITLE_H, 1));
         }
-        for col in 0..w {
-            if line & (0x8000 >> col) == 0 {
-                continue;
-            }
-            let px = x + col as i32 * s;
-            let py = y + row as i32 * s;
-            if s == 1 {
-                put_pixel(fb, px, py, color);
-            } else {
-                fill_rect(fb, px, py, s, s, color);
-            }
+    }
+    let bits = latin_font::glyph(b)?;
+    Some((bits, latin_font::WIDTH, latin_font::HEIGHT, s))
+}
+
+fn cjk_cell(c: char, s: u32) -> Option<Cell> {
+    if s >= 2 {
+        if let Some(bits) = cjk_font::glyph32(c) {
+            return Some((bits, cjk_font::TITLE_W, cjk_font::TITLE_H, 1));
+        }
+    }
+    let bits = cjk_font::glyph(c)?;
+    Some((bits, cjk_font::WIDTH, cjk_font::HEIGHT, s))
+}
+
+fn draw_cell(fb: &mut [u32], x: i32, y: i32, cell: Cell, color: u32) {
+    let (bits, w, h, s) = cell;
+    draw_bitmap(fb, x, y, w, h, color, s, |cx, cy| {
+        cjk_font::coverage(bits, w, cx, cy)
+    });
+}
+
+/// Draw a coverage bitmap (0..=255 ink per source pixel), upscaled by `scale`.
+///
+/// The glyphs already carry anti-aliasing from the generator, so at `scale` 1
+/// this is an exact source-over copy and the text is smooth without any
+/// resampling. Above 1x the coverage map is sampled bilinearly and the result
+/// blended into the framebuffer, which keeps 2x titles from turning into fat
+/// blocks - while the emulated LCD, drawn by `blit_lcd`, keeps its hard pixels.
+fn draw_bitmap<F>(
+    fb: &mut [u32],
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    color: u32,
+    scale: u32,
+    ink: F,
+) where
+    F: Fn(usize, usize) -> u32,
+{
+    if w == 0 || h == 0 {
+        return;
+    }
+    let s = scale.max(1) as i32;
+    // Output pixel `o` samples the source at `(o + 0.5) / s - 0.5`, kept in
+    // 1/256th of a source pixel so the whole thing stays integer arithmetic.
+    let sample = |o: i32, len: usize| {
+        let pos = (o * 2 + 1) * 128 / s - 128;
+        let base = pos.div_euclid(256);
+        let frac = (pos - base * 256) as u32;
+        let i0 = base.clamp(0, len as i32 - 1) as usize;
+        (i0, (i0 + 1).min(len - 1), frac)
+    };
+
+    for oy in 0..h as i32 * s {
+        let (y0, y1, wy) = sample(oy, h);
+        for ox in 0..w as i32 * s {
+            let (x0, x1, wx) = sample(ox, w);
+            let top = (ink(x0, y0) * (256 - wx) + ink(x1, y0) * wx) >> 8;
+            let bottom = (ink(x0, y1) * (256 - wx) + ink(x1, y1) * wx) >> 8;
+            let coverage = (top * (256 - wy) + bottom * wy) >> 8;
+            blend_pixel(fb, x + ox, y + oy, color, coverage);
         }
     }
 }
 
+/// Source-over blend of `color` at `alpha`/255 into one framebuffer pixel.
 #[inline]
-fn put_pixel(fb: &mut [u32], x: i32, y: i32, color: u32) {
-    if x < 0 || y < 0 || x >= SCREEN_WIDTH as i32 || y >= SCREEN_HEIGHT as i32 {
+fn blend_pixel(fb: &mut [u32], x: i32, y: i32, color: u32, alpha: u32) {
+    if alpha == 0 || x < 0 || y < 0 || x >= SCREEN_WIDTH as i32 || y >= SCREEN_HEIGHT as i32 {
         return;
     }
     let idx = y as usize * SCREEN_WIDTH + x as usize;
-    if let Some(p) = fb.get_mut(idx) {
-        *p = color;
+    let Some(slot) = fb.get_mut(idx) else {
+        return;
+    };
+    if alpha >= 255 {
+        *slot = color;
+        return;
     }
-}
-
-fn draw_glyph(fb: &mut [u32], x: i32, y: i32, glyph: &[u8; 8], color: u32, scale: u32) {
-    let s = scale as i32;
-    for (row, bits) in glyph.iter().enumerate() {
-        for col in 0..8 {
-            if bits & (0x80 >> col) != 0 {
-                fill_rect(fb, x + col * s, y + row as i32 * s, s, s, color);
-            }
-        }
-    }
+    let dst = *slot;
+    let inv = 255 - alpha;
+    // `/255` without a division: `(t + (t >> 8)) >> 8` is exact for t < 65536.
+    let ch = |shift: u32| {
+        let t = ((dst >> shift) & 0xFF) * inv + ((color >> shift) & 0xFF) * alpha + 128;
+        (t + (t >> 8)) >> 8
+    };
+    *slot = 0xFF00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0);
 }
 
 /// Whether a byte sequence contains only drawable ASCII.
@@ -697,6 +756,37 @@ mod tests {
         assert_eq!(end, 40 + 4 * 16);
     }
 
+    /// The UI text is upscaled bilinearly (v0.26): at 2x every stroke edge
+    /// must land on a blend of ink and background, while the emulated LCD keeps
+    /// hard pixels. At 1x there is nothing to interpolate, so it stays 2-tone.
+    #[test]
+    fn text_is_antialiased_at_every_size() {
+        let mid_tones = |scale: u32| {
+            let mut buffer = fb();
+            fill_rect(&mut buffer, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, MENU_BG);
+            draw_text(&mut buffer, 40, 40, "测 A", TEXT_MAIN, scale);
+            buffer
+                .iter()
+                .filter(|p| **p != MENU_BG && **p != TEXT_MAIN)
+                .count()
+        };
+        let native = mid_tones(2);
+        assert!(native > 20, "16px text painted no in-between tone");
+        let title = mid_tones(4);
+        assert!(
+            title > native * 2,
+            "2x text should carry more soft pixels: {title} vs {native}"
+        );
+    }
+
+    #[test]
+    fn text_scale_snaps_to_the_sixteen_pixel_grid() {
+        assert_eq!(advance('中', 2), 16);
+        assert_eq!(advance('A', 2), 8, "ASCII is half-width next to a hanzi");
+        assert_eq!(advance('A', 4), 16);
+        assert_eq!(text_width("中A", 2), 24);
+    }
+
     #[test]
     fn missing_glyph_still_advances() {
         let mut buffer = fb();
@@ -707,13 +797,8 @@ mod tests {
     #[test]
     fn clip_text_counts_cjk_as_two_columns() {
         assert_eq!(clip_text("一中传奇", 40, 2), "一中");
-        assert_eq!(clip_text("abcdef", 40, 2), "ab");
+        assert_eq!(clip_text("abcdef", 40, 2), "abcde");
         assert_eq!(clip_text("abc", 400, 2), "abc");
-    }
-
-    #[test]
-    fn mixed_text_advance_matches_ascii_width() {
-        assert_eq!(text_width("中A", 2), 32);
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod cjk_data;
 mod cjk_font;
 mod config;
 mod input_map;
+mod latin_font;
 mod text;
 mod ui;
 mod vita;
@@ -42,7 +43,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.25";
+const BUILD_TAG: &str = "BBKEMU V0.26";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
