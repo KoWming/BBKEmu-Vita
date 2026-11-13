@@ -43,7 +43,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.27";
+const BUILD_TAG: &str = "BBKEMU V0.28";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -361,6 +361,20 @@ pub fn save_progress(state: &mut AppState) {
     state.forget_save_probe();
 }
 
+/// Unload the running game and go back to the list, keeping the save.
+///
+/// Shared by the game's own soft exit (BRK) and the "退出游戏" setting: both
+/// mean the same thing to the user, so they must land in the same place.
+fn quit_game(state: &mut AppState) {
+    if !state.running_game {
+        return;
+    }
+    save_progress(state);
+    state.running_game = false;
+    open_menu(state);
+    state.ui.set_message(ui_text::MSG_EXITED, now_micros() / 1000);
+}
+
 /// Restore a full save state written by `save_progress`.
 pub fn try_load_state(state: &mut AppState) -> bool {
     let Ok(bytes) = fs::read(SAVE_STATE) else {
@@ -480,9 +494,12 @@ pub fn run_frame(state: &mut AppState) {
     let start_now = pressed(SCE_CTRL_START);
     if start_now && !state.prev_start {
         // START toggles: open the browser from a game, return to the game.
+        // With no game running there is nothing to uncover, so the list stays.
         if state.menu_open {
-            state.menu_open = false;
-            state.file_browser = None;
+            if state.running_game {
+                state.menu_open = false;
+                state.file_browser = None;
+            }
         } else {
             open_menu(state);
         }
@@ -530,11 +547,11 @@ pub fn run_frame(state: &mut AppState) {
     if state.running_game && !state.menu_open {
         diag_mark("emulate");
         state.emu.run_frame();
-        // Exit-to-menu when the game soft-exits (BRK).
+        // Exit-to-menu when the game soft-exits (BRK). Without the menu the
+        // panel would freeze on the last frame and nothing on screen would say
+        // the game had ended.
         if !state.emu.is_running() {
-            state.running_game = false;
-            save_progress(state);
-            state.ui.set_message(ui_text::MSG_EXITED, now_us / 1000);
+            quit_game(state);
         }
     } else {
         // Still advance the frame counter for key repeat bookkeeping.
@@ -600,6 +617,7 @@ fn open_menu(state: &mut AppState) {
     state.menu_open = true;
     state.menu_page = MenuPage::Games;
     state.menu_index = 0;
+    let last = state.cfg.last_game.clone();
     state.file_browser = Some(FileBrowser {
         cwd: GAMES_DIR.to_string(),
         entries: Vec::new(),
@@ -607,6 +625,30 @@ fn open_menu(state: &mut AppState) {
     });
     if let Some(fb) = state.file_browser.as_mut() {
         refresh_browser(fb);
+        select_in_browser(fb, &last);
+    }
+}
+
+/// Highlight the entry `path` names when the browser is already showing its
+/// directory. Keeps the cursor on the game that just exited instead of
+/// dropping the user back at the top of a 152-entry list.
+fn select_in_browser(browser: &mut FileBrowser, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let (dir, name) = match path.rsplit_once('/') {
+        Some(pair) => pair,
+        None => ("", path),
+    };
+    if browser.cwd != dir {
+        return;
+    }
+    if let Some(i) = browser
+        .entries
+        .iter()
+        .position(|e| !e.is_dir && e.name == name)
+    {
+        browser.index = i;
     }
 }
 
@@ -776,8 +818,12 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
         menu_activate(state);
     }
     if cancel && prev & SCE_CTRL_CIRCLE == 0 {
-        state.menu_open = false;
-        state.file_browser = None;
+        // "Back" only means something when a game is behind the list; with
+        // nothing running it would uncover a frozen panel.
+        if state.running_game {
+            state.menu_open = false;
+            state.file_browser = None;
+        }
     }
 }
 
@@ -1097,6 +1143,47 @@ fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
     let ox = (crate::vita::SCREEN_WIDTH as i32 - dw).max(0) / 2;
     let oy = (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2;
     (ox, oy, dw, dh)
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    fn browser(cwd: &str, entries: &[(&str, bool)]) -> FileBrowser {
+        FileBrowser {
+            cwd: cwd.to_string(),
+            entries: entries
+                .iter()
+                .map(|(name, is_dir)| FileEntry {
+                    name: name.to_string(),
+                    is_dir: *is_dir,
+                    size: 0,
+                })
+                .collect(),
+            index: 0,
+        }
+    }
+
+    #[test]
+    fn exiting_a_game_lands_on_that_game_in_the_list() {
+        let mut b = browser(
+            "ux0:/data/bbkemu/games",
+            &[("sub", true), ("A.gam", false), ("B.gam", false)],
+        );
+        select_in_browser(&mut b, "ux0:/data/bbkemu/games/B.gam");
+        assert_eq!(b.index, 2, "cursor should sit on the game that just exited");
+    }
+
+    #[test]
+    fn selection_ignores_other_directories_and_directories_themselves() {
+        let mut b = browser("ux0:/data/bbkemu/games", &[("sub", true), ("A.gam", false)]);
+        select_in_browser(&mut b, "ux0:/data/bbkemu/other/A.gam");
+        assert_eq!(b.index, 0, "a path outside the shown directory moves nothing");
+        select_in_browser(&mut b, "ux0:/data/bbkemu/games/sub");
+        assert_eq!(b.index, 0, "a directory is not a game");
+        select_in_browser(&mut b, "");
+        assert_eq!(b.index, 0, "an empty last_game leaves the cursor alone");
+    }
 }
 
 #[cfg(test)]
@@ -1840,11 +1927,14 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
             flags,
         ),
     ];
-    let actions = SETTING_LABELS.len();
+    let mut act = SETTING_LABELS.len();
     if running {
-        rows.push(Row::action("重新开始游戏", desc[actions], "重新开始"));
+        rows.push(Row::action("退出游戏", desc[act], "退出"));
+        act += 1;
+        rows.push(Row::action("重新开始游戏", desc[act], "重新开始"));
+        act += 1;
     }
-    rows.push(Row::action("返回", desc[actions + 1], "返回列表"));
+    rows.push(Row::action("返回", desc[act], "返回列表"));
     rows
 }
 
@@ -1921,6 +2011,7 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
     let count = rows.len();
     let back = count - 1;
     let restart = if state.running_game { Some(count - 2) } else { None };
+    let quit = if state.running_game { Some(count - 3) } else { None };
     let idx = state.settings_index.min(back);
     state.settings_index = idx;
 
@@ -2012,6 +2103,7 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
             state.cfg.keyboard_on_boot = !state.cfg.keyboard_on_boot;
             apply_config(state);
         }
+        _ if Some(idx) == quit => quit_game(state),
         _ if Some(idx) == restart => restart_game(state),
         _ if idx == back => state.menu_page = MenuPage::Games,
         _ => {}

@@ -474,7 +474,8 @@ impl Ui {
 
     fn draw_settings_list(&self, fb: &mut [u32], x: i32, rows: &[SettingRow], selected: usize) {
         let w = SET_LIST_W;
-        let row_h = 30;
+        // 28 px keeps all fourteen rows on one screen once a game is running.
+        let row_h = 28;
         let top = CARD_Y + HEAD_H + 4;
         let visible = ((CARD_H - HEAD_H - 8) / row_h).max(1) as usize;
         let count = rows.len().min(visible);
@@ -494,11 +495,11 @@ impl Ui {
                 fill_rect(fb, x + 4, iy, 4, row_h - 2, GREEN);
             }
             let color = if is_sel { TEXT_MAIN } else { TEXT_DIM };
-            draw_text(fb, x + 18, iy + 7, clip_text(&item.label, w / 2 - 20, 2), color, 2);
+            draw_text(fb, x + 18, iy + 6, clip_text(&item.label, w / 2 - 20, 2), color, 2);
             if !item.value.is_empty() {
                 let v = clip_text(&item.value, w / 2 - 30, 2);
                 let vx = x + w - 20 - text_width(v, 2);
-                draw_text(fb, vx, iy + 7, v, ACCENT, 2);
+                draw_text(fb, vx, iy + 6, v, ACCENT, 2);
             }
         }
     }
