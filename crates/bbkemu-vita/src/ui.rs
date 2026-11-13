@@ -65,10 +65,113 @@ const BOTTOM_H: i32 = 44;
 const PAD: i32 = 14;
 /// Left (list) card width; the details card takes the rest.
 const LIST_W: i32 = 424;
+/// Settings list column. Slightly wider than the game list because every row
+/// carries a value on its right edge.
+const SET_LIST_W: i32 = 430;
 const CARD_Y: i32 = TOP_H + 6;
 const CARD_H: i32 = SCREEN_HEIGHT as i32 - BOTTOM_H - 6 - CARD_Y;
 const HEAD_H: i32 = 30;
 const ROW_H: i32 = 38;
+
+/// Split `text` into lines that each fit in `max_px` pixels.
+///
+/// Both embedded fonts use fixed-width cells, so measuring glyph by glyph is
+/// exact. Breaks fall between characters rather than between words: the UI is
+/// Chinese, where that is the normal rule, and Latin runs in this text are
+/// short enough (`4988`, `90`) not to be split awkwardly in practice.
+pub fn wrap_text(text: &str, max_px: i32, scale: u32) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        let a = advance(c, scale);
+        if used > 0 && used + a > max_px {
+            lines.push(&text[start..i]);
+            start = i;
+            used = 0;
+        }
+        used += a;
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Horizontal padding added to a chip label.
+const CHIP_PAD: i32 = 12;
+
+fn chip_width(label: &str) -> i32 {
+    text_width(label, 2) + 2 * CHIP_PAD
+}
+
+/// Group chip indices into rows that fit `width`; used to size the block
+/// before it is drawn (chips are bottom-aligned, so the height must be known
+/// in advance).
+fn chip_rows(options: &[String], width: i32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut used = 0;
+    for (i, option) in options.iter().enumerate() {
+        let w = chip_width(option);
+        let gap = if row.is_empty() { 0 } else { 8 };
+        if !row.is_empty() && used + gap + w > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        used += if used == 0 { w } else { gap + w };
+        row.push(i);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// One row of the settings page: what the list column shows plus what the
+/// detail column explains.
+pub struct SettingRow {
+    pub label: String,
+    /// Live value, right aligned in the list (`""` for action rows).
+    pub value: String,
+    /// One sentence about the option, wrapped by the detail column.
+    pub desc: &'static str,
+    /// Every value the row cycles through, in cycle order. Empty for actions
+    /// such as "Back", which take no value.
+    pub options: Vec<String>,
+    /// Index of the live value inside `options`.
+    pub current: Option<usize>,
+    /// Caption of the call-to-action button, for action rows such as "Back".
+    pub cta: &'static str,
+}
+
+impl SettingRow {
+    /// A row that runs a command instead of holding a value.
+    pub fn action(label: &str, desc: &'static str, cta: &'static str) -> Self {
+        SettingRow {
+            label: label.to_string(),
+            value: String::new(),
+            desc,
+            options: Vec::new(),
+            current: None,
+            cta,
+        }
+    }
+
+    /// A row whose value is one of `options`; the live one is found by label so
+    /// the row cannot drift out of sync with what left/right cycles through.
+    pub fn choice(label: &str, value: String, desc: &'static str, options: Vec<String>) -> Self {
+        let current = options.iter().position(|o| *o == value);
+        SettingRow {
+            label: label.to_string(),
+            value,
+            desc,
+            options,
+            current,
+            cta: "",
+        }
+    }
+}
 
 pub struct Ui {
     /// Keys with their live pressed state for highlight rendering.
@@ -329,6 +432,13 @@ impl Ui {
         self.center_label(fb, bx, by, bw, h, &format!("\u{25B3} {}", text::BTN_SETTINGS), TEXT_MAIN);
     }
 
+    /// Filled primary button with the green rim used on the home screen.
+    fn button(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str) {
+        fill_rect(fb, x, y, w, h, PRIMARY);
+        fill_rect(fb, x, y, w, 2, GREEN);
+        self.center_label(fb, x, y, w, h, label, TEXT_MAIN);
+    }
+
     fn center_label(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str, color: u32) {
         let tw = text_width(label, 2);
         draw_text(fb, x + (w - tw).max(2) / 2, y + (h - 16) / 2, label, color, 2);
@@ -336,21 +446,34 @@ impl Ui {
 
     // -- settings page ------------------------------------------------------
 
-    /// Settings page: label on the left, current value right aligned.
+    /// Settings page: the option list on the left, and on the right what the
+    /// highlighted option does plus every value it can take. Two cards keeps
+    /// the page in the same visual language as the home screen instead of a
+    /// single narrow column with dead margins.
     pub fn draw_settings(
         &self,
         fb: &mut [u32],
         title: &str,
-        rows: &[(String, String)],
+        rows: &[SettingRow],
         selected: usize,
         hint: &str,
     ) {
         self.draw_shell(fb, title, &format!("{}/{}", selected + 1, rows.len()), hint);
 
-        let x = 130;
-        let w = SCREEN_WIDTH as i32 - 260;
-        self.draw_card(fb, x, CARD_Y, w, CARD_H, text::SETTINGS_CARD_TITLE);
+        let list_x = PAD;
+        self.draw_card(fb, list_x, CARD_Y, SET_LIST_W, CARD_H, text::SETTINGS_CARD_TITLE);
+        self.draw_settings_list(fb, list_x, rows, selected);
 
+        let info_x = list_x + SET_LIST_W + 10;
+        let info_w = SCREEN_WIDTH as i32 - PAD - info_x;
+        self.draw_card(fb, info_x, CARD_Y, info_w, CARD_H, text::SETTINGS_DETAIL_TITLE);
+        if let Some(row) = rows.get(selected) {
+            self.draw_settings_detail(fb, info_x, info_w, row);
+        }
+    }
+
+    fn draw_settings_list(&self, fb: &mut [u32], x: i32, rows: &[SettingRow], selected: usize) {
+        let w = SET_LIST_W;
         let row_h = 30;
         let top = CARD_Y + HEAD_H + 4;
         let visible = ((CARD_H - HEAD_H - 8) / row_h).max(1) as usize;
@@ -363,7 +486,7 @@ impl Ui {
         };
 
         for (row, idx) in (first..first + count).enumerate() {
-            let (label, value) = &rows[idx];
+            let item = &rows[idx];
             let iy = top + row as i32 * row_h;
             let is_sel = idx == selected;
             if is_sel {
@@ -371,12 +494,94 @@ impl Ui {
                 fill_rect(fb, x + 4, iy, 4, row_h - 2, GREEN);
             }
             let color = if is_sel { TEXT_MAIN } else { TEXT_DIM };
-            draw_text(fb, x + 18, iy + 7, clip_text(label, w / 2 - 40, 2), color, 2);
-            if !value.is_empty() {
-                let v = clip_text(value, w / 2 - 60, 2);
-                let vx = x + w - 22 - text_width(v, 2);
+            draw_text(fb, x + 18, iy + 7, clip_text(&item.label, w / 2 - 20, 2), color, 2);
+            if !item.value.is_empty() {
+                let v = clip_text(&item.value, w / 2 - 30, 2);
+                let vx = x + w - 20 - text_width(v, 2);
                 draw_text(fb, vx, iy + 7, v, ACCENT, 2);
             }
+        }
+    }
+
+    /// Detail column: the option name and its live value in large type at the
+    /// top, the explanation centered in the space that is left, and the chips
+    /// with every value the option cycles through pinned to the bottom edge -
+    /// so the card is anchored on both sides instead of bottom-heavy.
+    fn draw_settings_detail(&self, fb: &mut [u32], x: i32, w: i32, row: &SettingRow) {
+        const CHIP_H: i32 = 34;
+        const CHIP_GAP: i32 = 8;
+        const LINE_H: i32 = 26;
+        const BIG_H: i32 = 34;
+
+        let left = x + 20;
+        let width = w - 40;
+        let bottom = CARD_Y + CARD_H - 16;
+
+        // Top block: name, then the live value underneath in accent ink.
+        let mut y = CARD_Y + HEAD_H + 16;
+        draw_text(fb, left, y, clip_text(&row.label, width, 4), TEXT_MAIN, 4);
+        y += BIG_H;
+        if !row.value.is_empty() {
+            draw_text(fb, left, y, clip_text(&row.value, width, 4), ACCENT, 4);
+            y += BIG_H;
+        }
+        y += 6;
+        fill_rect(fb, left, y, width, 1, LINE);
+        y += 12;
+
+        // Bottom block: the chips and their caption, measured bottom-up.
+        let groups = chip_rows(&row.options, width);
+        let chips_h = if groups.is_empty() {
+            0
+        } else {
+            groups.len() as i32 * (CHIP_H + CHIP_GAP) - CHIP_GAP
+        };
+        let chips_y = bottom - chips_h;
+        let band_bottom = if chips_h > 0 { chips_y - 38 } else { bottom };
+
+        // Explanation: anchored under the top block so the header and its
+        // sentence read as one unit; the slack falls before the chips, which
+        // are pinned to the bottom edge.
+        let lines = wrap_text(row.desc, width, 2);
+        let desc_h = lines.len() as i32 * LINE_H - (LINE_H - 16);
+        let _ = (band_bottom, desc_h);
+        let mut ly = y;
+        for line in lines {
+            draw_text(fb, left, ly, line, TEXT_DIM, 2);
+            ly += LINE_H;
+        }
+
+        if chips_h == 0 {
+            // Action rows get a button on the card floor, matching the home
+            // screen's primary button so "press X" reads as the same gesture.
+            if !row.cta.is_empty() {
+                let h = 44;
+                let bw = width.min(260);
+                self.button(fb, left, bottom - h, bw, h, &format!("\u{00D7} {}", row.cta));
+            }
+            return;
+        }
+        draw_text(fb, left, chips_y - 26, text::SETTINGS_VALUES_TITLE, TEXT_DIM, 2);
+        let mut cy = chips_y;
+        for group in groups {
+            let mut cx = left;
+            for idx in group {
+                let label = &row.options[idx];
+                let cw = chip_width(label);
+                let on = row.current == Some(idx);
+                fill_rect(fb, cx, cy, cw, CHIP_H, if on { ACCENT } else { PANEL_HEAD });
+                if !on {
+                    // 1px outline keeps the chips readable on the card body.
+                    fill_rect(fb, cx, cy, cw, 1, LINE);
+                    fill_rect(fb, cx, cy + CHIP_H - 1, cw, 1, LINE);
+                    fill_rect(fb, cx, cy, 1, CHIP_H, LINE);
+                    fill_rect(fb, cx + cw - 1, cy, 1, CHIP_H, LINE);
+                }
+                let ink = if on { MENU_BG } else { TEXT_DIM };
+                draw_text(fb, cx + CHIP_PAD, cy + (CHIP_H - 16) / 2, label, ink, 2);
+                cx += cw + CHIP_GAP;
+            }
+            cy += CHIP_H + CHIP_GAP;
         }
     }
 
@@ -806,9 +1011,9 @@ mod tests {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let rows = vec![
-            ("缩放".to_string(), "5倍".to_string()),
-            ("主题".to_string(), "灰".to_string()),
-            ("残影".to_string(), "中".to_string()),
+            SettingRow::choice("缩放", "5倍".to_string(), "", vec!["4倍".into(), "5倍".into()]),
+            SettingRow::choice("主题", "灰".to_string(), "", vec!["灰".into(), "绿".into()]),
+            SettingRow::action("返回", "", "返回列表"),
         ];
         let mut buffer = fb();
         ui.draw_settings(&mut buffer, "设置", &rows, 1, text::settings_hint());

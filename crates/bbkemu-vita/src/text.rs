@@ -19,7 +19,30 @@ pub const APP_NAME_PAUSED: &str = "步步高模拟器 - 暂停";
 
 /// 设置页标题。
 pub const SETTINGS_TITLE: &str = "设置";
+/// 左栏（选项列表）的卡片标题。
 pub const SETTINGS_CARD_TITLE: &str = "全部选项";
+/// 右栏（详细说明）的卡片标题。
+pub const SETTINGS_DETAIL_TITLE: &str = "选项说明";
+/// 右栏里那排候选值上方的标签。
+pub const SETTINGS_VALUES_TITLE: &str = "可选值";
+
+/// 每个设置项的说明，序号与 `lib.rs` 的 `SET_*` 常量一致；
+/// 最后两项是动作行（重新开始游戏 / 返回），不取值。
+pub const SETTING_DESCS: [&str; 13] = [
+    "整数倍放大液晶屏，上限由屏幕方向决定。倍数越大，画面占的地方越多。",
+    "液晶屏的配色。灰、绿、蓝、黄四套取自真机与实拍照片的取色。",
+    "液晶余晖的强度。越大越接近真机的拖影，开销也略高。",
+    "横屏把画面侧放九十度，贴合掌机的握法；竖屏保留机器的原始朝向。",
+    "放大时像素边缘的处理。锐利是纯方块，点阵加一圈暗缝模拟像素栅格。",
+    "选择模拟的机型。自动会按是否找到 4988 的系统 ROM 来决定。",
+    "模拟 CPU 的时钟倍率。调快可以快进慢节奏的过场，调慢更容易操作。",
+    "定时器的时钟倍率。与主频分开调节，用来对齐游戏里的计时。",
+    "按住方向键时的重复间隔。关闭后一次按下只触发一次。",
+    "启动游戏时是否载入同名的 .cht 作弊码文件。",
+    "进入游戏后是否自动弹出屏幕软键盘。",
+    "重新载入当前游戏，未保存的进度会丢失。",
+    "回到游戏列表。设置改动已经即时保存。",
+];
 
 /// 文件浏览器里返回上级目录的条目。
 pub const ENTRY_PARENT: &str = "..  上级目录";
@@ -213,6 +236,9 @@ mod tests {
             APP_NAME.to_string(),
             APP_NAME_PAUSED.to_string(),
             SETTINGS_TITLE.to_string(),
+            SETTINGS_CARD_TITLE.to_string(),
+            SETTINGS_DETAIL_TITLE.to_string(),
+            SETTINGS_VALUES_TITLE.to_string(),
             ENTRY_PARENT.to_string(),
             NO_GAMES.to_string(),
             KEYBOARD_FOOTER.to_string(),
@@ -255,6 +281,9 @@ mod tests {
             bad_gam("x"),
             load_failed("x"),
         ];
+        for desc in SETTING_DESCS {
+            samples.push(desc.to_string());
+        }
         for key in [
             BbkKey::OnOff,
             BbkKey::HomeMenu,
@@ -282,6 +311,9 @@ mod tests {
             BbkKey::Space,
         ] {
             samples.push(key_label(key).to_string());
+        }
+        for desc in SETTING_DESCS {
+            samples.push(desc.to_string());
         }
 
         let mut missing: Vec<String> = Vec::new();

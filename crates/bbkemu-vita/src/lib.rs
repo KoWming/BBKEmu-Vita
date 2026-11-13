@@ -43,7 +43,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.26";
+const BUILD_TAG: &str = "BBKEMU V0.27";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -1582,6 +1582,10 @@ mod preview_tests {
         };
         let cfg = Config::default();
         let rows = settings_rows(&cfg, true);
+        let selected: usize = std::env::var("BBKEMU_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let ui = Ui::new(&touch_keyboard());
         ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
@@ -1589,7 +1593,7 @@ mod preview_tests {
             &mut fb,
             ui_text::SETTINGS_TITLE,
             &rows,
-            2,
+            selected,
             ui_text::settings_hint(),
         );
         write_ppm(&path, &fb);
@@ -1749,36 +1753,98 @@ fn on_off(value: bool) -> String {
     ui_text::on_off(value).to_string()
 }
 
-/// (label, value) pairs shown by the settings panel. Trailing rows are
-/// actions: the last row is always "Back", "Restart game" sits before it when
-/// a game is loaded.
-fn settings_rows(cfg: &Config, running: bool) -> Vec<(String, String)> {
+/// Rows of the settings page. The trailing rows are actions: "Back" is
+/// always last, and "Restart game" sits before it while a game is loaded.
+fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
+    use ui::SettingRow as Row;
+
+    // Candidate values are built with the very same formatters that produce
+    // the live value, so the chip that lights up is the one left/right selects.
+    let scales: Vec<String> = (2..=max_scale(cfg.landscape).max(2) as u32)
+        .map(ui_text::scale)
+        .collect();
+    let themes: Vec<String> = config::UiTheme::ALL.iter().map(|t| t.label().to_string()).collect();
+    let ghosts: Vec<String> = (0..4).map(|l| ui_text::ghost_level(l).to_string()).collect();
+    let screens = vec![
+        ui_text::screen(true).to_string(),
+        ui_text::screen(false).to_string(),
+    ];
+    let renders: Vec<String> = config::ScreenFilter::ALL
+        .iter()
+        .map(|f| f.label().to_string())
+        .collect();
+    let models: Vec<String> = config::ModelKind::ALL.iter().map(|m| m.label().to_string()).collect();
+    let rates: Vec<String> = RATE_STEPS.iter().map(|r| ui_text::rate(*r)).collect();
+    let repeats: Vec<String> = KEY_REPEAT_STEPS.iter().map(|ms| ui_text::key_repeat(*ms)).collect();
+    let flags = vec![
+        ui_text::on_off(false).to_string(),
+        ui_text::on_off(true).to_string(),
+    ];
+
+    let desc = &ui_text::SETTING_DESCS;
     let mut rows = vec![
-        (SETTING_LABELS[SET_SCALE].to_string(), ui_text::scale(cfg.scale)),
-        (SETTING_LABELS[SET_THEME].to_string(), cfg.theme.label().to_string()),
-        (
-            SETTING_LABELS[SET_GHOSTING].to_string(),
+        Row::choice(SETTING_LABELS[SET_SCALE], ui_text::scale(cfg.scale), desc[SET_SCALE], scales),
+        Row::choice(
+            SETTING_LABELS[SET_THEME],
+            cfg.theme.label().to_string(),
+            desc[SET_THEME],
+            themes,
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_GHOSTING],
             ui_text::ghost_level(cfg.ghosting).to_string(),
+            desc[SET_GHOSTING],
+            ghosts,
         ),
-        (SETTING_LABELS[SET_SCREEN].to_string(), ui_text::screen(cfg.landscape).to_string()),
-        (SETTING_LABELS[SET_RENDER].to_string(), cfg.render.label().to_string()),
-        (SETTING_LABELS[SET_MODEL].to_string(), cfg.model.label().to_string()),
-        (SETTING_LABELS[SET_CPU].to_string(), ui_text::rate(cfg.cpu_rate)),
-        (SETTING_LABELS[SET_TIMER].to_string(), ui_text::rate(cfg.timer_rate)),
-        (
-            SETTING_LABELS[SET_KEY_REPEAT].to_string(),
+        Row::choice(
+            SETTING_LABELS[SET_SCREEN],
+            ui_text::screen(cfg.landscape).to_string(),
+            desc[SET_SCREEN],
+            screens,
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_RENDER],
+            cfg.render.label().to_string(),
+            desc[SET_RENDER],
+            renders,
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_MODEL],
+            cfg.model.label().to_string(),
+            desc[SET_MODEL],
+            models,
+        ),
+        Row::choice(SETTING_LABELS[SET_CPU], ui_text::rate(cfg.cpu_rate), desc[SET_CPU], rates.clone()),
+        Row::choice(
+            SETTING_LABELS[SET_TIMER],
+            ui_text::rate(cfg.timer_rate),
+            desc[SET_TIMER],
+            rates,
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_KEY_REPEAT],
             ui_text::key_repeat(cfg.key_repeat_ms),
+            desc[SET_KEY_REPEAT],
+            repeats,
         ),
-        (SETTING_LABELS[SET_CHEATS].to_string(), on_off(cfg.cheats)),
-        (
-            SETTING_LABELS[SET_KEYBOARD].to_string(),
+        Row::choice(
+            SETTING_LABELS[SET_CHEATS],
+            on_off(cfg.cheats),
+            desc[SET_CHEATS],
+            flags.clone(),
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_KEYBOARD],
             on_off(cfg.keyboard_on_boot),
+            desc[SET_KEYBOARD],
+            flags,
         ),
     ];
+    let actions = SETTING_LABELS.len();
     if running {
-        rows.push(("重新开始游戏".to_string(), String::new()));
+        rows.push(Row::action("重新开始游戏", desc[actions], "重新开始"));
     }
-    rows.push(("返回".to_string(), String::new()));
+    rows.push(Row::action("返回", desc[actions + 1], "返回列表"));
     rows
 }
 
@@ -1960,12 +2026,34 @@ mod settings_tests {
     fn back_is_last_and_restart_precedes_it() {
         let cfg = Config::default();
         let idle = settings_rows(&cfg, false);
-        assert_eq!(idle.last().unwrap().0, "返回");
-        assert!(!idle.iter().any(|(l, _)| l == "重新开始游戏"));
+        assert_eq!(idle.last().unwrap().label, "返回");
+        assert!(!idle.iter().any(|r| r.label == "重新开始游戏"));
 
         let running = settings_rows(&cfg, true);
-        assert_eq!(running.last().unwrap().0, "返回");
-        assert_eq!(running[running.len() - 2].0, "重新开始游戏");
+        assert_eq!(running.last().unwrap().label, "返回");
+        assert_eq!(running[running.len() - 2].label, "重新开始游戏");
+    }
+
+    /// Every choice row must light exactly one chip, and every row must carry
+    /// an explanation for the detail column.
+    #[test]
+    fn every_choice_row_lights_one_chip() {
+        let mut cfg = Config::default();
+        cfg.scale = 3;
+        cfg.key_repeat_ms = 120;
+        let rows = settings_rows(&cfg, true);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(!row.desc.is_empty(), "row {i} ({}) has no description", row.label);
+            if row.options.is_empty() {
+                assert!(row.current.is_none(), "action row {i} must not light a chip");
+                assert!(row.value.is_empty(), "action row {i} must not hold a value");
+            } else {
+                let cur = row
+                    .current
+                    .unwrap_or_else(|| panic!("row {i} ({}) lights no chip", row.label));
+                assert_eq!(row.options[cur], row.value, "row {i} ({}) chip mismatch", row.label);
+            }
+        }
     }
 
     #[test]
@@ -1975,17 +2063,17 @@ mod settings_tests {
         cfg.ghosting = 0;
         cfg.landscape = false;
         let rows = settings_rows(&cfg, false);
-        assert_eq!(rows[SET_SCALE].0, "缩放");
-        assert_eq!(rows[SET_SCALE].1, "4倍");
-        assert_eq!(rows[SET_GHOSTING].1, "关");
-        assert_eq!(rows[SET_SCREEN].1, "竖屏");
-        assert_eq!(rows[SET_THEME].1, "灰");
-        assert_eq!(rows[SET_CPU].1, "1倍");
-        assert_eq!(rows[SET_MODEL].1, "自动");
-        assert_eq!(rows[SET_TIMER].1, "1倍");
-        assert_eq!(rows[SET_KEY_REPEAT].1, "关");
-        assert_eq!(rows[SET_CHEATS].1, "关");
-        assert_eq!(rows[SET_KEYBOARD].1, "关");
+        assert_eq!(rows[SET_SCALE].label, "缩放");
+        assert_eq!(rows[SET_SCALE].value, "4倍");
+        assert_eq!(rows[SET_GHOSTING].value, "关");
+        assert_eq!(rows[SET_SCREEN].value, "竖屏");
+        assert_eq!(rows[SET_THEME].value, "灰");
+        assert_eq!(rows[SET_CPU].value, "1倍");
+        assert_eq!(rows[SET_MODEL].value, "自动");
+        assert_eq!(rows[SET_TIMER].value, "1倍");
+        assert_eq!(rows[SET_KEY_REPEAT].value, "关");
+        assert_eq!(rows[SET_CHEATS].value, "关");
+        assert_eq!(rows[SET_KEYBOARD].value, "关");
     }
 
     #[test]
@@ -2062,7 +2150,7 @@ mod settings_tests {
     fn every_option_has_a_row() {
         let cfg = Config::default();
         let rows = settings_rows(&cfg, false);
-        let labels: Vec<&str> = rows.iter().map(|(l, _)| l.as_str()).collect();
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
             vec![

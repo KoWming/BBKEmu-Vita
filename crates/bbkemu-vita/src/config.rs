@@ -49,6 +49,9 @@ impl UiTheme {
     }
 
     /// 设置页上显示的中文名。
+    /// Every theme, in the order the settings page cycles them.
+    pub const ALL: [Self; 4] = [Self::Grey, Self::Green, Self::Blue, Self::Yellow];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Grey => "灰",
@@ -94,6 +97,9 @@ impl ScreenFilter {
     }
 
     /// 设置页上显示的中文名。
+    /// Every filter, in the order the settings page cycles them.
+    pub const ALL: [Self; 2] = [Self::Sharp, Self::Dots];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Sharp => "锐利",
@@ -102,7 +108,7 @@ impl ScreenFilter {
     }
 
     pub fn cycle(&self, delta: i32) -> Self {
-        let all = [Self::Sharp, Self::Dots];
+        let all = Self::ALL;
         let pos = all.iter().position(|f| f == self).unwrap_or(0) as i32;
         all[(pos + delta).rem_euclid(all.len() as i32) as usize]
     }
@@ -141,6 +147,9 @@ impl ModelKind {
     }
 
     /// 设置页上显示的中文名。
+    /// Every model choice, in the order the settings page cycles them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::A4980, Self::A4988];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Auto => "自动",
@@ -166,7 +175,7 @@ impl ModelKind {
     }
 
     pub fn cycle(&self, delta: i32) -> Self {
-        let all = [Self::Auto, Self::A4980, Self::A4988];
+        let all = Self::ALL;
         let pos = all.iter().position(|m| m == self).unwrap_or(0) as i32;
         all[(pos + delta).rem_euclid(all.len() as i32) as usize]
     }
