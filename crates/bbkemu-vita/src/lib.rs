@@ -43,7 +43,7 @@ use vita::*;
 const FRAME_US: u64 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.28";
+const BUILD_TAG: &str = "BBKEMU V0.29";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -2018,6 +2018,13 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
     let prev = state.prev_menu_buttons;
     state.prev_menu_buttons = buttons;
     let edge = |mask: CtrlButtons| buttons & mask != 0 && prev & mask == 0;
+
+    // The footer promises "○ 返回" and the 返回 row says the same: leaving the
+    // page must not depend on scrolling to the bottom of the list.
+    if edge(SCE_CTRL_CIRCLE) {
+        state.menu_page = MenuPage::Games;
+        return;
+    }
 
     if edge(SCE_CTRL_UP) {
         state.settings_index = idx.saturating_sub(1);
