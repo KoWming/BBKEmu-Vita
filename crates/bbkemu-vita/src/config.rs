@@ -62,6 +62,63 @@ impl UiTheme {
     }
 }
 
+/// Chrome colour scheme for the menus (not the emulated LCD — that is
+/// [`UiTheme`]). Four shipped skins; `Deck` is the launch look and stays the
+/// default so an existing install sees no change until the player picks one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Skin {
+    Deck,
+    Paper,
+    Pocket,
+    Aurora,
+}
+
+impl Skin {
+    /// The palette the UI paints with.
+    pub fn palette(&self) -> crate::ui::SkinPalette {
+        use crate::ui;
+        match self {
+            Self::Deck => ui::DECK,
+            Self::Paper => ui::PAPER,
+            Self::Pocket => ui::POCKET,
+            Self::Aurora => ui::AURORA,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deck" => Some(Self::Deck),
+            "paper" => Some(Self::Paper),
+            "pocket" | "lcd" => Some(Self::Pocket),
+            "aurora" => Some(Self::Aurora),
+            _ => None,
+        }
+    }
+
+    /// 写进 config.txt 的键值（英文，稳定）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Deck => "deck",
+            Self::Paper => "paper",
+            Self::Pocket => "pocket",
+            Self::Aurora => "aurora",
+        }
+    }
+
+    /// 设置页上显示的中文名。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Deck => "甲板",
+            Self::Paper => "纸面",
+            Self::Pocket => "磷光",
+            Self::Aurora => "极光",
+        }
+    }
+
+    /// Every skin, in the order the settings page cycles them.
+    pub const ALL: [Self; 4] = [Self::Deck, Self::Paper, Self::Pocket, Self::Aurora];
+}
+
 /// How the 159x96 panel is blown up to the 960x544 screen.
 ///
 /// Only the two block modes are left: smoothing the upscale (bilinear or a
@@ -185,6 +242,8 @@ impl ModelKind {
 pub struct Config {
     /// LCD color scheme
     pub theme: UiTheme,
+    /// Menu chrome colour scheme
+    pub skin: Skin,
     /// Emulated LCD ghosting strength: 0 = off, 1 = light, 2 = normal,
     /// 3 = strong. Stored as a number; the old `true`/`false` spelling is
     /// still accepted when loading so existing config files keep working.
@@ -205,6 +264,10 @@ pub struct Config {
     pub landscape: bool,
     /// Show the touch keyboard overlay on boot
     pub keyboard_on_boot: bool,
+    /// Write the crash-stage heartbeat to `last_run.txt` while a game runs.
+    /// Off by default: it opens and rewrites a file four times a second on
+    /// ux0, which is pure I/O churn (and flash wear) for a running game.
+    pub diagnostics: bool,
     /// Last loaded game (absolute Vita path)
     pub last_game: String,
     /// Scale factor: integer upscale 159x96 -> screen (4 = 636x384, 5 = 795x480)
@@ -215,6 +278,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: UiTheme::Grey,
+            skin: Skin::Deck,
             ghosting: 2,
             cpu_rate: 1.0,
             timer_rate: 1.0,
@@ -224,6 +288,7 @@ impl Default for Config {
             render: ScreenFilter::Sharp,
             landscape: true,
             keyboard_on_boot: false,
+            diagnostics: false,
             last_game: String::new(),
             scale: 5,
         }
@@ -232,10 +297,11 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
+        fs::read_to_string(CONFIG_PATH).map(|text| Self::parse(&text)).unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
-        let Ok(text) = fs::read_to_string(CONFIG_PATH) else {
-            return cfg;
-        };
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -248,6 +314,11 @@ impl Config {
                         cfg.theme = t;
                     }
                 }
+                "skin" => {
+                    if let Some(sk) = Skin::parse(value) {
+                        cfg.skin = sk;
+                    }
+                }
                 "ghosting" => {
                     cfg.ghosting = if value.eq_ignore_ascii_case("true") {
                         2
@@ -258,13 +329,13 @@ impl Config {
                     }
                 }
                 "cpu_rate" => {
-                    if let Ok(rate) = value.parse::<f32>() {
+                    if let Some(rate) = value.parse::<f32>().ok().filter(|r| r.is_finite()) {
                         // clamped by core on use; keep sane bounds here too
                         cfg.cpu_rate = rate.clamp(0.25, 8.0);
                     }
                 }
                 "timer_rate" => {
-                    if let Ok(rate) = value.parse::<f32>() {
+                    if let Some(rate) = value.parse::<f32>().ok().filter(|r| r.is_finite()) {
                         cfg.timer_rate = rate.clamp(0.25, 8.0);
                     }
                 }
@@ -288,6 +359,9 @@ impl Config {
                 "keyboard_on_boot" => {
                     cfg.keyboard_on_boot = value == "1" || value.eq_ignore_ascii_case("true")
                 }
+                "diagnostics" | "diag" => {
+                    cfg.diagnostics = value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on")
+                }
                 "last_game" => cfg.last_game = value.to_string(),
                 "scale" => {
                     if let Ok(s) = value.parse::<u32>() {
@@ -297,13 +371,22 @@ impl Config {
                 _ => {}
             }
         }
+        cfg.scale = cfg.scale.clamp(2, if cfg.landscape { 5 } else { 3 });
         cfg
     }
 
     pub fn save(&self) {
-        let body = format!(
-            "theme={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\nscale={}\nlast_game={}\n",
+        let body = self.to_text();
+        // Best effort: config loss is not fatal.
+        let _ = crate::persistence::atomic_write(std::path::Path::new(CONFIG_PATH), body.as_bytes());
+    }
+
+    /// The exact file body written by `save`, exposed so tests can round-trip it.
+    pub fn to_text(&self) -> String {
+        format!(
+            "theme={}\nskin={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\ndiagnostics={}\nscale={}\nlast_game={}\n",
             self.theme.name(),
+            self.skin.name(),
             self.ghosting,
             self.cpu_rate,
             self.timer_rate,
@@ -313,15 +396,65 @@ impl Config {
             self.render.name(),
             if self.landscape { 1 } else { 0 },
             if self.keyboard_on_boot { 1 } else { 0 },
+            if self.diagnostics { 1 } else { 0 },
             self.scale,
             self.last_game,
-        );
-        // Best effort: config loss is not fatal.
-        let _ = fs::write(CONFIG_PATH, body);
+        )
     }
 
     /// Data directory (already ensured on Vita startup).
     pub fn dir() -> &'static str {
         DATA_DIR
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test]
+    fn nonfinite_rates_and_oversized_scale_are_rejected() {
+        for value in ["NaN", "inf", "-inf"] {
+            let cfg = Config::parse(&format!("cpu_rate={value}\ntimer_rate={value}\nscale=6\nlandscape=0"));
+            assert_eq!(cfg.cpu_rate, 1.0);
+            assert_eq!(cfg.timer_rate, 1.0);
+            assert_eq!(cfg.scale, 3);
+        }
+        assert_eq!(Config::parse("scale=6\nlandscape=1").scale, 5);
+        assert_eq!(Config::parse("cpu_rate=99\ntimer_rate=0").timer_rate, 0.25);
+    }
+
+    #[test]
+    fn diagnostics_is_off_unless_asked_for() {
+        assert!(!Config::default().diagnostics);
+        assert!(!Config::parse("theme=green\nscale=4").diagnostics);
+        for value in ["1", "true", "on", "TRUE"] {
+            assert!(Config::parse(&format!("diagnostics={value}")).diagnostics, "{value}");
+        }
+        assert!(Config::parse("diag=1").diagnostics);
+        assert!(!Config::parse("diagnostics=0").diagnostics);
+        assert!(!Config::parse("diagnostics=off").diagnostics);
+        // and it survives a save/parse round trip
+        let mut cfg = Config::default();
+        cfg.diagnostics = true;
+        cfg.scale = 4;
+        assert!(Config::parse(&cfg.to_text()).diagnostics);
+    }
+
+    #[test]
+    fn skin_defaults_to_deck_and_round_trips() {
+        assert_eq!(Config::default().skin, Skin::Deck);
+        // unknown value keeps the default rather than guessing
+        assert_eq!(Config::parse("skin=nope").skin, Skin::Deck);
+        // lcd is an accepted alias for pocket
+        assert_eq!(Config::parse("skin=lcd").skin, Skin::Pocket);
+        for skin in Skin::ALL {
+            assert_eq!(Config::parse(&format!("skin={}", skin.name())).skin, skin);
+        }
+        // save/parse round trip
+        let mut cfg = Config::default();
+        cfg.skin = Skin::Aurora;
+        assert_eq!(Config::parse(&cfg.to_text()).skin, Skin::Aurora);
+        // an old config without the key still parses
+        assert_eq!(Config::parse("theme=blue\nscale=4").skin, Skin::Deck);
     }
 }

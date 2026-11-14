@@ -28,9 +28,10 @@ pub const SETTINGS_VALUES_TITLE: &str = "可选值";
 
 /// 每个设置项的说明，序号与 `lib.rs` 的 `SET_*` 常量一致；
 /// 最后两项是动作行（重新开始游戏 / 返回），不取值。
-pub const SETTING_DESCS: [&str; 14] = [
+pub const SETTING_DESCS: [&str; 15] = [
     "整数倍放大液晶屏，上限由屏幕方向决定。倍数越大，画面占的地方越多。",
     "液晶屏的配色。灰、绿、蓝、黄四套取自真机与实拍照片的取色。",
+    "界面的皮肤。甲板是经典的深色仪表盘，纸面是浅色印刷风，磷光复刻机器的荧光屏，极光是柔和的冷色玻璃。只改菜单，不影响游戏画面。",
     "液晶余晖的强度。越大越接近真机的拖影，开销也略高。",
     "横屏把画面侧放九十度，贴合掌机的握法；竖屏保留机器的原始朝向。",
     "放大时像素边缘的处理。锐利是纯方块，点阵加一圈暗缝模拟像素栅格。",
@@ -62,14 +63,112 @@ pub const MSG_LOADED: &str = "已载入";
 pub const MSG_EXITED: &str = "游戏已退出";
 pub const MSG_RESTARTED: &str = "已重新开始";
 pub const MSG_NO_GAME: &str = "尚未载入游戏";
+/// 存档页里「保存」被拒绝的原因：游戏已经自己结束（BRK），没有可快照的机器状态。
+pub const MSG_GAME_OVER: &str = "游戏已结束，无法存档";
+/// 存档页能打开，但当前运行的机器不是这一栏对应的游戏。
+pub const MSG_SAVE_NEEDS_GAME: &str = "先启动这个游戏才能存档";
+
+/// 存档页的标题与页脚。
+pub const SAVE_TITLE: &str = "存档";
+pub const SAVE_HINT: &str = "上下 选择   × 执行   ○ 返回";
+/// 存档页两张卡片的标题（设置页用的是「全部选项」「选项说明」）。
+pub const SAVE_LIST_TITLE: &str = "存档槽位";
+pub const SAVE_DETAIL_TITLE: &str = "说明";
+
+/// 存档页动作行的按钮文字。
+pub const BTN_SAVE: &str = "保存";
+pub const BTN_LOAD: &str = "读取";
+pub const BTN_BACK: &str = "返回";
+pub const BTN_BACK_LIST: &str = "返回列表";
+
+/// 槽位行标题：空槽位写「存入」，已有存档写「覆盖」，让破坏性动作不藏起来。
+pub fn save_row_label(slot: usize, occupied: bool) -> String {
+    if occupied {
+        format!("覆盖槽位 {slot}")
+    } else {
+        format!("存入槽位 {slot}")
+    }
+}
+
+/// 读取槽位行标题。
+pub fn load_row_label(slot: usize) -> String {
+    format!("读取槽位 {slot}")
+}
+
+/// 保存动作的说明。
+pub fn save_row_desc(slot: usize, size: Option<u64>, can_save: bool) -> String {
+    if !can_save {
+        return "存档要写入正在运行的那台机器。先按 × 启动这个游戏，再回到这里保存。".to_string();
+    }
+    match size {
+        Some(bytes) => format!(
+            "把当前进度写进槽位 {slot}，覆盖那里原有的存档（{}）。",
+            file_size(bytes)
+        ),
+        None => format!("把当前进度写进槽位 {slot}。这个槽位现在是空的。"),
+    }
+}
+
+/// 读取动作的说明。
+pub fn load_row_desc(slot: usize, size: Option<u64>, running: bool) -> String {
+    match size {
+        Some(bytes) => format!(
+            "从槽位 {slot} 恢复进度（{}）。{}当前未保存的进度会丢失。",
+            file_size(bytes),
+            load_starts_game_note(running)
+        ),
+        None => format!("槽位 {slot} 还没有存档。"),
+    }
+}
+
+
+/// 读取动作在游戏没运行时多出来的一句：读档会顺手把游戏启动起来。
+pub fn load_starts_game_note(running: bool) -> &'static str {
+    if running {
+        ""
+    } else {
+        "这个游戏还没在运行，读取会先把它启动起来。"
+    }
+}
+
+/// 存档页最后一行（回到列表）的说明。
+pub const SAVE_BACK_DESC: &str = "回到游戏列表。游戏仍保持暂停，按 START 继续。";
+
+/// 槽位写入成功。
+pub fn saved_message(slot: usize) -> String {
+    format!("已存入槽位 {slot}")
+}
+
+/// 槽位读取成功。
+pub fn loaded_message(slot: usize) -> String {
+    format!("已读取槽位 {slot}")
+}
+
+/// 读取一个空槽位。
+pub fn empty_slot_message(slot: usize) -> String {
+    format!("槽位 {slot} 没有存档")
+}
+
+/// 槽位上已存在的存档大小，写进列表页信息栏。
+pub fn slot_size_label(size: Option<u64>) -> String {
+    match size {
+        Some(bytes) => file_size(bytes),
+        None => "空".to_string(),
+    }
+}
 
 /// 游戏列表页脚：操作提示 + 实时帧率。
+///
+/// 只有游戏正在运行时才提「□ 存档」：没有游戏时那一页什么也做不了，
+/// 提示反而会让人以为能读档。
 pub fn menu_hint(fps: f64) -> String {
-    format!("× 启动   △ 设置   L/R 翻页   {fps:.0} 帧/秒")
+    format!("× 启动   □ 存档   △ 设置   L/R 翻页   {fps:.0} 帧/秒")
 }
 
 /// 主页两栏的标题。
 pub const GAME_LIST_TITLE: &str = "游戏列表";
+/// Badge after a title that already has a save (list rows).
+pub const BADGE_SAVE: &str = "存";
 pub const GAME_INFO_TITLE: &str = "游戏信息";
 
 /// 右侧信息栏的字段名。
@@ -81,6 +180,33 @@ pub const FIELD_PATH: &str = "位置";
 /// 没有存档 / 有存档。
 pub const SAVE_PRESENT: &str = "有";
 pub const SAVE_MISSING: &str = "无";
+/// 信息栏「存档」一栏里各来源的名字。
+pub const SAVE_AUTO: &str = "自动";
+pub const SAVE_BATTERY: &str = "电池";
+
+/// 「存档」一栏的内容：列出真正存在的槽位。
+///
+/// 自动槽是游戏结束时写的那份，手动槽是菜单里存的三个。电池存档不是槽位，
+/// 所以只在没有任何快照时才单独出现——否则每个玩过的游戏都会变成
+/// 「自动、电池」，那一行就没有信息量了。
+pub fn save_slots_label(auto: bool, manual: [bool; 3], battery: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if auto {
+        parts.push(SAVE_AUTO.to_string());
+    }
+    for (i, filled) in manual.iter().enumerate() {
+        if *filled {
+            parts.push(format!("{} {}", SAVE_SLOT, i + 1));
+        }
+    }
+    if parts.is_empty() {
+        return if battery { SAVE_BATTERY } else { SAVE_MISSING }.to_string();
+    }
+    parts.join("、")
+}
+
+/// 槽位前缀，配合序号显示成「槽 1」。
+pub const SAVE_SLOT: &str = "槽";
 
 /// 信息栏底部的两个按钮。
 pub const BTN_START: &str = "启动游戏";
@@ -281,6 +407,36 @@ mod tests {
             read_failed("x"),
             bad_gam("x"),
             load_failed("x"),
+            // 存档页：槽位文案带数字，保存/覆盖/空三种状态都要有字形。
+            SAVE_TITLE.to_string(),
+            SAVE_HINT.to_string(),
+            BTN_SAVE.to_string(),
+            BTN_LOAD.to_string(),
+            BTN_BACK.to_string(),
+            BTN_BACK_LIST.to_string(),
+            SAVE_BACK_DESC.to_string(),
+            MSG_GAME_OVER.to_string(),
+            save_row_label(1, true),
+            save_row_label(2, false),
+            load_row_label(3),
+            save_row_desc(1, Some(2_130_132), true),
+            save_row_desc(2, None, true),
+            save_row_desc(3, None, false),
+            load_row_desc(1, Some(2_130_132), true),
+            load_row_desc(2, None, true),
+            // 「存档」一栏：没有、只有电池、自动槽、三个手动槽。
+            save_slots_label(false, [false; 3], false),
+            save_slots_label(false, [false; 3], true),
+            save_slots_label(true, [false; 3], true),
+            save_slots_label(true, [true, false, true], true),
+            load_row_desc(3, None, false),
+            MSG_SAVE_NEEDS_GAME.to_string(),
+            load_starts_game_note(false).to_string(),
+            saved_message(1),
+            loaded_message(2),
+            empty_slot_message(3),
+            slot_size_label(Some(2_130_132)),
+            slot_size_label(None),
         ];
         for desc in SETTING_DESCS {
             samples.push(desc.to_string());
@@ -370,4 +526,17 @@ mod tests {
         assert_eq!(key_label(BbkKey::A), "A");
         assert_eq!(key_label(BbkKey::Key5), "5");
     }
+    /// 「存档」一栏报的是真正存在的槽位：自动槽、三个手动槽，以及只写了
+    /// 电池存档的老游戏。列表徽标和这一栏来自同一次探测，不该互相矛盾。
+    #[test]
+    fn save_field_names_the_slots_that_exist() {
+        assert_eq!(save_slots_label(false, [false; 3], false), SAVE_MISSING);
+        assert_eq!(save_slots_label(false, [false; 3], true), SAVE_BATTERY);
+        assert_eq!(save_slots_label(true, [false; 3], false), "自动");
+        assert_eq!(save_slots_label(false, [true, false, false], false), "槽 1");
+        assert_eq!(save_slots_label(true, [true, false, true], true), "自动、槽 1、槽 3");
+        // 电池存档永远排在槽位之后，且不会单独和槽位并列。
+        assert_eq!(save_slots_label(false, [false, true, false], true), "槽 2");
+    }
+
 }

@@ -19,12 +19,18 @@ mod cjk_font;
 mod config;
 mod input_map;
 mod latin_font;
+mod persistence;
+#[cfg(test)]
+mod behavior_tests;
 mod text;
 mod ui;
 mod vita;
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use persistence::{read_save, write_save};
 
 use bbkemu_core::emulator::Emulator;
 use bbkemu_core::gam::GamFile;
@@ -41,9 +47,15 @@ use vita::*;
 
 /// Frame pacing: vblank lock when available, 16667 us fallback.
 const FRAME_US: u64 = 16_667;
+/// Length of one emulated frame in microseconds (66_666 CPU cycles at 4 MHz).
+/// The LCD model is driven by this, never by the host's measured frame period:
+/// the guest always advances exactly this much game time per `run_frame()`, so
+/// a fade that followed wall-clock time would change strength whenever the host
+/// stuttered.
+const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.30";
+const BUILD_TAG: &str = "BBKEMU V0.44";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -65,9 +77,10 @@ struct ProbeCache {
     /// Firmware cannot appear while the app runs, so one probe lasts the
     /// whole session.
     a4988_firmware: Option<bool>,
-    /// A save belongs to the game loaded last; invalidated whenever that can
-    /// change.
-    save_state: Option<bool>,
+    /// `(game, model)` -> which save files exist, for the list badge and the
+    /// details card. Only the rows on screen are ever probed, so this stays a
+    /// page-sized map.
+    saves: HashMap<String, persistence::SaveSlots>,
     /// Number of stat syscalls issued, so a test can prove the render loop
     /// does not repeat them.
     #[cfg(test)]
@@ -86,23 +99,27 @@ impl ProbeCache {
         self.a4988_firmware.unwrap_or(false)
     }
 
-    /// Whether `game` has a resumable state: the file has to exist *and* have
-    /// been written by that game, otherwise "存档 有" would promise a resume
-    /// that `try_load_state` then refuses.
-    fn save(&mut self, game: &str) -> bool {
-        if self.save_state.is_none() {
-            #[cfg(test)]
-            {
-                self.probes += 1;
-            }
-            self.save_state = Some(state_belongs_to(game));
+    /// One `stat` set per title, memoised for the session. Answers both the
+    /// list badge and the `存档` field of the details card, so the two can
+    /// never disagree.
+    fn slots(&mut self, root: &Path, game: &str, model: &str) -> persistence::SaveSlots {
+        let key = format!("{game}\u{1}{model}");
+        if let Some(found) = self.saves.get(&key) {
+            return *found;
         }
-        self.save_state.unwrap_or(false)
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
+        let found = persistence::save_slots(root, game, model);
+        self.saves.insert(key, found);
+        found
     }
 
-    /// The save files change on load and on exit; the firmware never does.
+    /// The save files change on load, on exit and when a slot is written; the
+    /// firmware never does.
     fn forget_save(&mut self) {
-        self.save_state = None;
+        self.saves.clear();
     }
 }
 
@@ -112,17 +129,27 @@ struct AppState {
     ui: Ui,
     buttons: ButtonMap,
     /// Buffer being drawn into this frame.
-    frame_fb: Vec<u32>,
+    frame_fb: FrameBuffer,
     /// Buffer currently on screen. Presenting the buffer we are about to
     /// overwrite makes the display hardware scan out a half-drawn image, which
     /// shows up as flicker on every screen change.
-    fb_front: Vec<u32>,
-    audio_ring: &'static AudioRing,
+    fb_front: FrameBuffer,
+    audio_ring: Arc<AudioRing>,
+    audio_stop: Arc<AtomicBool>,
+    audio_paused: Arc<AtomicBool>,
+    audio_thread: Option<std::thread::JoinHandle<()>>,
     audio_port: SceUID,
     last_frame_us: u64,
     /// Measured frame period, fed to the LCD ghosting model so the trail
     /// fades over a fixed number of milliseconds rather than frames.
     frame_dt_us: u64,
+    /// Conversion target for the emulated LCD, reused every frame.
+    ///
+    /// Allocating 30 KiB per frame is not just waste: the allocator's
+    /// occasional slow path lengthens a frame, and a longer frame used to
+    /// change the ghosting step, so the trail visibly pulsed. One buffer that
+    /// lives as long as the app removes both the churn and the jitter.
+    lcd_buf: Vec<u16>,
     keyboard_visible: bool,
     menu_open: bool,
     menu_index: usize,
@@ -130,6 +157,15 @@ struct AppState {
     menu_page: MenuPage,
     /// Selected row on the settings page.
     settings_index: usize,
+    /// Selected row on the save page.
+    save_index: usize,
+    /// Title the save page acts on: the running game, or the row highlighted
+    /// in the list. `None` only when nothing is loaded and no row is chosen.
+    save_game: Option<String>,
+    /// Envelope size of each manual save slot (`None` = empty), refreshed when
+    /// the page opens or a slot is written. Reading three files every frame for
+    /// a status line would be needless I/O on ux0.
+    save_slots: [Option<u64>; SAVE_SLOTS],
     /// Smoothed frames per second, shown in the menu footer.
     fps: f64,
     file_browser: Option<FileBrowser>,
@@ -138,23 +174,30 @@ struct AppState {
     prev_select: bool,
     prev_start: bool,
     quit_hold_since: Option<u64>,
-    message_ms: u64,
     running_game: bool,
     frames: u64,
     probe: ProbeCache,
+    save_dir: PathBuf,
+    held_key: Option<BbkKey>,
+    input_blocked: CtrlButtons,
+    next_key_repeat_us: u64,
 }
 
-/// The START menu has two pages: the game list and the settings panel.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The START menu has three pages: the game list, the settings panel and the
+/// save slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuPage {
     Games,
     Settings,
+    Save,
 }
+
+/// Manual save slots offered by the save page.
+const SAVE_SLOTS: usize = 3;
 
 struct FileBrowser {
     cwd: String,
     entries: Vec<FileEntry>,
-    index: usize,
 }
 
 struct FileEntry {
@@ -164,69 +207,20 @@ struct FileEntry {
     size: u64,
 }
 
-const SAVE_SRAM: &str = "ux0:/data/bbkemu/saves/sram.bin";
-const SAVE_STATE: &str = "ux0:/data/bbkemu/saves/state.bin";
+const SAVES_DIR: &str = "ux0:/data/bbkemu/saves";
 
-/// Both save files start with the path of the game that wrote them.
-///
-/// A save belongs to exactly one title: restoring it while another game is
-/// loaded copies the first game's RAM, flash and program counter into the
-/// second one, which then "exits" on the next frame because the counter
-/// resumes after the foreign BRK. Files without the header (written before
-/// v0.30) are ignored, so an upgrade cannot resurrect the mix-up.
-const SAVE_MAGIC: &[u8; 6] = b"BBKSV1";
-
-fn encode_save(game: &str, payload: &[u8]) -> Vec<u8> {
-    let name = game.as_bytes();
-    let mut out = Vec::with_capacity(SAVE_MAGIC.len() + 4 + name.len() + payload.len());
-    out.extend_from_slice(SAVE_MAGIC);
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend_from_slice(name);
-    out.extend_from_slice(payload);
-    out
-}
-
-/// True when `state.bin` exists and was written by `game`.
-fn state_belongs_to(game: &str) -> bool {
-    let Ok(bytes) = fs::read(SAVE_STATE) else {
-        return false;
-    };
-    matches!(decode_save(&bytes), Some((owner, _)) if owner == game)
-}
-
-fn decode_save(bytes: &[u8]) -> Option<(&str, &[u8])> {
-    let head = SAVE_MAGIC.len() + 4;
-    if bytes.len() < head || &bytes[..SAVE_MAGIC.len()] != SAVE_MAGIC {
-        return None;
-    }
-    let len = u32::from_le_bytes(bytes[SAVE_MAGIC.len()..head].try_into().ok()?) as usize;
-    let end = head.checked_add(len)?;
-    if bytes.len() < end {
-        return None;
-    }
-    let game = std::str::from_utf8(&bytes[head..end]).ok()?;
-    Some((game, &bytes[end..]))
-}
 /// Heartbeat: records which stage of the frame loop was last entered, so a
 /// crash (which on Vita is silent - panics abort without a message) can be
 /// diagnosed on the next launch instead of guessed at.
 const DIAG_FILE: &str = "ux0:/data/bbkemu/last_run.txt";
 const GAMES_DIR: &str = "ux0:/data/bbkemu/games";
 
-fn screen_size() -> (usize, usize) {
-    (SCREEN_WIDTH, SCREEN_HEIGHT)
-}
-
-fn screen_pixels() -> usize {
-    SCREEN_WIDTH * SCREEN_HEIGHT
-}
-
 // ---------------------------------------------------------------------------
 // Startup / shutdown
 // ---------------------------------------------------------------------------
 
 /// Full init. Returns the boxed app state; call `run_frame` repeatedly.
-pub fn app_new() -> Box<AppState> {
+fn app_new() -> Box<AppState> {
     crate::vita::ensure_data_dir();
     io_mkdir("ux0:/data/bbkemu/saves");
     io_mkdir(GAMES_DIR);
@@ -241,18 +235,20 @@ pub fn app_new() -> Box<AppState> {
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
     load_firmware(&mut emu, model);
 
-    let audio_ring: &'static AudioRing = Box::leak(Box::new(AudioRing::new(4096)));
+    let audio_ring = Arc::new(AudioRing::new(4096));
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    let audio_paused = Arc::new(AtomicBool::new(true));
     let audio_port = audio_out_open_port(
         SCE_AUDIO_OUT_PORT_TYPE_BGM,
         AUDIO_BLOCK_FRAMES as SceInt32,
         AUDIO_SAMPLE_RATE as SceInt32,
-        SCE_AUDIO_OUT_MODE_MONO,
+        SCE_AUDIO_OUT_MODE_STEREO,
     );
     if audio_port >= 0 {
         let vol = [SCE_AUDIO_MAX_VOLUME; 2];
         let _ = audio_out_set_volume(audio_port, &vol);
     }
-    spawn_audio_pump(audio_port, audio_ring);
+    let audio_thread = spawn_audio_pump(audio_port, audio_ring.clone(), audio_stop.clone(), audio_paused.clone());
 
     ctrl_set_sampling_mode(SCE_CTRL_MODE_DIGITAL);
     touch_set_sampling_state(SCE_TOUCH_PORT_FRONT, 1);
@@ -263,17 +259,24 @@ pub fn app_new() -> Box<AppState> {
         ui: Ui::new(&keys),
         cfg,
         buttons: ButtonMap::default(),
-        frame_fb: vec![0u32; screen_pixels()],
-        fb_front: vec![0u32; screen_pixels()],
+        frame_fb: FrameBuffer::new().expect("display back buffer allocation"),
+        fb_front: FrameBuffer::new().expect("display front buffer allocation"),
         audio_ring,
+        audio_stop,
+        audio_paused,
+        audio_thread,
         audio_port,
         last_frame_us: now_micros(),
         frame_dt_us: FRAME_US,
+        lcd_buf: vec![0; 159 * 96],
         keyboard_visible: false,
         menu_open: false,
         menu_index: 0,
         menu_page: MenuPage::Games,
         settings_index: 0,
+        save_index: 0,
+        save_game: None,
+        save_slots: [None; SAVE_SLOTS],
         fps: 0.0,
         file_browser: None,
         prev_buttons: 0,
@@ -281,11 +284,17 @@ pub fn app_new() -> Box<AppState> {
         prev_select: false,
         prev_start: false,
         quit_hold_since: None,
-        message_ms: 0,
         running_game: false,
         frames: 0,
         probe: ProbeCache::default(),
+        save_dir: PathBuf::from(SAVES_DIR),
+        held_key: None,
+        input_blocked: 0,
+        next_key_repeat_us: 0,
     });
+
+    // Apply persisted settings that only matter through side effects.
+    state.ui.skin = state.cfg.skin.palette();
 
     // Boot into the game browser. Resuming the last game silently skipped the
     // list, which read as "the menu is gone"; START reopens it from a game.
@@ -307,9 +316,11 @@ impl AppState {
         self.cfg.model.resolve(present)
     }
 
-    fn save_state_present(&mut self) -> bool {
-        let game = self.cfg.last_game.clone();
-        self.probe.save(&game)
+    /// Which save files exist for `game` under the active machine model.
+    fn save_layout(&mut self, game: &str) -> persistence::SaveSlots {
+        let model = self.model().id;
+        let root = self.save_dir.clone();
+        self.probe.slots(&root, game, model)
     }
 
     /// Write side (`sram.bin` / `state.bin`) - drop the memoised answer.
@@ -337,58 +348,44 @@ fn load_firmware(emu: &mut Emulator, model: &BbkModel) -> bool {
 
 /// Load a .gam file by absolute Vita path. Returns an error string on
 /// failure so the UI can toast it.
-pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
+fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     let data = fs::read(path).map_err(|e| ui_text::read_failed(&e.to_string()))?;
     GamFile::parse(&data).map_err(|e| ui_text::bad_gam(&e.to_string()))?;
 
     // Model selection: explicit setting if the user picked one, otherwise the
     // A4988 firmware directory wins when installed and A4980 is the fallback.
     let model = state.model();
-    // Fresh emulator (drop any previous machine state), then firmware.
-    state.emu = Emulator::new(model);
-    state.emu.set_fast_step(true);
-    state.emu.set_cpu_rate(state.cfg.cpu_rate);
-    state.emu.set_timer_rate(state.cfg.timer_rate);
-    state
-        .emu
-        .set_key_repeat_interval(state.cfg.key_repeat_ms);
-    state
-        .emu
-        .set_lcd_orientation(core_orientation(state.cfg.landscape));
-    state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
-    // Firmware is optional: without 8.BIN/E.BIN the core runs games in
-    // HLE mode (far-call shims at 0x02F0), same as the libretro core.
-    let firmware_loaded = load_firmware(&mut state.emu, model);
-    let _ = firmware_loaded;
-
-    // HLE mode needs no OS ROM; core loads game + OS init itself.
-    state
-        .emu
-        .load_gam(&data)
-        .map_err(|e| ui_text::load_failed(&e.to_string()))?;
-
-    // Optional cheat list: ux0:/data/bbkemu/cheats/<game stem>.txt
-    if state.cfg.cheats {
-        let count = load_cheats(&mut state.emu, path);
-        if count > 0 {
-            state
-                .ui
-                .set_message(&ui_text::cheat_count(count), now_micros() / 1000);
-        }
+    // Stage the new machine before touching the active one. A failed load
+    // must not destroy the paused game or leave UI and core flags disagreeing.
+    let mut emu = Emulator::new(model);
+    emu.set_fast_step(true);
+    emu.set_cpu_rate(state.cfg.cpu_rate);
+    emu.set_timer_rate(state.cfg.timer_rate);
+    emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
+    emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    let root = format!("ux0:/data/bbkemu/firmware/{}", model.id);
+    let os = fs::read(format!("{root}/E.BIN"))
+        .map_err(|_| format!("缺少系统 ROM: {root}/E.BIN"))?;
+    if os.len() != 0x200000 { return Err("E.BIN 大小应为 2 MiB".into()); }
+    emu.load_rom_e(&os);
+    if let Ok(font) = fs::read(format!("{root}/8.BIN")) {
+        if font.len() != 0x200000 { return Err("8.BIN 大小应为 2 MiB".into()); }
+        emu.load_rom_8(&font);
     }
-
-    // Restore the flash save area (sram.bin holds the physical save block),
-    // but only when it was written by this very game.
-    if let Ok(sram) = fs::read(SAVE_SRAM) {
-        if let Some((owner, block)) = decode_save(&sram) {
-            if owner == path {
-                let flash = &mut state.emu.cpu.memory_mut().flash;
-                let n = block.len().min(0x8000);
-                flash[0x1F8000..0x1F8000 + n].copy_from_slice(&block[..n]);
-            }
-        }
+    // Persist A before replacing it with B (without overwriting a newly
+    // constructed emulator under A's name).
+    save_progress(state).map_err(|e| format!("存档失败: {e}"))?;
+    // Last logical flash sector wraps to the first 32KiB of the backing
+    // array (Memory::read_flash/write_flash). Seed it before OS startup.
+    if let Some(block) = read_save(&state.save_dir, path, model.id, false) {
+        if block.len() == 0x8000 { emu.cpu.memory_mut().flash[..0x8000].copy_from_slice(&block); }
     }
-
+    emu.load_gam(&data).map_err(|e| ui_text::load_failed(&e.to_string()))?;
+    if state.cfg.cheats { load_cheats(&mut emu, path); }
+    state.emu = emu;
+    state.held_key = None;
+    state.keyboard_visible = state.cfg.keyboard_on_boot;
     state.cfg.last_game = path.to_string();
     state.cfg.save();
     state.forget_save_probe();
@@ -399,22 +396,19 @@ pub fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
 }
 
 /// Persist the flash save area + a full save state.
-pub fn save_progress(state: &mut AppState) {
-    if !state.running_game {
-        return;
-    }
-    let game = state.cfg.last_game.clone();
+fn save_progress(state: &mut AppState) -> std::io::Result<()> {
+    if !state.running_game { return Ok(()); }
+    let game = &state.cfg.last_game;
+    // Use the actual machine model, not a newly edited config selection.
+    let model = state.emu.model().id;
     let flash = &state.emu.cpu.memory().flash;
-    let block = flash[0x1F8000..0x200000].to_vec();
-    let _ = fs::write(SAVE_SRAM, encode_save(&game, &block));
-
-    // A machine that has already stopped is not resumable: writing it would
-    // make the next launch of this very game resume at the BRK that ended it.
-    if state.emu.is_running() {
-        let bytes = state.emu.save_state().to_bytes();
-        let _ = fs::write(SAVE_STATE, encode_save(&game, &bytes));
-    }
+    write_save(&state.save_dir, game, model, false, &flash[..0x8000])?;
+    let bytes = if state.emu.is_running() { state.emu.save_state().to_bytes() } else { Vec::new() };
+    // Empty envelope invalidates any old resumable state after BRK. Merely
+    // skipping a write would resurrect a much older play session next time.
+    write_save(&state.save_dir, game, model, true, &bytes)?;
     state.forget_save_probe();
+    Ok(())
 }
 
 /// Unload the running game and go back to the list, keeping the save.
@@ -425,27 +419,161 @@ fn quit_game(state: &mut AppState) {
     if !state.running_game {
         return;
     }
-    save_progress(state);
+    let saved = save_progress(state);
     state.running_game = false;
+    state.keyboard_visible = false;
+    release_game_key(state);
     open_menu(state);
-    state.ui.set_message(ui_text::MSG_EXITED, now_micros() / 1000);
+    let msg = match saved { Ok(()) => ui_text::MSG_EXITED.to_string(), Err(e) => format!("存档失败: {e}") };
+    state.ui.set_message(&msg, now_micros() / 1000);
 }
 
-/// Restore a full save state written by `save_progress`.
-pub fn try_load_state(state: &mut AppState) -> bool {
-    let Ok(bytes) = fs::read(SAVE_STATE) else {
+/// Restore a full save state written by `save_progress`. This is the automatic
+/// slot, resumed when a game starts.
+fn try_load_state(state: &mut AppState) -> bool {
+    let Some(bytes) = read_save(&state.save_dir, &state.cfg.last_game, state.emu.model().id, true) else {
         return false;
     };
-    let Some((owner, payload)) = decode_save(&bytes) else {
+    let Ok(state_data) = SaveState::from_bytes(&bytes) else {
         return false;
     };
-    if owner != state.cfg.last_game {
-        return false;
+    if !state_data.runtime.running || state.emu.load_save_state(&state_data).is_err() { return false; }
+    after_restore(state);
+    true
+}
+
+/// Post-conditions shared by every restore path.
+///
+/// UI preferences are current-session policy; a snapshot must not silently
+/// roll back the settings the user just chose. Keys held in the old timeline
+/// are released, because the restored machine never saw them go down.
+fn after_restore(state: &mut AppState) {
+    state.emu.key_up();
+    state.held_key = None;
+    state.emu.set_cpu_rate(state.cfg.cpu_rate);
+    state.emu.set_timer_rate(state.cfg.timer_rate);
+    state.emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
+    state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    set_cheats_enabled(state, state.cfg.cheats);
+}
+
+// ---------------------------------------------------------------------------
+// Manual save slots
+// ---------------------------------------------------------------------------
+
+/// Refresh the size of each slot. Called when the save page opens and after a
+/// write, never from the frame loop.
+fn refresh_save_slots(state: &mut AppState) {
+    let Some(game) = state.save_game.clone() else {
+        state.save_slots = [None; SAVE_SLOTS];
+        return;
+    };
+    let model = save_page_model(state, &game);
+    for (i, slot) in state.save_slots.iter_mut().enumerate() {
+        *slot = persistence::snapshot_size(&state.save_dir, &game, model, Some((i + 1) as u8));
     }
-    let Ok(state_data) = SaveState::from_bytes(payload) else {
-        return false;
+}
+
+/// Machine model the save files of `game` belong to: the live machine when that
+/// is the game, otherwise the one the next launch would pick. Saves are stored
+/// per model, so this has to agree with `load_game`.
+fn save_page_model(state: &mut AppState, game: &str) -> &'static str {
+    if state.running_game && state.cfg.last_game == game {
+        state.emu.model().id
+    } else {
+        state.model().id
+    }
+}
+
+/// The game the list has highlighted, when that row is a game (not a folder).
+fn highlighted_game(state: &AppState) -> Option<String> {
+    let browser = state.file_browser.as_ref()?;
+    let offset = usize::from(browser.cwd != GAMES_DIR);
+    if offset == 1 && state.menu_index == 0 {
+        return None;
+    }
+    let entry = browser.entries.get(state.menu_index.saturating_sub(offset))?;
+    if entry.is_dir {
+        return None;
+    }
+    Some(format!("{}/{}", browser.cwd, entry.name))
+}
+
+/// Open the save page for the highlighted game, or for the game already
+/// running when the list is closed. Saving needs that machine; reading a slot
+/// starts the game first.
+fn open_save_page(state: &mut AppState) {
+    let target = highlighted_game(state).or_else(|| {
+        (state.running_game && !state.cfg.last_game.is_empty()).then(|| state.cfg.last_game.clone())
+    });
+    let Some(target) = target else {
+        state.ui.set_message(ui_text::MSG_NO_GAME, now_micros() / 1000);
+        return;
     };
-    state.emu.load_save_state(&state_data).is_ok()
+    state.save_game = Some(target);
+    refresh_save_slots(state);
+    state.menu_page = MenuPage::Save;
+    state.save_index = 0;
+}
+
+/// Snapshot the running machine into one manual slot.
+///
+/// Mirrors `save_progress`: the game's own battery save goes to the `.sram`
+/// file as well, so a slot and the automatic save can never disagree about
+/// what the game itself had written to flash.
+fn save_to_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
+    let Some(target) = state.save_game.clone() else {
+        return Err(ui_text::MSG_NO_GAME.to_string());
+    };
+    // The page can be opened from the list, where the highlighted game is not
+    // the running one: snapshotting that machine would file it under the
+    // wrong title.
+    if !state.running_game || state.cfg.last_game != target {
+        return Err(ui_text::MSG_SAVE_NEEDS_GAME.to_string());
+    }
+    // A BRK-terminated game has no live machine left to snapshot.
+    if !state.emu.is_running() {
+        return Err(ui_text::MSG_GAME_OVER.to_string());
+    }
+    let game = state.cfg.last_game.clone();
+    let model = state.emu.model().id;
+    let bytes = state.emu.save_state().to_bytes();
+    let flash = state.emu.cpu.memory().flash[..0x8000].to_vec();
+    write_save(&state.save_dir, &game, model, false, &flash)
+        .map_err(|e| format!("存档失败: {e}"))?;
+    persistence::write_snapshot(&state.save_dir, &game, model, Some(slot), &bytes)
+        .map_err(|e| format!("存档失败: {e}"))?;
+    state.forget_save_probe();
+    Ok(ui_text::saved_message(slot as usize))
+}
+
+/// Restore one manual slot into the running machine.
+fn load_from_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
+    let Some(game) = state.save_game.clone() else {
+        return Err(ui_text::MSG_NO_GAME.to_string());
+    };
+    // Read and decode before touching the machine: a missing or broken slot
+    // must not leave a half-started game behind.
+    let model = save_page_model(state, &game).to_string();
+    let Some(bytes) = persistence::read_snapshot(&state.save_dir, &game, &model, Some(slot)) else {
+        return Err(ui_text::empty_slot_message(slot as usize));
+    };
+    let data = SaveState::from_bytes(&bytes).map_err(|e| format!("存档损坏: {e}"))?;
+    if !data.runtime.running {
+        return Err(ui_text::MSG_GAME_OVER.to_string());
+    }
+    // Reading from the list is also "resume this game from slot N": launch it
+    // first, then drop the slot's machine state over the fresh one.
+    if !state.running_game || state.cfg.last_game != game {
+        load_game(state, &game)?;
+    }
+    state
+        .emu
+        .load_save_state(&data)
+        .map_err(|e| format!("存档不兼容: {e}"))?;
+    after_restore(state);
+    Ok(ui_text::loaded_message(slot as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +628,7 @@ pub fn load_cheats(emu: &mut Emulator, game_path: &str) -> usize {
 }
 
 /// Toggle the cheat list for the loaded game without a reload.
-pub fn set_cheats_enabled(state: &mut AppState, enabled: bool) {
+fn set_cheats_enabled(state: &mut AppState, enabled: bool) {
     state.cfg.cheats = enabled;
     state.emu.cheat.clear();
     if enabled {
@@ -517,7 +645,7 @@ pub fn set_cheats_enabled(state: &mut AppState, enabled: bool) {
 // ---------------------------------------------------------------------------
 
 /// One composited frame: emulate (if running), draw UI overlays, flip.
-pub fn run_frame(state: &mut AppState) {
+fn run_frame(state: &mut AppState) {
     let now_us = now_micros();
     // True frame period (start-to-start) for the on-screen fps readout.
     let dt = now_us.saturating_sub(state.last_frame_us);
@@ -532,78 +660,15 @@ pub fn run_frame(state: &mut AppState) {
     let mut ctrl = SceCtrlData::default();
     let _ = ctrl_peek_buffer_positive(&mut ctrl);
     let buttons = ctrl.buttons;
-    let pressed = |mask: CtrlButtons| buttons & mask != 0;
-
-    let mut emu_key: Option<BbkKey> = state.buttons.map_buttons(buttons);
-    let prev_key: Option<BbkKey> = state.buttons.map_buttons(state.prev_buttons);
-    if emu_key == prev_key {
-        emu_key = None; // only fire on press edges
-    }
-    if let Some(key) = emu_key {
-        state.ui.mark_pressed(key, true);
-        state.emu.key_down(key);
-    } else if prev_key.is_some() {
-        state.emu.key_up();
-        state.ui.clear_pressed();
-    }
-
-    let select_now = pressed(SCE_CTRL_SELECT);
-    if select_now && !state.prev_select {
-        state.keyboard_visible = !state.keyboard_visible;
-    }
-    state.prev_select = select_now;
-
-    let start_now = pressed(SCE_CTRL_START);
-    if start_now && !state.prev_start {
-        // START toggles: open the browser from a game, return to the game.
-        // With no game running there is nothing to uncover, so the list stays.
-        if state.menu_open {
-            if state.running_game {
-                state.menu_open = false;
-                state.file_browser = None;
-            }
-        } else {
-            open_menu(state);
-        }
-    }
-    state.prev_start = start_now;
-
-    // Quit: hold START+SELECT together for one second (works even when the
-    // menu is open or a game crashed into a bad state).
-    if pressed(SCE_CTRL_START) && pressed(SCE_CTRL_SELECT) {
-        if let Some(t0) = state.quit_hold_since {
-            if now_us.saturating_sub(t0) > 1_000_000 {
-                unsafe { QUIT_REQUESTED = true };
-                save_progress(state);
-            }
-        } else {
-            state.quit_hold_since = Some(now_us);
-        }
-    } else {
-        state.quit_hold_since = None;
-    }
-
-    // --- Touch keyboard --------------------------------------------------
+    let mut touch_key = None;
     if state.keyboard_visible && !state.menu_open {
         let mut touch = SceTouchData::default();
         if touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0 {
-            let tx = touch.report[0].x as u32;
-            let ty = touch.report[0].y as u32;
             let keys: Vec<TouchKey> = state.ui.keyboard.iter().map(|(k, _)| *k).collect();
-            if let Some(key) = map_touch(&keys, tx, ty) {
-                state.emu.key_down(key);
-                state.ui.mark_pressed(key, true);
-            }
-        } else {
-            state.emu.key_up();
-            state.ui.clear_pressed();
+            touch_key = map_touch(&keys, touch.report[0].x.max(0) as u32, touch.report[0].y.max(0) as u32);
         }
     }
-
-    // --- Menu navigation --------------------------------------------------
-    if state.menu_open {
-        handle_menu_input(state, buttons);
-    }
+    process_input(state, buttons, touch_key, now_us);
 
     // --- Emulation --------------------------------------------------------
     if state.running_game && !state.menu_open {
@@ -621,6 +686,8 @@ pub fn run_frame(state: &mut AppState) {
     }
 
     // --- Audio ------------------------------------------------------------
+    let paused = !state.running_game || state.menu_open;
+    if state.audio_paused.swap(paused, Ordering::AcqRel) != paused { state.audio_ring.clear(); }
     if state.running_game && !state.menu_open {
         diag_mark("audio");
         let mut mono = [0f32; 735];
@@ -650,17 +717,21 @@ pub fn run_frame(state: &mut AppState) {
     // the write target off-screen in both semantics (NEXTFRAME on hardware,
     // immediate switch on emulators).
     let fb = SceDisplayFrameBuf {
-        p_base: state.frame_fb.as_mut_ptr() as *mut _,
+        p_base: state.frame_fb.scanout_ptr(),
         pitch: SCREEN_WIDTH as u32,
         pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
         width: SCREEN_WIDTH as u32,
         height: SCREEN_HEIGHT as u32,
         ..Default::default()
     };
-    let _ = display_set_frame_buf(&fb);
-    display_wait_vblank_start();
-    // Now this buffer is on screen; the other one is free to paint into.
-    std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+    let display_result = display_set_frame_buf(&fb);
+    if display_result >= 0 {
+        display_wait_vblank_start();
+        // Only recycle the old front buffer after successful presentation.
+        std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+    } else if state.frames % 60 == 0 {
+        let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
+    }
 
     // Frame limiter. On hardware `sceDisplayWaitVblankStart` already paces the
     // loop, so this normally does nothing; it matters on Vita3K and any other
@@ -675,43 +746,84 @@ pub fn run_frame(state: &mut AppState) {
     state.prev_buttons = buttons;
 }
 
-fn open_menu(state: &mut AppState) {
-    state.menu_open = true;
-    state.menu_page = MenuPage::Games;
-    state.menu_index = 0;
-    let last = state.cfg.last_game.clone();
-    state.file_browser = Some(FileBrowser {
-        cwd: GAMES_DIR.to_string(),
-        entries: Vec::new(),
-        index: 0,
-    });
-    if let Some(fb) = state.file_browser.as_mut() {
-        refresh_browser(fb);
-        select_in_browser(fb, &last);
-    }
+/// One input router: UI transitions consume the frame; held menu controls
+/// remain blocked until released, and an absent touch never releases a pad key.
+fn release_game_key(state: &mut AppState) {
+    if state.held_key.take().is_some() { state.emu.key_up(); }
+    state.ui.clear_pressed();
 }
 
-/// Highlight the entry `path` names when the browser is already showing its
-/// directory. Keeps the cursor on the game that just exited instead of
-/// dropping the user back at the top of a 152-entry list.
-fn select_in_browser(browser: &mut FileBrowser, path: &str) {
-    if path.is_empty() {
-        return;
+fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKey>, now_us: u64) {
+    let edge = |mask| buttons & mask != 0 && state.prev_buttons & mask == 0;
+    let start_edge = edge(SCE_CTRL_START);
+    let select_edge = edge(SCE_CTRL_SELECT);
+    let chord = buttons & (SCE_CTRL_START | SCE_CTRL_SELECT) == (SCE_CTRL_START | SCE_CTRL_SELECT);
+    if chord {
+        if let Some(t0) = state.quit_hold_since {
+            if now_us.saturating_sub(t0) > 1_000_000 {
+                unsafe { QUIT_REQUESTED = true; }
+            }
+        } else { state.quit_hold_since = Some(now_us); }
+        release_game_key(state);
+        state.input_blocked |= buttons;
+    } else {
+        state.quit_hold_since = None;
+        if start_edge {
+            release_game_key(state);
+            if state.menu_open && state.running_game {
+                state.menu_open = false;
+                state.file_browser = None;
+            } else { open_menu(state); }
+            state.input_blocked |= buttons;
+        } else if state.menu_open {
+            release_game_key(state);
+            handle_menu_input(state, buttons);
+            // Including launch/return buttons: never leak X/○ into the first
+            // emulated frame even if navigation closed the menu just now.
+            state.input_blocked |= buttons;
+        } else if state.running_game {
+            if select_edge { state.keyboard_visible = !state.keyboard_visible; }
+            state.input_blocked &= buttons;
+            let key = state.buttons.map_buttons(buttons & !state.input_blocked)
+                .or(if state.keyboard_visible { touch } else { None });
+            if key != state.held_key {
+                release_game_key(state);
+                state.held_key = key;
+                state.next_key_repeat_us = now_us + state.cfg.key_repeat_ms * 1000;
+                if let Some(k) = key { state.emu.key_down(k); state.ui.mark_pressed(k, true); }
+            } else if let Some(k) = key {
+                if state.cfg.key_repeat_ms > 0 && now_us >= state.next_key_repeat_us {
+                    state.emu.key_down(k);
+                    state.next_key_repeat_us = now_us + state.cfg.key_repeat_ms * 1000;
+                }
+            }
+        }
     }
-    let (dir, name) = match path.rsplit_once('/') {
-        Some(pair) => pair,
-        None => ("", path),
-    };
-    if browser.cwd != dir {
-        return;
-    }
-    if let Some(i) = browser
-        .entries
-        .iter()
-        .position(|e| !e.is_dir && e.name == name)
-    {
-        browser.index = i;
-    }
+    state.prev_start = buttons & SCE_CTRL_START != 0;
+    state.prev_select = buttons & SCE_CTRL_SELECT != 0;
+    state.prev_buttons = buttons;
+}
+
+fn open_menu(state: &mut AppState) {
+    release_game_key(state);
+    state.menu_open = true;
+    state.menu_page = MenuPage::Games;
+    state.prev_menu_buttons = state.prev_buttons;
+    let last = state.cfg.last_game.clone();
+    let cwd = Path::new(&last).parent()
+        .filter(|p| p.starts_with(GAMES_DIR) && p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| GAMES_DIR.to_owned());
+    let mut browser = FileBrowser { cwd, entries: Vec::new() };
+    refresh_browser(&mut browser);
+    state.menu_index = select_in_browser(&browser, &last);
+    state.file_browser = Some(browser);
+}
+
+fn select_in_browser(browser: &FileBrowser, path: &str) -> usize {
+    let Some((dir, name)) = path.rsplit_once('/') else { return 0; };
+    if browser.cwd != dir { return 0; }
+    browser.entries.iter().position(|e| !e.is_dir && e.name == name)
+        .map(|i| i + usize::from(browser.cwd != GAMES_DIR)).unwrap_or(0)
 }
 
 fn refresh_browser(browser: &mut FileBrowser) {
@@ -739,28 +851,52 @@ fn refresh_browser(browser: &mut FileBrowser) {
     games.sort_by(|a, b| a.name.cmp(&b.name));
     browser.entries = dirs;
     browser.entries.extend(games);
-    browser.index = 0;
 }
 
-fn browser_items(browser: &FileBrowser) -> Vec<MenuEntry> {
+/// Row count of the browser, without building the rows: the input handler only
+/// needs the wrap-around length, and probing badges there would be wasted
+/// filesystem work.
+fn browser_row_count(browser: &FileBrowser) -> usize {
+    let rows = browser.entries.len() + usize::from(browser.cwd != GAMES_DIR);
+    rows.max(1)
+}
+
+fn browser_items(state: &mut AppState, browser: &FileBrowser) -> Vec<MenuEntry> {
     let mut items = Vec::new();
+    // Path of each row's title, aligned with `items`; directories and the
+    // parent entry have none, so they never get a save badge.
+    let mut titles: Vec<Option<String>> = Vec::new();
     if browser.cwd != GAMES_DIR {
         items.push(MenuEntry::new(ui_text::ENTRY_PARENT));
+        titles.push(None);
     }
     for e in browser.entries.iter() {
         // Names are shown verbatim: the embedded 16x16 CJK font covers the
         // GB2312 range, so "一中传奇.gam" no longer needs a "Game 03" alias.
         let prefix = if e.is_dir { "[目录] " } else { "" };
         let label = format!("{prefix}{}", e.name);
-        items.push(if e.is_dir {
-            MenuEntry::new(&label)
+        if e.is_dir {
+            items.push(MenuEntry::new(&label));
+            titles.push(None);
         } else {
             // Right-aligned size, like the launcher the layout follows.
-            MenuEntry::with_value(&label, &ui_text::file_size(e.size))
-        });
+            items.push(MenuEntry::with_value(&label, &ui_text::file_size(e.size)));
+            titles.push(Some(format!("{}/{}", browser.cwd, e.name)));
+        }
     }
     if items.is_empty() {
         items.push(MenuEntry::new(ui_text::NO_GAMES));
+        titles.push(None);
+    }
+
+    // One stat per badge, so only the rows about to be painted are probed;
+    // scrolling probes the next page instead of all 152 titles at once.
+    let (first, rows) = ui::list_window(items.len(), state.menu_index);
+    for idx in first..first + rows {
+        let Some(Some(title)) = titles.get(idx) else { continue };
+        if state.save_layout(title).any() {
+            items[idx].saved = true;
+        }
     }
     items
 }
@@ -797,10 +933,8 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
         };
     }
 
-    // Saves are per machine, not per cartridge: sram.bin/state.bin belong to
-    // the game that was loaded last, so a save only exists for that one.
     let target = format!("{}/{}", browser.cwd, entry.name);
-    let saved = state.cfg.last_game == target && state.save_state_present();
+    let layout = state.save_layout(&target);
     let model_id = state.model().id.to_string();
     InfoPanel {
         title: entry.name.clone(),
@@ -812,12 +946,7 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
             ),
             (
                 ui_text::FIELD_SAVE.to_string(),
-                if saved {
-                    ui_text::SAVE_PRESENT
-                } else {
-                    ui_text::SAVE_MISSING
-                }
-                .to_string(),
+                ui_text::save_slots_label(layout.auto, layout.manual, layout.battery),
             ),
             (ui_text::FIELD_PATH.to_string(), browser.cwd.clone()),
         ],
@@ -835,6 +964,10 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
         handle_settings_input(state, buttons);
         return;
     }
+    if state.menu_page == MenuPage::Save {
+        handle_save_input(state, buttons);
+        return;
+    }
 
     let prev = state.prev_menu_buttons;
     state.prev_menu_buttons = buttons;
@@ -845,12 +978,17 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
         state.settings_index = 0;
         return;
     }
+    // Square opens the save page for the highlighted game. Reading a slot
+    // starts that game, so the page is useful before anything is running.
+    if buttons & SCE_CTRL_SQUARE != 0 && prev & SCE_CTRL_SQUARE == 0 {
+        open_save_page(state);
+        return;
+    }
 
     let Some(browser) = state.file_browser.as_ref() else {
         return;
     };
-    let items = browser_items(browser);
-    let item_count = items.len();
+    let item_count = browser_row_count(browser);
 
     let up = buttons & SCE_CTRL_UP != 0;
     let down = buttons & SCE_CTRL_DOWN != 0;
@@ -951,21 +1089,21 @@ fn render(state: &mut AppState) {
         // from one frame to the next, so the menu has no source of flicker.
         compose_menu(state);
     } else {
-        // Fade duration is expressed in milliseconds on the core side; passing
-        // the measured frame period keeps the trail equally smooth whether the
-        // host runs at 60 Hz or drops frames.
-        let dt_us = state.frame_dt_us.clamp(1_000, 200_000) as u32;
-        state.emu.set_lcd_frame_dt_us(dt_us);
-        let fb = &mut state.frame_fb;
-        let mut lcd_buf = vec![0u16; 159 * 96];
+        // Ghosting follows *emulated* time. One `run_frame()` is exactly 66_666
+        // CPU cycles at 4 MHz, i.e. 16.667 ms of game time, however long the
+        // host machine actually took. Driving the fade from the measured host
+        // period made every slow frame brighten the whole trail at once, which
+        // read as the picture pulsing whenever the game got busy.
+        state.emu.set_lcd_frame_dt_us(EMULATED_FRAME_US);
         let ghost = ui_text::ghost_frames(state.cfg.ghosting);
-        state.emu.render_lcd_with_orientation(&mut lcd_buf, ghost);
+        state.emu.render_lcd_with_orientation(&mut state.lcd_buf, ghost);
         blit_lcd(
-            fb,
-            &lcd_buf,
+            &mut state.frame_fb,
+            &state.lcd_buf,
             state.cfg.landscape,
             state.cfg.scale as u8,
             state.cfg.render,
+            state.ui.skin.panel_backdrop,
         );
         // Bezel: the LCD reads as a screen set into the machine, not a
         // rectangle floating on black. Drawn after the blit so the inner black
@@ -973,9 +1111,9 @@ fn render(state: &mut AppState) {
         let (bx, by, bw, bh) = lcd_rect(state.cfg.landscape, state.cfg.scale as u8);
         state
             .ui
-            .draw_bezel(fb, bx, by, bw, bh);
+            .draw_bezel(&mut state.frame_fb, bx, by, bw, bh);
         if state.keyboard_visible {
-            state.ui.draw_keyboard(fb);
+            state.ui.draw_keyboard(&mut state.frame_fb);
         }
     }
 
@@ -1008,7 +1146,7 @@ fn compose_menu(state: &mut AppState) {
         // details panel can reach the probe cache through `&mut AppState`.
         let browser = state.file_browser.take();
         let (items, info) = match browser.as_ref() {
-            Some(b) => (browser_items(b), info_panel(state, b)),
+            Some(b) => (browser_items(state, b), info_panel(state, b)),
             None => (Vec::new(), InfoPanel::empty(ui_text::INFO_EMPTY)),
         };
         state.file_browser = browser;
@@ -1019,6 +1157,14 @@ fn compose_menu(state: &mut AppState) {
         let selected = state.settings_index.min(rows.len().saturating_sub(1));
         (rows, selected)
     });
+    let saves = matches!(state.menu_page, MenuPage::Save).then(|| {
+        let target = state.save_game.clone().unwrap_or_default();
+        let can_save = state.running_game && state.cfg.last_game == target;
+        let rows = save_rows(can_save, state.save_slots);
+        let selected = state.save_index.min(rows.len().saturating_sub(1));
+        let title = save_page_title(&target);
+        (rows, selected, title)
+    });
 
     let fb: &mut [u32] = &mut state.frame_fb;
     ui_helpers::fill_rect(
@@ -1027,7 +1173,7 @@ fn compose_menu(state: &mut AppState) {
         0,
         SCREEN_WIDTH as i32,
         SCREEN_HEIGHT as i32,
-        ui_helpers::MENU_BG,
+        state.ui.skin.menu_bg,
     );
 
     if let Some((title, items, info, index)) = games {
@@ -1038,6 +1184,16 @@ fn compose_menu(state: &mut AppState) {
         state
             .ui
             .draw_settings(fb, ui_text::SETTINGS_TITLE, &rows, selected, ui_text::settings_hint());
+    } else if let Some((rows, selected, title)) = saves {
+        state.ui.draw_page(
+            fb,
+            &title,
+            ui_text::SAVE_LIST_TITLE,
+            ui_text::SAVE_DETAIL_TITLE,
+            &rows,
+            selected,
+            ui_text::SAVE_HINT,
+        );
     }
 }
 
@@ -1045,6 +1201,10 @@ fn compose_menu(state: &mut AppState) {
 // Crash diagnostics
 // ---------------------------------------------------------------------------
 
+/// Off unless `diagnostics=1` is set in config.txt. When off the frame loop
+/// never touches the filesystem: rewrites of `last_run.txt` four times a second
+/// while a game runs are needless I/O churn on ux0, not to mention flash wear.
+static mut DIAG_ENABLED: bool = false;
 static mut DIAG_FRAME: u32 = 0;
 static mut DIAG_LAST: &str = "";
 /// Microsecond timestamp of the last heartbeat write. The frame loop touches
@@ -1056,30 +1216,52 @@ static mut DIAG_TICK: u64 = 0;
 /// not shut down cleanly.
 static mut DIAG_PREV: Option<String> = None;
 
-fn diag_begin() {
-    let prev = fs::read_to_string(DIAG_FILE).ok();
+fn diag_begin(enabled: bool) {
     unsafe {
-        DIAG_PREV = prev.filter(|t| !t.starts_with("clean"));
+        DIAG_ENABLED = enabled;
         DIAG_FRAME = 0;
         DIAG_LAST = "";
         DIAG_TICK = 0;
+        DIAG_PREV = None;
+        if !enabled {
+            return;
+        }
+    }
+    let prev = fs::read_to_string(DIAG_FILE).ok();
+    unsafe {
+        DIAG_PREV = prev.filter(|t| !t.starts_with("clean"));
     }
 }
 
 fn diag_end() {
+    unsafe {
+        if !DIAG_ENABLED {
+            return;
+        }
+    }
     let _ = fs::write(DIAG_FILE, "clean");
+}
+
+/// Whether a heartbeat write is due. Kept separate from the writing path so the
+/// two rules that matter — never write when diagnostics are off, and never more
+/// than four times a second when they are on — are testable without a filesystem.
+fn diag_due(enabled: bool, now: u64, last: u64) -> bool {
+    enabled && now.wrapping_sub(last) >= 250_000
 }
 
 /// Record the stage the frame loop is entering, at most four times a second.
 /// The point is that the file survives a hard abort, which prints nothing.
 fn diag_mark(stage: &'static str) {
     unsafe {
+        if !DIAG_ENABLED {
+            return;
+        }
         if stage == "input" {
             DIAG_FRAME = DIAG_FRAME.wrapping_add(1);
         }
         DIAG_LAST = stage;
         let now = now_micros();
-        if now.wrapping_sub(DIAG_TICK) < 250_000 {
+        if !diag_due(true, now, DIAG_TICK) {
             return;
         }
         DIAG_TICK = now;
@@ -1091,22 +1273,32 @@ fn diag_mark(stage: &'static str) {
 // Audio pump thread
 // ---------------------------------------------------------------------------
 
-fn spawn_audio_pump(port: SceUID, ring: &'static AudioRing) {
-    if port < 0 {
-        return;
+fn spawn_audio_pump(port: SceUID, ring: Arc<AudioRing>, stop: Arc<AtomicBool>, paused: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+    if port < 0 { return None; }
+    let thread = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+        let mut block = vec![0f32; AUDIO_BLOCK_FRAMES * 2];
+        let mut pcm = vec![0i16; AUDIO_BLOCK_FRAMES * 2];
+        while !stop.load(Ordering::Acquire) {
+            ring.pop_stereo_into(&mut block);
+            if paused.load(Ordering::Acquire) { block.fill(0.0); }
+            convert_stereo_to_pcm16(&block, &mut pcm);
+            // SDK consumes signed 16-bit interleaved stereo, not f32 bytes.
+            if unsafe { audio_out_output(port, pcm.as_ptr().cast()) } < 0 { break; }
+        }
+    }).ok();
+    if thread.is_none() { audio_out_release_port(port); }
+    thread
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        let _ = display_blackout();
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(thread) = self.audio_thread.take() {
+            let _ = thread.join();
+            audio_out_release_port(self.audio_port);
+        }
     }
-    std::thread::Builder::new()
-        .stack_size(16 * 1024)
-        .spawn(move || {
-            let mut block = vec![0f32; AUDIO_BLOCK_FRAMES * 2];
-            loop {
-                ring.pop_stereo_into(&mut block);
-                if audio_out_output(port, block.as_ptr() as *const _) < 0 {
-                    break; // port closed / fatal
-                }
-            }
-        })
-        .ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,8 +1313,8 @@ static mut QUIT_REQUESTED: bool = false;
 pub extern "C" fn bbkemu_vita_start() -> i32 {
     unsafe {
         QUIT_REQUESTED = false;
-        diag_begin();
         let state = app_new();
+        diag_begin(state.cfg.diagnostics);
         APP_STATE = Some(state);
     }
     0
@@ -1150,7 +1342,7 @@ pub extern "C" fn bbkemu_vita_should_quit() -> i32 {
 pub extern "C" fn bbkemu_vita_shutdown() {
     unsafe {
         if let Some(state) = APP_STATE.as_mut() {
-            save_progress(state);
+            let _ = save_progress(state);
         }
         APP_STATE = None;
         diag_end();
@@ -1208,38 +1400,6 @@ fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
 }
 
 #[cfg(test)]
-mod save_tests {
-    use super::*;
-
-    #[test]
-    fn a_save_knows_which_game_wrote_it() {
-        let bytes = encode_save("ux0:/data/bbkemu/games/B.gam", b"payload");
-        let (owner, payload) = decode_save(&bytes).expect("header must round-trip");
-        assert_eq!(owner, "ux0:/data/bbkemu/games/B.gam");
-        assert_eq!(payload, b"payload");
-    }
-
-    #[test]
-    fn a_save_written_before_the_header_existed_is_ignored() {
-        // Old files are raw bincode; restoring them is what made a freshly
-        // launched game exit on its first frame.
-        assert!(decode_save(&[0x20, 0x00, 0x01, 0x02]).is_none());
-        assert!(decode_save(b"BBKSV1").is_none(), "truncated header");
-        let mut short = encode_save("a.gam", b"x");
-        short[7] = 0xFF; // length longer than the file
-        assert!(decode_save(&short).is_none());
-    }
-
-    #[test]
-    fn another_games_save_is_not_applied() {
-        let bytes = encode_save("ux0:/data/bbkemu/games/A.gam", b"payload");
-        let (owner, _) = decode_save(&bytes).unwrap();
-        assert_ne!(owner, "ux0:/data/bbkemu/games/B.gam");
-        assert_eq!(owner, "ux0:/data/bbkemu/games/A.gam");
-    }
-}
-
-#[cfg(test)]
 mod menu_tests {
     use super::*;
 
@@ -1254,30 +1414,19 @@ mod menu_tests {
                     size: 0,
                 })
                 .collect(),
-            index: 0,
-        }
+            }
     }
 
     #[test]
     fn exiting_a_game_lands_on_that_game_in_the_list() {
-        let mut b = browser(
-            "ux0:/data/bbkemu/games",
-            &[("sub", true), ("A.gam", false), ("B.gam", false)],
-        );
-        select_in_browser(&mut b, "ux0:/data/bbkemu/games/B.gam");
-        assert_eq!(b.index, 2, "cursor should sit on the game that just exited");
+        let b = browser(GAMES_DIR, &[("sub", true), ("A.gam", false), ("B.gam", false)]);
+        assert_eq!(select_in_browser(&b, &format!("{GAMES_DIR}/B.gam")), 2);
+        let b = browser(&format!("{GAMES_DIR}/sub"), &[("A.gam", false), ("B.gam", false)]);
+        assert_eq!(select_in_browser(&b, &format!("{GAMES_DIR}/sub/B.gam")), 2, "include parent row");
+        assert_eq!(select_in_browser(&b, "elsewhere/A.gam"), 0);
+        assert_eq!(select_in_browser(&b, ""), 0);
     }
 
-    #[test]
-    fn selection_ignores_other_directories_and_directories_themselves() {
-        let mut b = browser("ux0:/data/bbkemu/games", &[("sub", true), ("A.gam", false)]);
-        select_in_browser(&mut b, "ux0:/data/bbkemu/other/A.gam");
-        assert_eq!(b.index, 0, "a path outside the shown directory moves nothing");
-        select_in_browser(&mut b, "ux0:/data/bbkemu/games/sub");
-        assert_eq!(b.index, 0, "a directory is not a game");
-        select_in_browser(&mut b, "");
-        assert_eq!(b.index, 0, "an empty last_game leaves the cursor alone");
-    }
 }
 
 #[cfg(test)]
@@ -1285,6 +1434,7 @@ mod layout_tests {
     use super::{
         blit_lcd, lcd_dims, rgb565_to_argb, Emulator, ScreenFilter, SCREEN_HEIGHT, SCREEN_WIDTH,
     };
+    use crate::ui;
     use bbkemu_core::model::MODEL_4980;
 
     fn rgb(argb: u32) -> (u32, u32, u32) {
@@ -1308,7 +1458,7 @@ mod layout_tests {
         let mut lcd = vec![0x7C6Du16; 159 * 96];
         lcd[50 * 159 + 50] = 0x0881;
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Dots);
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Dots, ui::DECK.panel_backdrop);
 
         let (ox, oy, _, _) = super::lcd_rect(true, 5);
         let cell_x = ox as usize + 50 * 5;
@@ -1335,7 +1485,7 @@ mod layout_tests {
     fn sharp_keeps_a_flat_field_flat() {
         let lcd = vec![0x7C6Du16; 159 * 96];
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Sharp);
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Sharp, ui::DECK.panel_backdrop);
 
         let (ox, oy, dw, dh) = super::lcd_rect(true, 5);
         let want = rgb565_to_argb(0x7C6D);
@@ -1367,7 +1517,7 @@ mod layout_tests {
         let boundary = ox as usize + 80 * 5;
 
         let mut hard = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut hard, &lcd, true, 5, ScreenFilter::Sharp);
+        blit_lcd(&mut hard, &lcd, true, 5, ScreenFilter::Sharp, ui::DECK.panel_backdrop);
         let mixed = (ox as usize..boundary)
             .chain(boundary..(ox as usize + 159 * 5))
             .filter(|x| {
@@ -1378,7 +1528,7 @@ mod layout_tests {
         assert_eq!(mixed, 0, "sharp should only ever show the two panel colours");
 
         let mut dots = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots);
+        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots, ui::DECK.panel_backdrop);
         let seams = (ox as usize..(ox as usize + 159 * 5))
             .filter(|x| {
                 let g = rgb(dots[row * SCREEN_WIDTH + x]).1;
@@ -1400,8 +1550,8 @@ mod layout_tests {
         }
         let mut sharp = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let mut dots = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut sharp, &lcd, true, 5, ScreenFilter::Sharp);
-        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots);
+        blit_lcd(&mut sharp, &lcd, true, 5, ScreenFilter::Sharp, ui::DECK.panel_backdrop);
+        blit_lcd(&mut dots, &lcd, true, 5, ScreenFilter::Dots, ui::DECK.panel_backdrop);
 
         let (ox, oy, _, _) = super::lcd_rect(true, 5);
         // Interior of a cell, two pixels away from either seam.
@@ -1458,10 +1608,10 @@ mod layout_tests {
         for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
             let mut best = f64::MAX;
             for _ in 0..5 {
-                blit_lcd(&mut fb, &lcd, true, 5, filter);
+                blit_lcd(&mut fb, &lcd, true, 5, filter, ui::DECK.panel_backdrop);
                 let start = std::time::Instant::now();
                 for _ in 0..50 {
-                    blit_lcd(&mut fb, &lcd, true, 5, filter);
+                    blit_lcd(&mut fb, &lcd, true, 5, filter, ui::DECK.panel_backdrop);
                 }
                 best = best.min(start.elapsed().as_secs_f64() * 20.0);
             }
@@ -1519,6 +1669,7 @@ pub fn blit_lcd(
     landscape: bool,
     scale_cfg: u8,
     filter: ScreenFilter,
+    backdrop: u32,
 ) {
     let (lw, lh) = lcd_dims(landscape);
     let (ox, oy, _dw, _dh) = lcd_rect(landscape, scale_cfg);
@@ -1526,7 +1677,7 @@ pub fn blit_lcd(
     let ox = ox as usize;
     let oy = oy as usize;
 
-    fill_backdrop(fb, ox, oy, lw * scale, lh * scale);
+    fill_backdrop(fb, ox, oy, lw * scale, lh * scale, backdrop);
 
     match filter {
         ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, false),
@@ -1534,26 +1685,24 @@ pub fn blit_lcd(
     }
 }
 
-/// The colour around the panel (the housing seen through the bezel).
-const PANEL_BACKDROP: u32 = 0xFF1A_1A1A;
-
 /// Clear only the housing around the panel.
 ///
 /// Filling the whole 960x544 buffer would touch 2 MB every frame for the sake
 /// of a 141k-pixel border; the picture itself repaints its own rectangle.
-fn fill_backdrop(fb: &mut [u32], ox: usize, oy: usize, dw: usize, dh: usize) {
+/// The colour is the active skin's panel backdrop.
+fn fill_backdrop(fb: &mut [u32], ox: usize, oy: usize, dw: usize, dh: usize, backdrop: u32) {
     let w = SCREEN_WIDTH;
     let h = SCREEN_HEIGHT;
     let oy = oy.min(h);
     let oy_end = (oy + dh).min(h);
-    fb[..oy * w].fill(PANEL_BACKDROP);
-    fb[oy_end * w..].fill(PANEL_BACKDROP);
+    fb[..oy * w].fill(backdrop);
+    fb[oy_end * w..].fill(backdrop);
     for y in oy..oy_end {
         let row = y * w;
         let left_end = (row + ox).min(row + w);
-        fb[row..left_end].fill(PANEL_BACKDROP);
+        fb[row..left_end].fill(backdrop);
         let right_start = (row + ox + dw).min(row + w).max(left_end);
-        fb[right_start..row + w].fill(PANEL_BACKDROP);
+        fb[right_start..row + w].fill(backdrop);
     }
 }
 
@@ -1651,6 +1800,19 @@ fn shade(p: u32, num: u32, den: u32) -> u32 {
 }
 #[cfg(test)]
 mod preview_tests {
+    /// BBKEMU_SKIN=deck|paper|pocket|aurora selects the preview's palette.
+    fn preview_skin() -> crate::ui::SkinPalette {
+        let name = std::env::var("BBKEMU_SKIN").unwrap_or_default();
+        let skin = match name.trim().to_ascii_lowercase().as_str() {
+            "paper" => crate::config::Skin::Paper,
+            "pocket" | "lcd" => crate::config::Skin::Pocket,
+            "aurora" => crate::config::Skin::Aurora,
+            _ => crate::config::Skin::Deck,
+        };
+        skin.palette()
+    }
+
+
     use super::*;
     use crate::input_map::touch_keyboard;
     use bbkemu_core::model::MODEL_4980;
@@ -1691,28 +1853,59 @@ mod preview_tests {
         };
 
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
+        let mut ui = Ui::new(&touch_keyboard());
+        ui.skin = preview_skin();
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui.skin.menu_bg);
 
         let games = sample_games();
+        // BBKEMU_BADGES="1,4" paints the save badge on those rows so the
+        // preview shows both states.
+        let badges: Vec<usize> = std::env::var("BBKEMU_BADGES")
+            .ok()
+            .map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 4]);
         let items: Vec<MenuEntry> = games
             .iter()
-            .map(|(name, size)| MenuEntry::with_value(name, &ui_text::file_size(*size)))
+            .enumerate()
+            .map(|(i, (name, size))| {
+                let entry = MenuEntry::with_value(name, &ui_text::file_size(*size));
+                if badges.contains(&i) { entry.with_save() } else { entry }
+            })
             .collect();
-        let selected = 3.min(items.len().saturating_sub(1));
+        let selected = std::env::var("BBKEMU_SEL")
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .min(items.len().saturating_sub(1));
         let (title, size) = games.get(selected).cloned().unwrap_or_default();
+        // The 存档 field comes from real files: BBKEMU_SAVES points at a folder
+        // laid out like ux0:/data/bbkemu/saves (defaults to BBKEMU_GAMES, so a
+        // fixture folder can carry both).
+        let save_root = std::env::var("BBKEMU_SAVES")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var("BBKEMU_GAMES").ok().map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::path::PathBuf::from(GAMES_DIR));
+        let layout = persistence::save_slots(
+            &save_root,
+            &format!("{GAMES_DIR}/{title}"),
+            "a4980",
+        );
         let info = InfoPanel {
             title,
             fields: vec![
                 (ui_text::FIELD_MODEL.to_string(), "a4980".to_string()),
                 (ui_text::FIELD_SIZE.to_string(), ui_text::file_size(size)),
-                (ui_text::FIELD_SAVE.to_string(), ui_text::SAVE_MISSING.to_string()),
+                (
+                    ui_text::FIELD_SAVE.to_string(),
+                    ui_text::save_slots_label(layout.auto, layout.manual, layout.battery),
+                ),
                 (ui_text::FIELD_PATH.to_string(), GAMES_DIR.to_string()),
             ],
             primary: ui_text::BTN_START.to_string(),
             empty: None,
         };
 
-        let ui = Ui::new(&touch_keyboard());
         ui.draw_home(&mut fb, ui_text::APP_NAME, &items, selected, &info, &ui_text::menu_hint(60.0));
         write_ppm(&path, &fb);
     }
@@ -1768,14 +1961,55 @@ mod preview_tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        let ui = Ui::new(&touch_keyboard());
-        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
+        let mut ui = Ui::new(&touch_keyboard());
+        ui.skin = preview_skin();
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui.skin.menu_bg);
         ui.draw_settings(
             &mut fb,
             ui_text::SETTINGS_TITLE,
             &rows,
             selected,
             ui_text::settings_hint(),
+        );
+        write_ppm(&path, &fb);
+    }
+
+    /// Save page preview: three slots with mixed states, so the row labels,
+    /// the size column and the detail column can be inspected in one image.
+    #[test]
+    #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
+    fn preview_save_screen() {
+        let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
+            return;
+        };
+        // BBKEMU_SLOTS lets a preview show an empty / occupied mix, e.g.
+        // "2130132,,2130118" (blank field = empty slot).
+        let mut slots = [Some(2_130_132u64), None, Some(2_130_118)];
+        if let Ok(spec) = std::env::var("BBKEMU_SLOTS") {
+            for (slot, field) in slots.iter_mut().zip(spec.split(',')) {
+                *slot = field.trim().parse().ok().filter(|n| *n > 0);
+            }
+        }
+        // BBKEMU_CAN_SAVE=0 previews the page opened from the list, where the
+        // highlighted game is not the running machine.
+        let can_save = std::env::var("BBKEMU_CAN_SAVE").ok().as_deref() != Some("0");
+        let rows = save_rows(can_save, slots);
+        let selected: usize = std::env::var("BBKEMU_SEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut ui = Ui::new(&touch_keyboard());
+        ui.skin = preview_skin();
+        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui.skin.menu_bg);
+        ui.draw_page(
+            &mut fb,
+            &save_page_title(&format!("{GAMES_DIR}/释厄传.gam")),
+            ui_text::SAVE_LIST_TITLE,
+            ui_text::SAVE_DETAIL_TITLE,
+            &rows,
+            selected,
+            ui_text::SAVE_HINT,
         );
         write_ppm(&path, &fb);
     }
@@ -1850,7 +2084,7 @@ mod preview_tests {
         let mut lcd = vec![0u16; 159 * 96];
         emu.render_lcd_with_orientation(&mut lcd, 0);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, scale, preview_filter());
+        blit_lcd(&mut fb, &lcd, true, scale, preview_filter(), ui::DECK.panel_backdrop);
         let (bx, by, bw, bh) = lcd_rect(true, scale);
         Ui::new(&touch_keyboard()).draw_bezel(&mut fb, bx, by, bw, bh);
         write_ppm(&out_path, &fb);
@@ -1891,7 +2125,7 @@ mod preview_tests {
         }
 
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &buf, true, 5, preview_filter());
+        blit_lcd(&mut fb, &buf, true, 5, preview_filter(), ui::DECK.panel_backdrop);
         let (bx, by, bw, bh) = lcd_rect(true, 5);
         Ui::new(&[]).draw_bezel(&mut fb, bx, by, bw, bh);
         write_ppm(&path, &fb);
@@ -1905,20 +2139,22 @@ mod preview_tests {
 /// Row order of the settings panel; keep in sync with [`settings_rows`].
 const SET_SCALE: usize = 0;
 const SET_THEME: usize = 1;
-const SET_GHOSTING: usize = 2;
-const SET_SCREEN: usize = 3;
-const SET_RENDER: usize = 4;
-const SET_MODEL: usize = 5;
-const SET_CPU: usize = 6;
-const SET_TIMER: usize = 7;
-const SET_KEY_REPEAT: usize = 8;
-const SET_CHEATS: usize = 9;
-const SET_KEYBOARD: usize = 10;
+const SET_SKIN: usize = 2;
+const SET_GHOSTING: usize = 3;
+const SET_SCREEN: usize = 4;
+const SET_RENDER: usize = 5;
+const SET_MODEL: usize = 6;
+const SET_CPU: usize = 7;
+const SET_TIMER: usize = 8;
+const SET_KEY_REPEAT: usize = 9;
+const SET_CHEATS: usize = 10;
+const SET_KEYBOARD: usize = 11;
 
 /// 设置行的标题（中文）。顺序与 `SET_*` 常量一致。
-const SETTING_LABELS: [&str; 11] = [
+const SETTING_LABELS: [&str; 12] = [
     "缩放",       // Scale
     "主题",       // Theme
+    "皮肤",       // Menu skin
     "残影",       // Ghosting
     "屏幕",       // Screen
     "画面",       // Upscale filter
@@ -1936,6 +2172,108 @@ fn on_off(value: bool) -> String {
 
 /// Rows of the settings page. The trailing rows are actions: "Back" is
 /// always last, and "Restart game" sits before it while a game is loaded.
+/// Rows of the save page: a write row and a read row per slot, then "back".
+///
+/// Two rows per slot instead of a save/load mode switch keeps the destructive
+/// action visible: the row that says "覆盖槽位 2" is exactly the row that
+/// overwrites it.
+/// Page title: which game these slots belong to.
+fn save_page_title(game: &str) -> String {
+    let stem = Path::new(game)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if stem.is_empty() {
+        ui_text::SAVE_TITLE.to_string()
+    } else {
+        format!("{} · {}", ui_text::SAVE_TITLE, truncate_chars(&stem, 12))
+    }
+}
+
+/// Rows of the save page. `can_save` is "the highlighted game is the machine
+/// that is running"; reading does not need that, it can start the game.
+fn save_rows(can_save: bool, slots: [Option<u64>; SAVE_SLOTS]) -> Vec<ui::SettingRow> {
+    use ui::SettingRow as Row;
+    let mut rows = Vec::with_capacity(SAVE_SLOTS * 2 + 1);
+    for slot in 1..=SAVE_SLOTS {
+        let size = slots[slot - 1];
+        rows.push(Row::action(
+            &ui_text::save_row_label(slot, size.is_some()),
+            ui_text::save_row_desc(slot, size, can_save),
+            ui_text::BTN_SAVE,
+        ));
+        // The read row carries the slot's size on the right: that is the one
+        // piece of information the user needs before overwriting the live
+        // machine with an older picture.
+        let mut load = Row::action(
+            &ui_text::load_row_label(slot),
+            ui_text::load_row_desc(slot, size, can_save),
+            ui_text::BTN_LOAD,
+        );
+        load.value = ui_text::slot_size_label(size);
+        rows.push(load);
+    }
+    rows.push(Row::action(
+        ui_text::BTN_BACK,
+        ui_text::SAVE_BACK_DESC,
+        ui_text::BTN_BACK_LIST,
+    ));
+    rows
+}
+
+fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
+    let back = SAVE_SLOTS * 2;
+    let idx = state.save_index.min(back);
+    state.save_index = idx;
+
+    let prev = state.prev_menu_buttons;
+    state.prev_menu_buttons = buttons;
+    let edge = |mask: CtrlButtons| buttons & mask != 0 && prev & mask == 0;
+
+    if edge(SCE_CTRL_CIRCLE) {
+        state.menu_page = MenuPage::Games;
+        return;
+    }
+    if edge(SCE_CTRL_UP) {
+        state.save_index = idx.saturating_sub(1);
+        return;
+    }
+    if edge(SCE_CTRL_DOWN) {
+        state.save_index = (idx + 1).min(back);
+        return;
+    }
+    if !edge(SCE_CTRL_CROSS) {
+        return;
+    }
+    if idx == back {
+        state.menu_page = MenuPage::Games;
+        return;
+    }
+
+    let slot = (idx / 2 + 1) as u8;
+    let reading = idx % 2 == 1;
+    let result = if reading {
+        load_from_slot(state, slot)
+    } else {
+        save_to_slot(state, slot)
+    };
+    match result {
+        Ok(msg) => {
+            // A successful load resumes immediately: the point of reading a
+            // slot is to see that picture, and the menu would hide it.
+            if reading {
+                state.menu_open = false;
+                state.menu_page = MenuPage::Games;
+            }
+            state.ui.set_message(&msg, now_micros() / 1000);
+        }
+        Err(e) => state
+            .ui
+            .set_message(&truncate_chars(&e, 40), now_micros() / 1000),
+    }
+    refresh_save_slots(state);
+}
+
 fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
     use ui::SettingRow as Row;
 
@@ -1945,6 +2283,7 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
         .map(ui_text::scale)
         .collect();
     let themes: Vec<String> = config::UiTheme::ALL.iter().map(|t| t.label().to_string()).collect();
+    let skins: Vec<String> = config::Skin::ALL.iter().map(|sk| sk.label().to_string()).collect();
     let ghosts: Vec<String> = (0..4).map(|l| ui_text::ghost_level(l).to_string()).collect();
     let screens = vec![
         ui_text::screen(true).to_string(),
@@ -1970,6 +2309,12 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
             cfg.theme.label().to_string(),
             desc[SET_THEME],
             themes,
+        ),
+        Row::choice(
+            SETTING_LABELS[SET_SKIN],
+            cfg.skin.label().to_string(),
+            desc[SET_SKIN],
+            skins,
         ),
         Row::choice(
             SETTING_LABELS[SET_GHOSTING],
@@ -2026,10 +2371,15 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
         rows.push(Row::action("退出游戏", desc[act], "退出"));
         act += 1;
         rows.push(Row::action("重新开始游戏", desc[act], "重新开始"));
-        act += 1;
     }
-    rows.push(Row::action("返回", desc[act], "返回列表"));
+    rows.push(Row::action("返回", desc[14], "返回列表"));
     rows
+}
+
+fn cycle_skin(skin: config::Skin, delta: i32) -> config::Skin {
+    let all = config::Skin::ALL;
+    let pos = all.iter().position(|s| *s == skin).unwrap_or(0) as i32;
+    all[(pos + delta).rem_euclid(all.len() as i32) as usize]
 }
 
 fn cycle_theme(theme: config::UiTheme, delta: i32) -> config::UiTheme {
@@ -2079,21 +2429,23 @@ fn apply_config(state: &mut AppState) {
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
     state.emu.set_timer_rate(state.cfg.timer_rate);
     state.emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    state.ui.skin = state.cfg.skin.palette();
     state.cfg.save();
 }
 
-fn restart_game(state: &mut AppState) {
+fn restart_game(state: &mut AppState) -> bool {
     let path = state.cfg.last_game.clone();
     if path.is_empty() {
         state.ui.set_message(ui_text::MSG_NO_GAME, now_micros() / 1000);
-        return;
+        return false;
     }
     match load_game(state, &path) {
         Ok(()) => {
             state.menu_page = MenuPage::Games;
             state.ui.set_message(ui_text::MSG_RESTARTED, now_micros() / 1000);
+            true
         }
-        Err(e) => state.ui.set_message(&truncate_chars(&e, 40), now_micros() / 1000),
+        Err(e) => { state.ui.set_message(&truncate_chars(&e, 40), now_micros() / 1000); false },
     }
 }
 
@@ -2140,6 +2492,8 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
         return;
     }
 
+    // Destructive/action rows require an explicit confirm, not left/right.
+    if idx >= SETTING_LABELS.len() && !edge(SCE_CTRL_CROSS) { return; }
     match idx {
         SET_SCALE => {
             let max = max_scale(state.cfg.landscape) as i32;
@@ -2155,6 +2509,10 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
         }
         SET_THEME => {
             state.cfg.theme = cycle_theme(state.cfg.theme, delta);
+            apply_config(state);
+        }
+        SET_SKIN => {
+            state.cfg.skin = cycle_skin(state.cfg.skin, delta);
             apply_config(state);
         }
         SET_GHOSTING => {
@@ -2178,11 +2536,10 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
         SET_MODEL => {
             // The model is baked into the machine at construction time, so a
             // change only takes effect after the game is reloaded.
-            state.cfg.model = state.cfg.model.cycle(delta);
+            let old = state.cfg.model;
+            state.cfg.model = old.cycle(delta);
+            if state.running_game && !restart_game(state) { state.cfg.model = old; }
             state.cfg.save();
-            if state.running_game {
-                restart_game(state);
-            }
         }
         SET_CPU => {
             state.cfg.cpu_rate = cycle_cpu(state.cfg.cpu_rate, delta);
@@ -2205,7 +2562,7 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
             apply_config(state);
         }
         _ if Some(idx) == quit => quit_game(state),
-        _ if Some(idx) == restart => restart_game(state),
+        _ if Some(idx) == restart => { restart_game(state); },
         _ if idx == back => state.menu_page = MenuPage::Games,
         _ => {}
     }
@@ -2349,6 +2706,7 @@ mod settings_tests {
             vec![
                 "缩放",
                 "主题",
+                "皮肤",
                 "残影",
                 "屏幕",
                 "画面",
@@ -2378,6 +2736,7 @@ mod settings_tests {
 
 #[cfg(test)]
 mod probe_tests {
+    use std::path::Path;
     use super::ProbeCache;
 
     /// The menu asks for both answers on every frame. Probing once and then
@@ -2388,22 +2747,62 @@ mod probe_tests {
         let mut cache = ProbeCache::default();
         assert_eq!(cache.probes, 0);
 
+        let root = Path::new("/nonexistent-bbk-save-root");
         let first = cache.a4988();
-        let saved_first = cache.save("ux0:/data/bbkemu/games/x.gam");
-        assert_eq!(cache.probes, 2, "each answer must come from one stat");
+        let slots_first = cache.slots(root, "x.gam", "a4980");
+        assert_eq!(cache.probes, 2, "each answer must come from one stat set");
 
         for _ in 0..100 {
             assert_eq!(cache.a4988(), first);
-            assert_eq!(cache.save("ux0:/data/bbkemu/games/x.gam"), saved_first);
+            assert_eq!(cache.slots(root, "x.gam", "a4980"), slots_first);
         }
         assert_eq!(cache.probes, 2, "repeated frames must not stat again");
 
-        // Loading a different game can create or drop the save, so that one
-        // answer is dropped - the firmware answer must survive.
+        // Loading a different game can create or drop saves, so those answers
+        // are dropped - the firmware answer must survive.
         cache.forget_save();
         cache.a4988();
         assert_eq!(cache.probes, 2, "firmware probe was repeated");
-        cache.save("ux0:/data/bbkemu/games/x.gam");
+        cache.slots(root, "x.gam", "a4980");
         assert_eq!(cache.probes, 3, "save probe was not refreshed");
+
+        // A different title is a different answer.
+        cache.slots(root, "y.gam", "a4980");
+        assert_eq!(cache.probes, 4);
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::diag_due;
+
+    /// Regression for the reported churn: with diagnostics off the frame loop
+    /// must not rewrite ux0:/data/bbkemu/last_run.txt at all.
+    #[test]
+    fn disabled_diagnostics_never_write() {
+        for now in [0u64, 1, 250_000, 999_999_999, u64::MAX] {
+            assert!(!diag_due(false, now, 0));
+            assert!(!diag_due(false, now, now));
+        }
+    }
+
+    #[test]
+    fn enabled_diagnostics_write_at_most_four_times_a_second() {
+        assert!(diag_due(true, 250_000, 0));
+        assert!(!diag_due(true, 249_999, 0));
+        assert!(!diag_due(true, 499_999, 250_000));
+        assert!(diag_due(true, 500_000, 250_000));
+        // steady state at 60 fps: one write per 15 frames, i.e. 4 per second
+        let mut last = 0u64;
+        let mut writes = 0;
+        for frame in 0..600u64 {
+            let now = frame * 16_667;
+            if diag_due(true, now, last) {
+                last = now;
+                writes += 1;
+            }
+        }
+        // 600 frames is 9.998 s; allow the boundary frame either side of 4 Hz.
+        assert!((39..=41).contains(&writes), "writes = {writes}, expected ~40 in 10 s");
     }
 }

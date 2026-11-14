@@ -143,15 +143,79 @@ pub fn touch_keyboard() -> Vec<TouchKey> {
     keys
 }
 
-/// Resolve a front-screen touch point (0..1919 x 0..0879) to a BbkKey.
-///
-/// The touch surface is first mapped into the 159x96 LCD coordinate
-/// space of the keyboard overlay, then hit-tested against `keys`.
+/// Shared with the renderer: keyboard LCD coordinates are scaled into this
+/// right-aligned panel on the physical 960x544 screen.
+pub const KEYBOARD_ORIGIN_X: i32 = SCREEN_WIDTH as i32 - 510;
+pub const KEYBOARD_ORIGIN_Y: i32 = SCREEN_HEIGHT as i32 - 480;
+pub const KEYBOARD_SCALE: i32 = 3;
+pub const FRONT_TOUCH_WIDTH: u32 = 1920;
+pub const FRONT_TOUCH_HEIGHT: u32 = 1088;
+
+/// Resolve a front-screen point to the key actually drawn beneath it.
+/// Invalid coordinates (including negative i16 coordinates cast to u32) and
+/// touches outside the keyboard are rejected rather than clamped onto a key.
 pub fn map_touch(keys: &[TouchKey], tx: u32, ty: u32) -> Option<BbkKey> {
-    // Vita front touch surface: 1920 x 887.
-    const TW: u32 = 1920;
-    const TH: u32 = 887;
-    let lx = tx.min(TW - 1) * 159 / TW;
-    let ly = ty.min(TH - 1) * 96 / TH;
-    keys.iter().find(|k| k.contains(lx as u32, ly as u32)).map(|k| k.key)
+    if tx >= FRONT_TOUCH_WIDTH || ty >= FRONT_TOUCH_HEIGHT {
+        return None;
+    }
+    let sx = (tx * SCREEN_WIDTH as u32 / FRONT_TOUCH_WIDTH) as i32;
+    let sy = (ty * SCREEN_HEIGHT as u32 / FRONT_TOUCH_HEIGHT) as i32;
+    let x = sx - KEYBOARD_ORIGIN_X;
+    let y = sy - KEYBOARD_ORIGIN_Y;
+    if x < 0 || y < 0 {
+        return None;
+    }
+    let lx = (x / KEYBOARD_SCALE) as u32;
+    let ly = (y / KEYBOARD_SCALE) as u32;
+    keys.iter().find(|k| k.contains(lx, ly)).map(|k| k.key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_drawn_key_center_maps_back_to_that_key() {
+        let keys = touch_keyboard();
+        assert_eq!(keys.len(), 60);
+        for key in &keys {
+            let sx = KEYBOARD_ORIGIN_X + (key.x as i32 * KEYBOARD_SCALE)
+                + key.w as i32 * KEYBOARD_SCALE / 2;
+            let sy = KEYBOARD_ORIGIN_Y + (key.y as i32 * KEYBOARD_SCALE)
+                + key.h as i32 * KEYBOARD_SCALE / 2;
+            assert_eq!(map_touch(&keys, sx as u32 * 2, sy as u32 * 2), Some(key.key));
+        }
+    }
+
+    #[test]
+    fn touch_gaps_outside_panel_and_invalid_coordinates_do_not_press_keys() {
+        let keys = touch_keyboard();
+        for (x, y) in [(0, 0), (900, 128), (1919, 1087), (1920, 0),
+                       (0, 1088), (u32::MAX, u32::MAX)] {
+            assert_eq!(map_touch(&keys, x, y), None);
+        }
+        let first = keys[0];
+        let sx = KEYBOARD_ORIGIN_X + (first.x as i32 + first.w as i32) * KEYBOARD_SCALE;
+        let sy = KEYBOARD_ORIGIN_Y + first.y as i32 * KEYBOARD_SCALE;
+        assert_eq!(map_touch(&keys, sx as u32 * 2, sy as u32 * 2), None);
+    }
+
+    #[test]
+    fn buttons_use_report_mapping_and_documented_priority() {
+        let map = ButtonMap::default();
+        for (mask, key) in [(SCE_CTRL_CROSS, BbkKey::Enter),
+                            (SCE_CTRL_CIRCLE, BbkKey::Exit),
+                            (SCE_CTRL_TRIANGLE, BbkKey::HomeMenu),
+                            (SCE_CTRL_SQUARE, BbkKey::Del),
+                            (SCE_CTRL_UP, BbkKey::Up),
+                            (SCE_CTRL_DOWN, BbkKey::Down),
+                            (SCE_CTRL_LEFT, BbkKey::Left),
+                            (SCE_CTRL_RIGHT, BbkKey::Right),
+                            (SCE_CTRL_LTRIGGER, BbkKey::PgUp),
+                            (SCE_CTRL_RTRIGGER, BbkKey::PgDn)] {
+            assert_eq!(map.map_buttons(mask), Some(key));
+        }
+        assert_eq!(map.map_buttons(SCE_CTRL_CROSS | SCE_CTRL_UP), Some(BbkKey::Enter));
+        assert_eq!(map.map_buttons(SCE_CTRL_START | SCE_CTRL_SELECT), None);
+    }
 }

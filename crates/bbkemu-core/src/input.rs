@@ -151,6 +151,7 @@ impl BbkKey {
 }
 
 /// Input state manager
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Input {
     /// Key buffer (FIFO)
     key_buffer: VecDeque<u8>,
@@ -173,6 +174,13 @@ impl Default for Input {
 }
 
 impl Input {
+    pub(crate) fn valid_snapshot(&self) -> bool {
+        self.key_buffer.len() <= 16
+            && self.key_buffer.iter().all(|&k| k <= 0x3B)
+            && (self.key_code == 0 || (0x80..=0xBB).contains(&self.key_code))
+            && self.last_key <= 0x3B
+    }
+
     pub fn new() -> Self {
         Self {
             key_buffer: VecDeque::with_capacity(16),

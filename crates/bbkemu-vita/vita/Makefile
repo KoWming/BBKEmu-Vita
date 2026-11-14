@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.30
+APP_VER  := 00.44
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -24,7 +24,7 @@ RUST_LIB ?= $(error RUST_LIB not set - pass the libbbkemu_vita.a path)
 
 CFLAGS := -O2 -Wall -Wextra -std=c11 \
           -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-          -I$(PREFIX)/include
+          -I"$(PREFIX)/include"
 
 # Rust std pulls pthread-embedded; sce* stubs resolve the Rust FFI imports.
 STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
@@ -43,7 +43,7 @@ LDFLAGS := -Wl,-q \
 TARGET := bbkemu
 BUILD  := build
 
-.PHONY: all vpk clean
+.PHONY: all vpk clean FORCE
 
 all: eboot.bin
 
@@ -51,26 +51,35 @@ all: eboot.bin
 # because its path may contain spaces, which GNU make splits into separate
 # words. Without a forced relink, a Rust-only change leaves the previous
 # eboot.bin in place and the console runs stale code under a new version.
-$(BUILD)/$(TARGET).elf: main.c FORCE | $(BUILD)
+$(BUILD)/$(TARGET).elf: main.c abi_check.c FORCE | $(BUILD)
 	@case "$(RUST_LIB)" in \
 	  /*) lib="$(RUST_LIB)" ;; \
 	  *)  lib="$(CURDIR)/$(RUST_LIB)" ;; \
 	esac; \
 	test -f "$$lib" || { echo "ERROR: $$lib not found - build it first (scripts/build-vita.sh)"; exit 1; }; \
 	echo "LINK $$lib"; \
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ main.c "$$lib" $(STUBS) -lpthread -lc
+	"$(CC)" $(CFLAGS) $(LDFLAGS) -o $@ main.c abi_check.c "$$lib" $(STUBS) -lpthread -lc
 
 $(TARGET).velf: $(BUILD)/$(TARGET).elf
-	$(BINDIR)/vita-elf-create $< $@
+	"$(BINDIR)/vita-elf-create" $< $@
 
 eboot.bin: $(TARGET).velf
-	$(BINDIR)/vita-make-fself -s $< $@
+	"$(BINDIR)/vita-make-fself" -s $< $@
+
+ASSETS := assets
 
 vpk: eboot.bin
-	@rm -rf $(BUILD)/vpk && mkdir -p $(BUILD)/vpk/sce_sys
-	$(BINDIR)/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) "$(TITLE)" $(BUILD)/vpk/sce_sys/param.sfo
-	$(BINDIR)/vita-pack-vpk -s $(BUILD)/vpk/sce_sys/param.sfo \
-		-b eboot.bin $(TITLE_ID).vpk
+	@for f in icon0.png pic0.png livearea/contents/bg.png \
+	          livearea/contents/startup.png livearea/contents/template.xml; do \
+	  test -f "$(ASSETS)/sce_sys/$$f" || { \
+	    echo "ERROR: $(ASSETS)/sce_sys/$$f missing - run python3 scripts/gen-vita-assets.py"; exit 1; }; \
+	done
+	@mkdir -p $(BUILD)/vpk/sce_sys
+	"$(BINDIR)/vita-mksfoex" -s TITLE_ID=$(TITLE_ID) -s APP_VER=$(APP_VER) "$(TITLE)" $(BUILD)/vpk/sce_sys/param.sfo
+	"$(BINDIR)/vita-pack-vpk" -s $(BUILD)/vpk/sce_sys/param.sfo \
+		-b eboot.bin \
+		-a $(ASSETS)/sce_sys=sce_sys \
+		$(TITLE_ID).vpk
 	@echo "==> $(TITLE_ID).vpk ready"
 
 $(BUILD):

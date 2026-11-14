@@ -16,7 +16,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VITASDK="${VITASDK:-$HOME/vitasdk}"
+export VITASDK="${VITASDK:-$HOME/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 
 NIGHTLY="${NIGHTLY:-nightly}"
@@ -33,13 +33,14 @@ test -f "$RUST_LIB" || { echo "staticlib missing: $RUST_LIB"; exit 1; }
 echo "    $(ls -la "$RUST_LIB" | awk '{print $5, $9}')"
 
 echo "==> [2/3] linking Vita ELF + packing eboot.bin"
-cd crates/bbkemu-vita/vita
-make RUST_LIB="$RUST_LIB"
-
 echo "==> [3/3] packing VPK"
+cd crates/bbkemu-vita/vita
+# A single invocation avoids linking twice: FORCE intentionally relinks whenever
+# make is invoked, because the Rust archive path may contain spaces.
 make vpk RUST_LIB="$RUST_LIB"
 
 echo
 echo "Done: $(pwd)/BBKE00001.vpk"
-echo "Install: copy to ux0:/app via VitaShell, then place game files in"
+echo "Install: copy the VPK to ux0:/ (or another writable location), then"
+echo "         select it in VitaShell and confirm installation. Place game files in"
 echo "         ux0:/data/bbkemu/games and firmware in ux0:/data/bbkemu/firmware/<model>/"

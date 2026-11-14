@@ -1096,14 +1096,14 @@ pub extern "C" fn retro_run() {
 }
 
 /// Bytes advertised to the frontend for the serialized payload, excluding the
-/// envelope. The state itself is roughly 115 KiB (RAM plus the saved flash).
-const SAVE_STATE_CAPACITY: usize = 1024 * 1024;
+/// envelope. Complete states include all 2 MiB flash, RAM and runtime state.
+const SAVE_STATE_CAPACITY: usize = 3 * 1024 * 1024;
 
 /// Save-state envelope: 4-byte magic followed by a little-endian format
 /// version. Bump the version whenever the core's state layout changes so stale
 /// states are rejected instead of silently restoring into the wrong fields.
 const SAVE_STATE_MAGIC: [u8; 4] = *b"BBKS";
-const SAVE_STATE_FORMAT: u32 = 1;
+const SAVE_STATE_FORMAT: u32 = 3;
 const SAVE_STATE_HEADER_LEN: usize = SAVE_STATE_MAGIC.len() + std::mem::size_of::<u32>();
 
 fn write_save_state_header(buffer: &mut [u8]) {
@@ -1330,28 +1330,11 @@ mod save_state_tests {
 
     #[test]
     fn zero_padded_envelope_round_trips() {
-        use bbkemu_core::save::{BankState, CpuState, SaveState};
-
-        let state = SaveState {
-            ram: vec![0xAB; 64],
-            flash: vec![0xCD; 32],
-            cpu: CpuState {
-                pc: 0x0400,
-                sp: 0xFD,
-                a: 1,
-                x: 2,
-                y: 3,
-                status: 0x30,
-                cycles: 12345,
-            },
-            bank_switch: BankState {
-                banks: vec![0, 1, 2, 3],
-                selected: 1,
-            },
-            bank_sys_d: 0x1234,
-            flash_cmd: 0,
-            flash_cycles: 0,
-        };
+        use bbkemu_core::save::SaveState;
+        let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
+        emu.cpu.memory_mut().ram[0x1234] = 0xAB;
+        emu.cpu.memory_mut().flash[0x1F1234] = 0xCD;
+        let state = emu.save_state();
         let bytes = state.to_bytes();
 
         let mut buffer = vec![0_u8; SAVE_STATE_CAPACITY + SAVE_STATE_HEADER_LEN];

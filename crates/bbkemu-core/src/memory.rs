@@ -162,6 +162,10 @@ pub struct Memory {
     flash_cycles: u8,
     /// Timer counters
     timer_counters: [u32; 5],
+    /// Pending, signature-verified game/firmware bitmap compatibility call.
+    pub(crate) picture_read: Option<crate::save::PictureReadState>,
+    /// Transient read view: enabled for a single firmware source instruction only.
+    pub(crate) picture_read_enabled: bool,
 }
 
 impl Default for Memory {
@@ -181,7 +185,29 @@ impl Memory {
             flash_cmd: FlashCmd::Normal,
             flash_cycles: 0,
             timer_counters: [0; 5],
+            picture_read: None,
+            picture_read_enabled: false,
         }
+    }
+
+    /// Reset a game session while retaining firmware and the persisted SRAM window.
+    pub(crate) fn reset_game(&mut self) {
+        self.ram.fill(0);
+        self.flash[0x8000..].fill(0xFF);
+        self.bank_switch = BankSwitch::new();
+        self.flash_cmd = FlashCmd::Normal;
+        self.flash_cycles = 0;
+        self.timer_counters = [0; 5];
+        self.picture_read = None;
+        self.picture_read_enabled = false;
+    }
+
+    pub(crate) fn timer_counters(&self) -> [u32; 5] {
+        self.timer_counters
+    }
+
+    pub(crate) fn set_timer_counters(&mut self, counters: [u32; 5]) {
+        self.timer_counters = counters;
     }
 
     /// Initialize memory with default bank mappings
@@ -383,7 +409,14 @@ impl Memory {
     #[inline]
     pub fn read_physical(&self, addr: u32) -> u8 {
         if addr < 0x8000 {
-            // RAM
+            // Only a verified firmware source LDA receives a layout-adjusted byte.
+            if self.picture_read_enabled {
+                if let Some(view) = self.picture_read {
+                    if let Some(byte) = crate::graphics_compat::read_source(view, &self.ram, addr) {
+                        return byte;
+                    }
+                }
+            }
             self.ram[addr as usize]
         } else if (0x200000..0x400000).contains(&addr) {
             // Flash
@@ -617,7 +650,7 @@ impl Memory {
                     self.ram[registers::RTCDAYL as usize] = day_l;
                     if overflow {
                         self.ram[registers::RTCDAYH as usize] =
-                            (self.ram[registers::RTCDAYH as usize] + 1) & 0x01;
+                            self.ram[registers::RTCDAYH as usize].wrapping_add(1) & 0x01;
                     }
                 }
             }
@@ -688,6 +721,19 @@ impl Bus for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtc_rollover_tolerates_guest_written_day_high_bits() {
+        let mut memory = Memory::new();
+        memory.ram[registers::STCTCON as usize] = 0x40;
+        memory.ram[registers::RTCSEC as usize] = 59;
+        memory.ram[registers::RTCMIN as usize] = 59;
+        memory.ram[registers::RTCHR as usize] = 23;
+        memory.ram[registers::RTCDAYL as usize] = 0xFF;
+        memory.ram[registers::RTCDAYH as usize] = 0xFF;
+        memory.update_rtc();
+        assert_eq!(memory.ram[registers::RTCDAYH as usize], 0);
+    }
 
     #[test]
     fn direct_bus_reads_advance_enabled_channel() {

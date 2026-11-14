@@ -32,8 +32,8 @@ pub const SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8: c_uint = 0x00000000;
 pub const SCE_DISPLAY_SETBUF_NEXTFRAME: c_uint = 1;
 pub const SCE_DISPLAY_PRIMARY: c_int = 0;
 
-pub const SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR: c_ushort = 0x0400_8000u32 as c_ushort;
-pub const SCE_GXM_TEXTURE_FILTER_LINEAR: c_uint = 3;
+pub const SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR: c_uint = 0x9800_0000;
+pub const SCE_GXM_TEXTURE_FILTER_LINEAR: c_uint = 1;
 pub const SCE_GXM_ADDRESS_SPACE_SIZE: usize = 0x1000000;
 
 /// 64-byte alignment demanded by sceGxmTextureInitLinear.
@@ -77,6 +77,66 @@ pub struct SceGxmTexture {
     pub control3: u32,
 }
 
+/// CPU rendering stays in cached memory. Vita scanout uses a separately owned
+/// CDRAM block (256 KiB allocation granularity), not an unaligned heap pointer.
+/// Call `scanout_ptr` only on the back buffer, after drawing; keep it alive and
+/// unchanged until another buffer has been displayed and vblank has elapsed.
+/// Black out the display before dropping the last displayed buffer.
+pub struct FrameBuffer {
+    pixels: Vec<u32>,
+    #[cfg(target_os = "vita")]
+    scanout: (SceUID, usize),
+}
+
+impl FrameBuffer {
+    pub fn new() -> Result<Self, &'static str> {
+        #[cfg(target_os = "vita")]
+        let scanout = {
+            const CDRAM_RW: c_uint = 0x0940_8060;
+            const GRANULARITY: usize = 256 * 1024;
+            let bytes = SCREEN_WIDTH * SCREEN_HEIGHT * std::mem::size_of::<u32>();
+            let size = (bytes + GRANULARITY - 1) & !(GRANULARITY - 1);
+            let (uid, base) = kernel_alloc_mem_block("bbkemu_scanout", CDRAM_RW, size as SceSize)
+                .ok_or("cannot allocate Vita scanout buffer")?;
+            (uid, base as usize)
+        };
+        Ok(Self {
+            pixels: vec![0; SCREEN_WIDTH * SCREEN_HEIGHT],
+            #[cfg(target_os = "vita")]
+            scanout,
+        })
+    }
+
+    /// Copy the completed cached frame to uncached CDRAM for display DMA.
+    pub fn scanout_ptr(&mut self) -> *mut c_void {
+        #[cfg(target_os = "vita")]
+        unsafe {
+            let dst = self.scanout.1 as *mut u32;
+            std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), dst, self.pixels.len());
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            dst.cast()
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            self.pixels.as_mut_ptr().cast()
+        }
+    }
+}
+
+impl std::ops::Deref for FrameBuffer {
+    type Target = [u32];
+    fn deref(&self) -> &Self::Target { &self.pixels }
+}
+
+impl std::ops::DerefMut for FrameBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.pixels }
+}
+
+#[cfg(target_os = "vita")]
+impl Drop for FrameBuffer {
+    fn drop(&mut self) { kernel_free_mem_block(self.scanout.0); }
+}
+
 // ---------------------------------------------------------------------------
 // Controls
 // ---------------------------------------------------------------------------
@@ -112,13 +172,19 @@ pub struct SceCtrlData {
     pub ly: u8,
     pub rx: u8,
     pub ry: u8,
-    pub reserved0: u8,
-    pub reserved1: u8,
-    pub lx2: u16,
-    pub ly2: u16,
-    pub rx2: u16,
-    pub ry2: u16,
-    pub reserved2: [u16; 4],
+    pub up: u8,
+    pub right: u8,
+    pub down: u8,
+    pub left: u8,
+    pub lt: u8,
+    pub rt: u8,
+    pub l1: u8,
+    pub r1: u8,
+    pub triangle: u8,
+    pub circle: u8,
+    pub cross: u8,
+    pub square: u8,
+    pub reserved: [u8; 4],
 }
 
 impl Default for SceCtrlData {
@@ -130,13 +196,19 @@ impl Default for SceCtrlData {
             ly: 128,
             rx: 128,
             ry: 128,
-            reserved0: 0,
-            reserved1: 0,
-            lx2: 0,
-            ly2: 0,
-            rx2: 0,
-            ry2: 0,
-            reserved2: [0; 4],
+            up: 0,
+            right: 0,
+            down: 0,
+            left: 0,
+            lt: 0,
+            rt: 0,
+            l1: 0,
+            r1: 0,
+            triangle: 0,
+            circle: 0,
+            cross: 0,
+            square: 0,
+            reserved: [0; 4],
         }
     }
 }
@@ -144,18 +216,21 @@ impl Default for SceCtrlData {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SceTouchData {
+    pub time_stamp: u64,
+    pub status: c_uint,
     pub report_num: c_uint,
-    pub report: [SceTouchReport; 6],
-    pub reserved: [u16; 2],
+    pub report: [SceTouchReport; 8],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SceTouchReport {
-    pub x: c_ushort,
-    pub y: c_ushort,
-    pub reserved: u8,
     pub id: u8,
+    pub force: u8,
+    pub x: i16,
+    pub y: i16,
+    pub reserved: [u8; 8],
+    pub info: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +241,8 @@ pub const SCE_AUDIO_SAMPLE_ALIGN: SceInt32 = 64;
 /// 0 dB gain on the hardware mixer, which takes 0..=32768 per channel.
 pub const SCE_AUDIO_MAX_VOLUME: c_int = 0x8000;
 pub const SCE_AUDIO_OUT_PORT_TYPE_BGM: c_int = 1;
-pub const SCE_AUDIO_OUT_MODE_MONO: c_int = 1;
+pub const SCE_AUDIO_OUT_MODE_MONO: c_int = 0;
+pub const SCE_AUDIO_OUT_MODE_STEREO: c_int = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -186,11 +262,10 @@ pub struct SceAudioOutOptParam {
 #[cfg(target_os = "vita")]
 extern "C" {
     fn sceDisplaySetFrameBuf(p_fb: *const SceDisplayFrameBuf, mode: c_int) -> c_int;
-    fn sceDisplayGetVblankWaitInterval() -> c_int;
     fn sceDisplayWaitVblankStart() -> c_int;
     fn sceCtrlSetSamplingMode(mode: c_int) -> c_int;
     fn sceCtrlPeekBufferPositive(port: c_int, data: *mut SceCtrlData, count: c_int) -> c_int;
-    fn sceTouchSetSamplingState(port: c_int, state: c_int) -> c_int;
+    fn sceTouchSetSamplingState(port: c_uint, state: c_int) -> c_int;
     fn sceTouchPeek(port: c_uint, data: *mut SceTouchData, count: c_uint) -> c_int;
     fn sceAudioOutOpenPort(
         port_type: c_int,
@@ -199,6 +274,7 @@ extern "C" {
         mode: c_int,
     ) -> SceUID;
     fn sceAudioOutOutput(port: SceUID, buffer: *const c_void) -> c_int;
+    fn sceAudioOutReleasePort(port: SceUID) -> c_int;
     fn sceAudioOutSetVolume(port: SceUID, vol_flag: c_int, vol: *const c_int) -> c_int;
     fn sceIoMkdir(path: *const u8, mode: u32) -> c_int;
     fn sceKernelGetProcessTimeWide() -> u64;
@@ -206,14 +282,14 @@ extern "C" {
     fn sceGxmTextureInitLinear(
         texture: *mut SceGxmTexture,
         memory_data: *const c_void,
-        tex_format: c_ushort,
+        tex_format: c_uint,
         width: c_uint,
         height: c_uint,
-        filter: c_uint,
+        mip_count: c_uint,
     ) -> c_int;
-    fn sceKernelAllocMemBlockWithHint(
+    fn sceKernelAllocMemBlock(
         name: *const u8,
-        alignment: c_int,
+        mem_type: c_uint,
         size: SceSize,
         opt: *mut c_void,
     ) -> SceUID;
@@ -226,9 +302,6 @@ mod host_stubs {
     use super::*;
 
     pub unsafe fn sceDisplaySetFrameBuf(_p_fb: *const SceDisplayFrameBuf, _mode: c_int) -> c_int {
-        unimplemented!("host build")
-    }
-    pub unsafe fn sceDisplayGetVblankWaitInterval() -> c_int {
         unimplemented!("host build")
     }
     pub unsafe fn sceDisplayWaitVblankStart() -> c_int {
@@ -244,7 +317,7 @@ mod host_stubs {
     ) -> c_int {
         unimplemented!("host build")
     }
-    pub unsafe fn sceTouchSetSamplingState(_port: c_int, _state: c_int) -> c_int {
+    pub unsafe fn sceTouchSetSamplingState(_port: c_uint, _state: c_int) -> c_int {
         unimplemented!("host build")
     }
     pub unsafe fn sceTouchPeek(
@@ -265,6 +338,9 @@ mod host_stubs {
     pub unsafe fn sceAudioOutOutput(_port: SceUID, _buffer: *const c_void) -> c_int {
         unimplemented!("host build")
     }
+    pub unsafe fn sceAudioOutReleasePort(_port: SceUID) -> c_int {
+        unimplemented!("host build")
+    }
     pub unsafe fn sceAudioOutSetVolume(_port: SceUID, _vol_flag: c_int, _vol: *const c_int) -> c_int {
         unimplemented!("host build")
     }
@@ -280,16 +356,16 @@ mod host_stubs {
     pub unsafe fn sceGxmTextureInitLinear(
         _texture: *mut SceGxmTexture,
         _memory_data: *const c_void,
-        _tex_format: c_ushort,
+        _tex_format: c_uint,
         _width: c_uint,
         _height: c_uint,
-        _filter: c_uint,
+        _mip_count: c_uint,
     ) -> c_int {
         unimplemented!("host build")
     }
-    pub unsafe fn sceKernelAllocMemBlockWithHint(
+    pub unsafe fn sceKernelAllocMemBlock(
         _name: *const u8,
-        _alignment: c_int,
+        _mem_type: c_uint,
         _size: SceSize,
         _opt: *mut c_void,
     ) -> SceUID {
@@ -341,8 +417,17 @@ pub fn display_set_frame_buf(fb: &SceDisplayFrameBuf) -> c_int {
     unsafe { sceDisplaySetFrameBuf(fb, SCE_DISPLAY_SETBUF_NEXTFRAME as c_int) }
 }
 
-pub fn display_vblank_wait_interval() -> c_int {
-    unsafe { sceDisplayGetVblankWaitInterval() }
+/// SDK documents a null framebuffer as black output. Wait before freeing
+/// scanout allocations that may still be in use by the display controller.
+pub fn display_blackout() -> c_int {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let result = sceDisplaySetFrameBuf(std::ptr::null(), SCE_DISPLAY_SETBUF_NEXTFRAME as c_int);
+        if result >= 0 { sceDisplayWaitVblankStart(); }
+        result
+    }
+    #[cfg(not(target_os = "vita"))]
+    { 0 }
 }
 
 pub fn display_wait_vblank_start() {
@@ -360,7 +445,7 @@ pub fn ctrl_peek_buffer_positive(data: &mut SceCtrlData) -> c_int {
 }
 
 pub fn touch_set_sampling_state(port: c_int, state: c_int) -> c_int {
-    unsafe { sceTouchSetSamplingState(port, state) }
+    unsafe { sceTouchSetSamplingState(port as c_uint, state) }
 }
 
 pub fn touch_get_touch_info(data: &mut SceTouchData, port: c_int) -> c_int {
@@ -376,8 +461,30 @@ pub fn audio_out_open_port(
     unsafe { sceAudioOutOpenPort(port_type, sample_num, freq, mode) }
 }
 
-pub fn audio_out_output(port: SceUID, buffer: *const c_void) -> c_int {
-    unsafe { sceAudioOutOutput(port, buffer) }
+/// The caller must supply enough signed 16-bit samples for the configured port.
+/// The buffer must remain valid until the blocking output call returns.
+pub unsafe fn audio_out_output(port: SceUID, buffer: *const c_void) -> c_int {
+    sceAudioOutOutput(port, buffer)
+}
+
+pub fn audio_out_release_port(port: SceUID) -> c_int {
+    unsafe { sceAudioOutReleasePort(port) }
+}
+
+/// SDK audio output is signed PCM16, not IEEE float. NaNs become silence.
+pub fn pcm_f32_to_i16(sample: f32) -> i16 {
+    if sample.is_nan() {
+        0
+    } else {
+        (sample.clamp(-1.0, 1.0) * 32768.0) as i16
+    }
+}
+
+pub fn convert_stereo_to_pcm16(samples: &[f32], out: &mut [i16]) {
+    assert_eq!(samples.len(), out.len());
+    for (sample, pcm) in samples.iter().zip(out) {
+        *pcm = pcm_f32_to_i16(*sample);
+    }
 }
 
 /// Sets left/right gain in 0..=32768 units. The SDK takes an `int[2]`; passing
@@ -395,22 +502,22 @@ pub fn io_mkdir(path: &str) -> c_int {
 pub fn gxm_texture_init_linear(
     texture: &mut SceGxmTexture,
     memory_data: *const c_void,
-    tex_format: c_ushort,
+    tex_format: c_uint,
     width: c_uint,
     height: c_uint,
-    filter: c_uint,
+    mip_count: c_uint,
 ) -> c_int {
-    unsafe { sceGxmTextureInitLinear(texture, memory_data, tex_format, width, height, filter) }
+    unsafe { sceGxmTextureInitLinear(texture, memory_data, tex_format, width, height, mip_count) }
 }
 
-pub fn kernel_alloc_mem_block_with_hint(
+pub fn kernel_alloc_mem_block(
     name: &str,
-    alignment: c_int,
+    mem_type: c_uint,
     size: SceSize,
 ) -> Option<(SceUID, *mut c_void)> {
     let c_name = std::ffi::CString::new(name).ok()?;
     unsafe {
-        let block = sceKernelAllocMemBlockWithHint(c_name.as_ptr() as *const u8, alignment, size, std::ptr::null_mut());
+        let block = sceKernelAllocMemBlock(c_name.as_ptr() as *const u8, mem_type, size, std::ptr::null_mut());
         if block < 0 {
             return None;
         }
@@ -438,71 +545,165 @@ pub fn ensure_data_dir() {
 pub const DATA_DIR: &str = "ux0:/data/bbkemu";
 
 // ---------------------------------------------------------------------------
-// Lock-free SPSC audio ring shared between the emulator thread and the
-// sceAudioOut pump thread. Single producer (emulator) / single consumer
-// (audio thread), plain atomics with Acquire/Release ordering. The sample
-// slots live in an UnsafeCell guarded by the ring indices protocol.
+// Bounded stereo ring shared between emulator and audio pump. The mutex
+// protects the sample slots as well as the indices: the former UnsafeCell
+// implementation created overlapping whole-buffer &mut / & references even
+// under SPSC use, and safe callers could start multiple producers/consumers.
+// The hardware's blocking sceAudioOutOutput call must stay OUTSIDE this lock.
 // ---------------------------------------------------------------------------
 
 pub struct AudioRing {
-    buf: std::cell::UnsafeCell<Box<[f32]>>,
-    mask: usize,
-    write_pos: std::sync::atomic::AtomicUsize,
-    read_pos: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<AudioRingState>,
 }
 
-unsafe impl Sync for AudioRing {}
+struct AudioRingState {
+    buf: Box<[[f32; 2]]>,
+    mask: usize,
+    write_pos: usize,
+    read_pos: usize,
+}
 
 impl AudioRing {
-    /// `frames_power_of_two` = ring capacity in *stereo frame pairs*.
+    /// `frames_power_of_two` counts stereo pairs; one slot marks empty/full.
     pub fn new(frames_power_of_two: usize) -> Self {
-        let cap = frames_power_of_two.next_power_of_two();
+        let cap = frames_power_of_two.max(2).next_power_of_two();
         Self {
-            buf: std::cell::UnsafeCell::new(vec![0.0f32; cap * 2].into_boxed_slice()),
-            mask: cap - 1,
-            write_pos: std::sync::atomic::AtomicUsize::new(0),
-            read_pos: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::new(AudioRingState {
+                buf: vec![[0.0; 2]; cap].into_boxed_slice(),
+                mask: cap - 1,
+                write_pos: 0,
+                read_pos: 0,
+            }),
         }
     }
 
     pub fn push_stereo(&self, samples: &[f32]) {
-        use std::sync::atomic::Ordering;
-        let mut w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
-        let buf = unsafe { &mut *self.buf.get() };
-        let mut i = 0;
-        while i + 2 <= samples.len() {
-            let next_w = (w + 1) & self.mask;
-            if next_w == r {
-                break; // ring full: drop oldest-side remainder (rare, 344 Hz pump)
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        for pair in samples.chunks_exact(2) {
+            let w = state.write_pos;
+            let next_w = (w + 1) & state.mask;
+            if next_w == state.read_pos {
+                break; // full: drop the newest remainder, preserving queued pairs
             }
-            buf[w * 2] = samples[i];
-            buf[w * 2 + 1] = samples[i + 1];
-            w = next_w;
-            i += 2;
+            state.buf[w] = [pair[0], pair[1]];
+            state.write_pos = next_w;
         }
-        self.write_pos.store(w, Ordering::Release);
     }
 
     pub fn pop_stereo_into(&self, out: &mut [f32]) {
-        use std::sync::atomic::Ordering;
-        let r = self.read_pos.load(Ordering::Relaxed);
-        let w = self.write_pos.load(Ordering::Acquire);
-        let buf = unsafe { &*self.buf.get() };
-        let mut i = 0;
-        let mut pos = r;
-        while i + 2 <= out.len() {
-            if pos == w {
-                break; // underrun: leave remaining samples at zero
+        out.fill(0.0);
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        for pair in out.chunks_exact_mut(2) {
+            if state.read_pos == state.write_pos {
+                break;
             }
-            out[i] = buf[pos * 2];
-            out[i + 1] = buf[pos * 2 + 1];
-            pos = (pos + 1) & self.mask;
-            i += 2;
+            pair.copy_from_slice(&state.buf[state.read_pos]);
+            state.read_pos = (state.read_pos + 1) & state.mask;
         }
-        for sample in out[i..].iter_mut() {
-            *sample = 0.0;
+    }
+
+    /// Drop queued sound when entering a menu or switching games.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.read_pos = state.write_pos;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn ffi_layouts_match_vitasdk() {
+        // Also compiled against the real SDK in vita/abi_check.c.
+        assert_eq!(size_of::<SceCtrlData>(), 32);
+        assert_eq!(offset_of!(SceCtrlData, buttons), 8);
+        assert_eq!(offset_of!(SceCtrlData, lx), 12);
+        assert_eq!(offset_of!(SceCtrlData, reserved), 28);
+        assert_eq!(size_of::<SceTouchReport>(), 16);
+        assert_eq!(offset_of!(SceTouchReport, x), 2);
+        assert_eq!(offset_of!(SceTouchReport, info), 14);
+        assert_eq!(size_of::<SceTouchData>(), 144);
+        assert_eq!(offset_of!(SceTouchData, report_num), 12);
+        assert_eq!(offset_of!(SceTouchData, report), 16);
+        assert_eq!(size_of::<SceGxmTexture>(), 16);
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(size_of::<SceDisplayFrameBuf>(), 24);
+            assert_eq!(offset_of!(SceDisplayFrameBuf, p_base), 4);
+            assert_eq!(offset_of!(SceDisplayFrameBuf, pitch), 8);
         }
-        self.read_pos.store(pos, Ordering::Release);
+    }
+
+    #[test]
+    fn pcm16_conversion_clips_and_handles_nonfinite() {
+        let input = [f32::NEG_INFINITY, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0,
+                     f32::INFINITY, f32::NAN];
+        let mut pcm = [0i16; 10];
+        convert_stereo_to_pcm16(&input, &mut pcm);
+        assert_eq!(pcm, [i16::MIN, i16::MIN, i16::MIN, -16384, 0, 16384,
+                         i16::MAX, i16::MAX, i16::MAX, 0]);
+    }
+
+    #[test]
+    fn ring_preserves_pairs_on_full_wrap_and_underrun() {
+        let ring = AudioRing::new(4); // three usable stereo frames
+        ring.push_stereo(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let mut out = [99.0; 4];
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+        ring.push_stereo(&[9.0, 10.0, 11.0, 12.0]);
+        let mut out = [99.0; 9];
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [5.0, 6.0, 9.0, 10.0, 11.0, 12.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn ring_clear_and_odd_input_do_not_replay_samples() {
+        let ring = AudioRing::new(0);
+        ring.push_stereo(&[1.0, 2.0, 3.0]);
+        let mut out = [99.0; 3];
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [1.0, 2.0, 0.0]);
+        ring.push_stereo(&[4.0, 5.0]);
+        ring.clear();
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [0.0; 3]);
+    }
+
+    #[test]
+    fn ring_safe_api_supports_multiple_threads() {
+        let ring = std::sync::Arc::new(AudioRing::new(128));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let ring = ring.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 { ring.push_stereo(&[1.0, -1.0]); }
+                });
+            }
+            for _ in 0..2 {
+                let ring = ring.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        let mut out = [0.0; 32];
+                        ring.pop_stereo_into(&mut out);
+                        for pair in out.chunks_exact(2) {
+                            assert!(pair == [1.0, -1.0] || pair == [0.0, 0.0]);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn host_framebuffer_exposes_full_native_surface() {
+        let mut frame = FrameBuffer::new().unwrap();
+        assert_eq!(frame.len(), SCREEN_WIDTH * SCREEN_HEIGHT);
+        assert!(frame.iter().all(|pixel| *pixel == 0));
+        frame[0] = 0xff12_3456;
+        let ptr = frame.scanout_ptr().cast::<u32>();
+        assert_eq!(unsafe { *ptr }, 0xff12_3456);
     }
 }

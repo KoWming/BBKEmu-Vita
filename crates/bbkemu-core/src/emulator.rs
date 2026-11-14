@@ -1,6 +1,6 @@
 //! Main emulator orchestrator
 
-use anyhow::Result;
+use anyhow::{bail, ensure, Result};
 
 use crate::audio::Audio;
 use crate::cheat::CheatEngine;
@@ -12,6 +12,10 @@ use crate::lcd::{Lcd, LcdOrientation, LcdTheme};
 use crate::memory::Memory;
 use crate::model::{BbkModel, MODEL_4980};
 use crate::save::SaveState;
+
+#[cfg(test)]
+#[path = "graphics_state_tests.rs"]
+mod graphics_state_tests;
 
 /// Main emulator struct
 pub struct Emulator {
@@ -52,17 +56,7 @@ pub struct Emulator {
     /// checks (HLE far return, BRK = game exit). Breakpoint debugging
     /// tools can turn this off to restore the fully instrumented path.
     fast_step: bool,
-    /// Instruction counter between interrupt polls on the fast path.
-    interrupt_poll_counter: u8,
 }
-
-/// Poll hardware interrupts once every N instructions on the fast path.
-///
-/// The BBK OS services timer work in 400-cycle quanta and keyboard
-/// interrupts only need sub-frame latency, so a 64-instruction polling
-/// interval (~64-450 CPU cycles) is far below anything observable while
-/// removing the four register reads from nearly every instruction.
-const INTERRUPT_POLL_INTERVAL: u8 = 64;
 
 struct HleFarCall {
     return_pc: u16,
@@ -95,7 +89,6 @@ impl Emulator {
             timer_cycle_remainder: 0,
             hle_far_calls: Vec::new(),
             fast_step: true,
-            interrupt_poll_counter: 0,
         }
     }
 
@@ -121,10 +114,22 @@ impl Emulator {
             gam.entry_point
         );
 
-        // Initialize memory and run OS init
+        ensure!(self.cpu.memory().rom_e.is_some(), "OS ROM E.BIN is required; HLE boot is not implemented");
+        // A new game must not inherit RAM, bank selectors, CPU flags or timers.
+        // Keep the SRAM window so frontends can restore it before OS startup.
+        self.running = false;
+        self.frame_count = 0;
+        self.timer_cycle_remainder = 0;
+        self.hle_far_calls.clear();
+        let repeat_interval = self.input.min_repeat_interval();
+        self.input = Input::new();
+        self.input.set_min_repeat_interval(repeat_interval);
+        self.cpu.memory_mut().reset_game();
         self.cpu.memory_mut().init();
+        self.cpu.inner.registers = mos6502::registers::Registers::new();
+        self.cpu.inner.cycles = 0;
         self.cpu.reset();
-        self.run_os_init();
+        self.run_os_init()?;
 
         // Load game into flash at 0x20D000
         let flash_offset = 0xD000;
@@ -247,7 +252,7 @@ impl Emulator {
 
     /// Run OS initialization sequence
     /// This runs the OS code at 0x350 until _MTCT register becomes 0xFE
-    pub fn run_os_init(&mut self) {
+    pub fn run_os_init(&mut self) -> Result<()> {
         log::info!("Running OS initialization...");
 
         // Set PC to OS entry point
@@ -257,17 +262,18 @@ impl Emulator {
         let mut max_cycles = 10_000_000; // Safety limit
         while max_cycles > 0 {
             let cycles = self.cpu.step();
+            ensure!(cycles != 0, "OS initialization encountered an unsupported instruction");
             max_cycles -= cycles as i64;
 
             // Check if OS init is complete
             let mtct = self.cpu.memory().ram[0x22B]; // _MTCT register
             if mtct == 0xFE {
                 log::info!("OS initialization complete");
-                return;
+                return Ok(());
             }
         }
 
-        log::warn!("OS initialization timed out");
+        bail!("OS initialization timed out");
     }
 
     /// Run one frame (~16.67ms at 60fps)
@@ -290,6 +296,11 @@ impl Emulator {
         while cycles_run < cycles_per_frame && self.running {
             let halted = self.cpu.memory().ram[0x200] & 0x08 != 0;
             let cycles = if halted { 400 } else { self.step() };
+            if cycles == 0 {
+                log::error!("CPU made no progress at 0x{:04X}; stopping", self.cpu.pc());
+                self.running = false;
+                break;
+            }
             cycles_run += cycles;
             self.timer_cycle_remainder += cycles;
             let ticks = self.timer_cycle_remainder / timer_step;
@@ -309,6 +320,7 @@ impl Emulator {
 
     /// Execute a single CPU step
     fn step(&mut self) -> u32 {
+        crate::graphics_compat::prepare(&mut self.cpu);
         let pc = self.cpu.pc();
 
         if pc == HLE_FAR_RETURN {
@@ -343,18 +355,10 @@ impl Emulator {
         }
 
         if self.fast_step {
-            // Fast path: no debugger probes, no syscall logging, and
-            // interrupt polling spread over INTERRUPT_POLL_INTERVAL
-            // instructions (see the constant's doc comment).
-            self.interrupt_poll_counter = self.interrupt_poll_counter.wrapping_add(1);
-            let poll = self.interrupt_poll_counter >= INTERRUPT_POLL_INTERVAL;
-            if poll {
-                self.interrupt_poll_counter = 0;
-            }
-            let cycles = self.cpu.step();
-            if poll {
-                self.handle_interrupts();
-            }
+            // IRQ checks are semantics, not debug instrumentation. Sparse polls can
+            // alias a CLI/SEI loop forever and silently lose enabled interrupts.
+            let cycles = self.step_cpu();
+            self.handle_interrupts();
             cycles
         } else {
             // Instrumented legacy path: breakpoint + syscall logging and
@@ -366,7 +370,7 @@ impl Emulator {
 
             // Check for JSR instruction - potential syscall
             if opcode == 0x20 {
-                let target = self.cpu.memory().read16(pc + 1);
+                let target = self.cpu.memory().read16(pc.wrapping_add(1));
                 if target >= 0xD000 {
                     log::info!(
                         "OS call caller=0x{pc:04X} target=0x{target:04X} A={:02X} X={:02X} Y={:02X}",
@@ -380,13 +384,21 @@ impl Emulator {
             }
 
             // Execute the instruction normally
-            let cycles = self.cpu.step();
+            let cycles = self.step_cpu();
 
             // Handle interrupts
             self.handle_interrupts();
 
             cycles
         }
+    }
+
+    fn step_cpu(&mut self) -> u32 {
+        crate::graphics_compat::enable_source_read(&mut self.cpu);
+        let cycles = self.cpu.step();
+        // Never let the transient firmware view leak into IRQ entry, debug or UI.
+        self.cpu.memory_mut().picture_read_enabled = false;
+        cycles
     }
 
     /// Toggle the fast execution path (default: enabled).
@@ -403,17 +415,13 @@ impl Emulator {
     }
 
     fn handle_interrupts(&mut self) {
+        if self.cpu.status() & 0x04 != 0 {
+            return;
+        }
         let isr = self.cpu.memory().ram[0x04]; // ISR register
         let ier = self.cpu.memory().ram[0x23A]; // IER register
         let tisr = self.cpu.memory().ram[0x05]; // TISR register
         let tier = self.cpu.memory().ram[0x23B]; // TIER register
-        let status = self.cpu.status();
-
-        // Check if interrupts are disabled
-        if status & 0x04 != 0 {
-            return;
-        }
-
         // 1. Keyboard interrupt (PI) — highest priority
         if (isr & 0x80) != 0 && (ier & 0x80) != 0 {
             self.cpu.memory_mut().ram[0x04] &= 0x7F; // Clear PI flag
@@ -486,8 +494,9 @@ impl Emulator {
         // Write to stack
         self.cpu.memory_mut().ram[0x100 | sp as usize] = (pc >> 8) as u8;
         self.cpu.memory_mut().ram[0x100 | sp.wrapping_sub(1) as usize] = (pc & 0xFF) as u8;
-        self.cpu.memory_mut().ram[0x100 | sp.wrapping_sub(2) as usize] = status;
+        self.cpu.memory_mut().ram[0x100 | sp.wrapping_sub(2) as usize] = (status & !0x10) | 0x20;
         self.cpu.set_sp(sp.wrapping_sub(3));
+        self.cpu.set_status(status | 0x04);
 
         // Each vector slot contains an executable ROM jump stub.
         self.cpu.set_pc(0x0300 + (vector_idx as u16) * 4);
@@ -554,7 +563,7 @@ impl Emulator {
 
     /// Set CPU clock rate multiplier
     pub fn set_cpu_rate(&mut self, rate: f32) {
-        self.cpu_rate = rate.clamp(0.25, 8.0);
+        if rate.is_finite() { self.cpu_rate = rate.clamp(0.25, 8.0); }
     }
 
     /// Get CPU clock rate multiplier
@@ -564,7 +573,10 @@ impl Emulator {
 
     /// Set timer clock rate multiplier
     pub fn set_timer_rate(&mut self, rate: f32) {
-        self.timer_rate = rate.clamp(0.25, 8.0);
+        if rate.is_finite() {
+            self.timer_rate = rate.clamp(0.25, 8.0);
+            self.timer_cycle_remainder %= (400.0 / self.timer_rate) as u32;
+        }
     }
 
     /// Get timer clock rate multiplier
@@ -700,8 +712,9 @@ impl Emulator {
     /// Create a save state
     pub fn save_state(&self) -> SaveState {
         SaveState {
+            version: crate::save::SAVE_STATE_VERSION,
             ram: self.cpu.memory().ram.to_vec(),
-            flash: self.cpu.memory().flash[..0x14000].to_vec(),
+            flash: self.cpu.memory().flash.clone(),
             cpu: crate::save::CpuState {
                 pc: self.cpu.pc(),
                 sp: self.cpu.sp(),
@@ -718,19 +731,60 @@ impl Emulator {
             bank_sys_d: self.model.bank_sys_d,
             flash_cmd: self.cpu.memory().flash_cmd(),
             flash_cycles: self.cpu.memory().flash_cycles(),
+            runtime: crate::save::RuntimeState {
+                running: self.running,
+                frame_count: self.frame_count,
+                timer_cycle_remainder: self.timer_cycle_remainder,
+                timer_counters: self.cpu.memory().timer_counters(),
+                cpu_rate: self.cpu_rate,
+                timer_rate: self.timer_rate,
+                fast_step: self.fast_step,
+                far_calls: self.hle_far_calls.iter().map(|c| crate::save::FarCallState {
+                    return_pc: c.return_pc, banks: c.banks,
+                }).collect(),
+                input: self.input.clone(),
+                picture_read: self.cpu.memory().picture_read,
+            },
         }
     }
 
     /// Load a save state
     pub fn load_save_state(&mut self, state: &SaveState) -> Result<()> {
+        state.validate()?;
+        ensure!(state.bank_sys_d == self.model.bank_sys_d, "save state model mismatch");
+        if let Some(view) = state.runtime.picture_read {
+            ensure!(crate::graphics_compat::call_gate_matches(self.cpu.memory(), state.bank_switch.banks[13]),
+                "save state picture dispatcher mismatch");
+            ensure!(view.rom_entry == 0 || crate::graphics_compat::picture_function_matches(self.cpu.memory(), view.rom_entry),
+                "save state picture firmware mismatch");
+        }
+        // No fallible operation remains after validation: rejected saves are atomic.
         self.cpu.memory_mut().ram.copy_from_slice(&state.ram);
-        let len = state.flash.len().min(self.cpu.memory().flash.len());
-        self.cpu.memory_mut().flash[..len].copy_from_slice(&state.flash[..len]);
+        self.cpu.memory_mut().flash.copy_from_slice(&state.flash);
+        self.cpu.reset(); // clear hidden CPU reset/wait bookkeeping
         self.cpu.set_pc(state.cpu.pc);
         self.cpu.set_sp(state.cpu.sp);
-        self.cpu
-            .memory_mut()
-            .set_flash_state(state.flash_cmd, state.flash_cycles);
+        self.cpu.set_a(state.cpu.a);
+        self.cpu.inner.registers.index_x = state.cpu.x;
+        self.cpu.inner.registers.index_y = state.cpu.y;
+        self.cpu.set_status(state.cpu.status);
+        self.cpu.inner.cycles = state.cpu.cycles;
+        self.cpu.memory_mut().bank_switch.banks.copy_from_slice(&state.bank_switch.banks);
+        self.cpu.memory_mut().bank_switch.set_selected(state.bank_switch.selected);
+        self.cpu.memory_mut().set_flash_state(state.flash_cmd, state.flash_cycles);
+        self.cpu.memory_mut().set_timer_counters(state.runtime.timer_counters);
+        self.cpu.memory_mut().picture_read = state.runtime.picture_read;
+        self.cpu.memory_mut().picture_read_enabled = false;
+        self.running = state.runtime.running;
+        self.frame_count = state.runtime.frame_count;
+        self.timer_cycle_remainder = state.runtime.timer_cycle_remainder;
+        self.cpu_rate = state.runtime.cpu_rate;
+        self.timer_rate = state.runtime.timer_rate;
+        self.fast_step = state.runtime.fast_step;
+        self.hle_far_calls = state.runtime.far_calls.iter().map(|c| HleFarCall {
+            return_pc: c.return_pc, banks: c.banks,
+        }).collect();
+        self.input = state.runtime.input.clone();
         Ok(())
     }
 
@@ -782,6 +836,7 @@ mod fast_step_tests {
             emu.set_fast_step(fast);
             emu.cpu.memory_mut().ram[0x400] = 0x00; // BRK at PC
             emu.cpu.set_pc(0x0400);
+            emu.start();
             let mut guard = 0;
             while emu.is_running() && guard < 100 {
                 emu.step();
@@ -809,6 +864,39 @@ mod fast_step_tests {
             assert_eq!(emu.cpu.pc(), 0x0350, "fast_step={} restores entry PC", fast);
             assert_eq!(cycles, 1, "fast_step={} HLE return costs 1 cycle", fast);
         }
+    }
+
+    #[test]
+    fn irq_entry_masks_interrupts_until_handler_restores_status() {
+        let mut emu = Emulator::new_default();
+        emu.cpu.set_pc(0x5500);
+        emu.cpu.set_sp(0xFF);
+        emu.cpu.set_status(0x30);
+        emu.cpu.memory_mut().ram[0x04] = 1;
+        emu.cpu.memory_mut().ram[0x23A] = 1;
+        emu.handle_interrupts();
+        assert_eq!(emu.cpu.pc(), 0x034C);
+        assert_ne!(emu.cpu.status() & 4, 0);
+        assert_eq!(emu.cpu.memory().ram[0x1FD] & 0x10, 0, "IRQ stacks B clear");
+        emu.handle_interrupts();
+        assert_eq!(emu.cpu.sp(), 0xFC, "pending IRQ must not recursively enter");
+    }
+
+    #[test]
+    fn fast_interrupt_polling_cannot_alias_cli_sei_loop() {
+        let mut emu = Emulator::new_default();
+        // 64 instructions: CLI, 62 NOPs, SEI. Old polling always lands masked.
+        emu.cpu.memory_mut().ram[0x400] = 0x58;
+        emu.cpu.memory_mut().ram[0x401..0x43F].fill(0xEA);
+        emu.cpu.memory_mut().ram[0x43F] = 0x78;
+        emu.cpu.memory_mut().ram[0x23A] = 0x80;
+        emu.cpu.memory_mut().ram[0x04] = 0x80;
+        emu.cpu.set_status(0x24);
+        for _ in 0..4 {
+            emu.cpu.set_pc(0x400);
+            for _ in 0..64 { emu.step(); }
+        }
+        assert_eq!(emu.cpu.memory().ram[0x04] & 0x80, 0);
     }
 
     /// Key press must raise IRQ line (ISR bit7) and KEYCODE in both modes.

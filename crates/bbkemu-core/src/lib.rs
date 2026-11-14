@@ -10,6 +10,7 @@ pub mod emulator;
 pub mod firmware;
 pub mod font_data;
 pub mod gam;
+mod graphics_compat;
 pub mod input;
 pub mod lcd;
 pub mod memory;
