@@ -452,9 +452,12 @@ impl Ui {
         hint: &str,
     ) {
         let sk = self.skin;
-        // Ground, rail, and the two strips.
+        // Ground, rail, and the two strips. The rail is painted with the
+        // panel colour (v0.49: it used panel_backdrop, the near-black mat
+        // behind the in-game LCD, which read as a pure-black bar; the user
+        // asked for a lifted sidebar instead).
         fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, sk.menu_bg);
-        fill_rect(fb, 0, 0, RAIL_W, SCREEN_HEIGHT as i32, sk.panel_backdrop);
+        fill_rect(fb, 0, 0, RAIL_W, SCREEN_HEIGHT as i32, sk.panel_bg);
         fill_rect(fb, RAIL_W, 0, SCREEN_WIDTH as i32 - RAIL_W, TOP_H, sk.bar_bg);
         fill_rect(
             fb,
@@ -517,7 +520,7 @@ impl Ui {
                 fill_round(fb, cx, cy, CELL, CELL, [CELL_R; 4], sk.menu_sel);
             }
             let ink = if on { sk.text_main } else { sk.text_dim };
-            let cut = if on { sk.menu_sel } else { sk.panel_backdrop };
+            let cut = if on { sk.menu_sel } else { sk.panel_bg };
             draw_icon(fb, idx, RAIL_W / 2 - 12, cy + (CELL - 24) / 2, ink, cut);
         }
     }
