@@ -24,6 +24,7 @@ fn app(root: &Path) -> AppState {
         prev_select: false, prev_start: false, quit_hold_since: None,
         running_game: true, frames: 0, probe: ProbeCache::default(), save_dir: root.to_owned(),
         held_key: None, input_blocked: 0, next_key_repeat_us: 0,
+        prev_touch_down: false, menu_primary: String::new(),
     }
 }
 

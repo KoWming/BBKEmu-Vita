@@ -202,8 +202,10 @@ const DOT_R: i32 = 4;
 /// Scrollbar groove between the list and the detail divider.
 const SCROLL_W: i32 = 4;
 /// Bottom action pills: fully rounded, solid for the primary action.
-const PILL_H: i32 = 34;
-const PILL_R: i32 = 17;
+/// 26 px inside the 36 px strip leaves a visible margin above and below;
+/// the 34 px pill used to fill the footer top-to-bottom.
+const PILL_H: i32 = 26;
+const PILL_R: i32 = 13;
 const PILL_PAD: i32 = 18;
 /// Settings field grid: two columns of label-over-value cells.
 const FIELD_H: i32 = 50;
@@ -217,6 +219,34 @@ const TOAST_R: i32 = 8;
 /// Rows the list viewport can show at once.
 pub fn list_rows() -> usize {
     (((CONTENT_BOTTOM - CONTENT_TOP) / ROW_H).max(1)) as usize
+}
+
+/// Which of the two bottom-strip pills a touch hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pill {
+    /// The solid primary action (launch / enter directory).
+    Primary,
+    /// The outlined secondary action (settings).
+    Settings,
+}
+
+/// Geometry of the bottom-strip pills, shared by `draw_buttons` and the
+/// touch hit tests: (top y, primary rect if any, (secondary x, width)).
+fn pill_rects(primary: &str) -> (i32, Option<(i32, i32)>, (i32, i32)) {
+    let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+    let mut right = SCREEN_WIDTH as i32 - PAD - 2;
+    let secondary = format!("\u{25B3} {}", text::BTN_SETTINGS);
+    let sw = text_width(&secondary, 2) + 2 * PILL_PAD;
+    let sx = (right - sw).max(RAIL_W + 2);
+    right = sx - 10;
+    let primary_rect = if primary.is_empty() {
+        None
+    } else {
+        let label = format!("\u{00D7} {}", primary);
+        let pw = text_width(&label, 2) + 2 * PILL_PAD;
+        Some(((right - pw).max(RAIL_W + 2), pw))
+    };
+    (by, primary_rect, (sx, sw))
 }
 
 /// First painted row and how many rows are painted, for a list of `len` rows
@@ -610,23 +640,145 @@ impl Ui {
     /// outlined so the two read apart without any rim decoration.
     fn draw_buttons(&self, fb: &mut [u32], info: &InfoPanel) {
         let sk = self.skin;
-        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
-        let mut right = SCREEN_WIDTH as i32 - PAD - 2;
+        let (by, primary_rect, (sx, sw)) = pill_rects(&info.primary);
 
         let secondary = format!("\u{25B3} {}", text::BTN_SETTINGS);
-        let sw = text_width(&secondary, 2) + 2 * PILL_PAD;
-        let sx = (right - sw).max(RAIL_W + 2);
         round_frame(fb, sx, by, sw, PILL_H, PILL_R, sk.line, sk.panel_head);
         self.center_label(fb, sx, by, sw, PILL_H, &secondary, sk.text_main);
-        right = sx - 10;
 
-        if !info.primary.is_empty() {
+        if let Some((px, pw)) = primary_rect {
             let primary = format!("\u{00D7} {}", info.primary);
-            let pw = text_width(&primary, 2) + 2 * PILL_PAD;
-            let px = (right - pw).max(RAIL_W + 2);
             fill_round(fb, px, by, pw, PILL_H, [PILL_R; 4], sk.primary);
             self.center_label(fb, px, by, pw, PILL_H, &primary, sk.text_main);
         }
+    }
+
+    // -- touch hit tests --------------------------------------------------
+    //
+    // Every helper mirrors the geometry the draw functions above use, so a
+    // tap lands exactly where the eye sees the target. The frame loop calls
+    // these when the menu is open; nothing here reads app state.
+
+    /// Rail cell under a point (0 games, 1 saves, 2 settings, 3 keyboard).
+    pub fn rail_cell_at(x: i32, y: i32) -> Option<usize> {
+        if x >= RAIL_W {
+            return None;
+        }
+        for idx in 0..4usize {
+            let cy = CELL_TOP + idx as i32 * (CELL + CELL_GAP);
+            if (cy..cy + CELL).contains(&y) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Offset into the painted list window for a point; the caller adds the
+    /// window's first index. Outside the list column returns None.
+    pub fn list_row_at(x: i32, y: i32) -> Option<usize> {
+        let lx = RAIL_W + 18;
+        let list_right = SCREEN_WIDTH as i32 - DETAIL_W - 8;
+        let row_w = list_right - lx - SCROLL_W - 10;
+        if !(lx..lx + row_w).contains(&x) || y < CONTENT_TOP {
+            return None;
+        }
+        let rel = (y - CONTENT_TOP) / ROW_H;
+        if (rel as usize) < list_rows() {
+            Some(rel as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Field index of the settings grid under a point, given the row count.
+    pub fn grid_field_at(x: i32, y: i32, rows: usize) -> Option<usize> {
+        let gx = RAIL_W + 18;
+        let right = SCREEN_WIDTH as i32 - PAD - 10;
+        let col_w = (right - gx - FIELD_GAP) / 2;
+        let top = CONTENT_TOP + 2;
+        if y < top {
+            return None;
+        }
+        let line = (y - top) / FIELD_H;
+        let col = if (gx - 8..gx + col_w + 8).contains(&x) {
+            0
+        } else if (gx + col_w + FIELD_GAP - 8..gx + 2 * col_w + FIELD_GAP + 8).contains(&x) {
+            1
+        } else {
+            return None;
+        };
+        let fy = top + line * FIELD_H;
+        if fy + FIELD_H > CONTENT_BOTTOM {
+            return None;
+        }
+        let idx = (line * 2 + col) as usize;
+        if idx < rows {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Option-chip index on the bottom strip for a point, mirroring
+    /// `draw_optstrip`'s left-to-right layout.
+    pub fn optstrip_chip_at(x: i32, y: i32, caption: &str, row: &SettingRow) -> Option<usize> {
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        if !(by..by + PILL_H).contains(&y) {
+            return None;
+        }
+        let mut cx = RAIL_W + 18 + text_width(caption, 2) + 18;
+        let limit = SCREEN_WIDTH as i32 - PAD - 10;
+        for idx in 0..row.options.len() {
+            let w = chip_width(&row.options[idx]);
+            if cx + w > limit {
+                break;
+            }
+            if (cx..cx + w).contains(&x) {
+                return Some(idx);
+            }
+            cx += w + 8;
+        }
+        None
+    }
+
+    /// Which bottom-strip pill (if any) is under a point.
+    pub fn pill_at(x: i32, y: i32, primary: &str) -> Option<Pill> {
+        let (by, primary_rect, (sx, sw)) = pill_rects(primary);
+        if !(by..by + PILL_H).contains(&y) {
+            return None;
+        }
+        if let Some((px, pw)) = primary_rect {
+            if (px..px + pw).contains(&x) {
+                return Some(Pill::Primary);
+            }
+        }
+        if (sx..sx + sw).contains(&x) {
+            Some(Pill::Settings)
+        } else {
+            None
+        }
+    }
+
+    /// True when a point lands on the save page's action pill for `cta`.
+    pub fn row_action_at(x: i32, y: i32, cta: &str) -> bool {
+        if cta.is_empty() {
+            return false;
+        }
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        let label = format!("\u{00D7} {}", cta);
+        let w = text_width(&label, 2) + 2 * PILL_PAD;
+        let ax = SCREEN_WIDTH as i32 - PAD - w;
+        (ax..ax + w).contains(&x) && (by..by + PILL_H).contains(&y)
+    }
+
+    /// True when a point lands on the toggle drawn for grid field `idx`.
+    pub fn grid_toggle_at(x: i32, y: i32, idx: usize) -> bool {
+        let gx = RAIL_W + 18;
+        let right = SCREEN_WIDTH as i32 - PAD - 10;
+        let col_w = (right - gx - FIELD_GAP) / 2;
+        let fx = gx + (idx % 2) as i32 * (col_w + FIELD_GAP);
+        let fy = CONTENT_TOP + 2 + (idx / 2) as i32 * FIELD_H;
+        (fx..fx + TOGGLE_W).contains(&x) && (fy + 18..fy + 18 + TOGGLE_H).contains(&y)
     }
 
     /// Flat solid pill: one fill, no rim, no top rule, so the label is the
@@ -722,7 +874,9 @@ impl Ui {
                 break;
             }
             if idx == selected {
-                fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 4, [ROW_R; 4], sk.menu_sel);
+                // Capsule ends above the hairline so the rule stays visible
+                // on the selected row too, matching the other column.
+                fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 8, [ROW_R; 4], sk.menu_sel);
             }
             draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), sk.text_dim, 2);
             let toggle = row.options.len() == 2
@@ -730,11 +884,11 @@ impl Ui {
                 && row.current.is_some();
             if toggle {
                 let on = row.value == "开";
-                self.draw_toggle(fb, fx, fy + 24, on);
+                self.draw_toggle(fb, fx, fy + 18, on);
             } else if !row.value.is_empty() {
-                draw_text(fb, fx, fy + 24, clip_text(&row.value, col_w - 20, 2), sk.text_main, 2);
+                draw_text(fb, fx, fy + 22, clip_text(&row.value, col_w - 20, 2), sk.text_main, 2);
             }
-            fill_rect(fb, fx, fy + FIELD_H - 10, col_w - 12, 1, sk.line);
+            fill_rect(fb, fx, fy + FIELD_H - 6, col_w - 12, 1, sk.line);
         }
 
         // Selected row's option chips, in a strip along the bottom; when the
@@ -1602,7 +1756,7 @@ mod tests {
         let fx = x + col_w + FIELD_GAP;
         let fy = CONTENT_TOP + 2;
         let mut hits = 0;
-        for dy in 24..24 + TOGGLE_H {
+        for dy in 18..18 + TOGGLE_H {
             for dx in 0..TOGGLE_W {
                 if bools[(fy + dy) as usize * SCREEN_WIDTH + (fx + dx) as usize] == DECK.green {
                     hits += 1;
@@ -1611,6 +1765,99 @@ mod tests {
         }
         assert!(hits > 200, "boolean row did not paint a toggle");
         assert!(strip_green(&bools) > 100, "no chip strip for the boolean row");
+    }
+
+    /// The touch hit tests must land where the eye sees the target: every
+    /// rectangle they return is checked against the pixels the draw pass
+    /// painted for the same control.
+    #[test]
+    fn hit_tests_land_on_the_painted_geometry() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let items: Vec<MenuEntry> = (0..20)
+            .map(|i| MenuEntry::new(&format!("G{i:02}.gam")))
+            .collect();
+        let panel = info("搬运工.gam");
+        let mut buffer = fb();
+        ui.draw_home(&mut buffer, "BBKEmu", &items, 3, &panel, HINT);
+
+        // Rail: the lit cell for the games page is cell 0.
+        let cell_mid = (CELL_TOP + CELL / 2, CELL_TOP + CELL / 2);
+        assert_eq!(
+            Ui::rail_cell_at(CELL / 2, cell_mid.1),
+            Some(0),
+            "rail cell 0 must hit"
+        );
+        assert_eq!(Ui::rail_cell_at(RAIL_W + 4, cell_mid.1), None, "rail must stop at RAIL_W");
+
+        // List: row 3 (the selection capsule) must hit and its centre pixel
+        // must be the capsule colour.
+        let (first, rows) = list_window(items.len(), 3);
+        let rel = 3 - first;
+        assert!(rel < rows);
+        let hit = Ui::list_row_at(RAIL_W + 40, CONTENT_TOP + rel as i32 * ROW_H + ROW_H / 2);
+        assert_eq!(hit, Some(rel), "selected row must hit its own slot");
+        let lx = RAIL_W + 18;
+        let row_w = SCREEN_WIDTH as i32 - DETAIL_W - 8 - lx - SCROLL_W - 10;
+        let top = CONTENT_TOP + rel as i32 * ROW_H;
+        let capsule = (top..top + ROW_H)
+            .flat_map(|y| (lx..lx + row_w).map(move |x| (x, y)))
+            .filter(|(x, y)| buffer[*y as usize * SCREEN_WIDTH + *x as usize] == DECK.menu_sel)
+            .count();
+        assert!(capsule > 500, "hit row is not where the capsule was painted");
+
+        // Pills: the primary pill centre pixel is primary ink.
+        let (by, primary_rect, (sx, sw)) = pill_rects(&panel.primary);
+        let (px, pw) = primary_rect.unwrap();
+        assert_eq!(
+            Ui::pill_at(px + pw / 2, by + PILL_H / 2, &panel.primary),
+            Some(Pill::Primary)
+        );
+        assert_eq!(
+            Ui::pill_at(sx + sw / 2, by + PILL_H / 2, &panel.primary),
+            Some(Pill::Settings)
+        );
+        assert_eq!(
+            buffer[(by + PILL_H / 2) as usize * SCREEN_WIDTH + (px + pw / 2) as usize],
+            DECK.primary,
+            "pill hit missed the painted pill"
+        );
+        // The pill must not be flush with the strip: one margin row above it
+        // shows the bar, not the pill.
+        assert_ne!(
+            buffer[(by - 2) as usize * SCREEN_WIDTH + (px + pw / 2) as usize],
+            DECK.primary,
+            "pill still fills the footer"
+        );
+
+        // Settings grid: field 0 centre hits index 0 and shows the capsule.
+        let rows = vec![
+            SettingRow::choice("缩放", "3倍".to_string(), "", vec!["2倍".into(), "3倍".into()]),
+            SettingRow::choice("作弊码", "开".to_string(), "", vec!["关".into(), "开".into()]),
+        ];
+        let mut grid = fb();
+        ui.draw_settings(&mut grid, "设置", &rows, 0, text::settings_hint());
+        let gx = RAIL_W + 18;
+        let col_w = (SCREEN_WIDTH as i32 - PAD - 10 - gx - FIELD_GAP) / 2;
+        let (fx, fy) = (gx, CONTENT_TOP + 2);
+        assert_eq!(Ui::grid_field_at(fx + col_w / 2, fy + FIELD_H / 2, rows.len()), Some(0));
+        assert_eq!(
+            grid[(fy + FIELD_H / 2) as usize * SCREEN_WIDTH + (fx + col_w / 2) as usize],
+            DECK.menu_sel,
+            "grid hit missed the capsule"
+        );
+        // Toggle: the boolean row (index 1) paints its switch at its field.
+        assert!(Ui::grid_toggle_at(
+            gx + col_w + FIELD_GAP + TOGGLE_W / 2,
+            fy + 18 + TOGGLE_H / 2,
+            1
+        ));
+        // Option chip strip: first chip of row 0 centre.
+        let chip0_x = gx + text_width("缩放", 2) + 18 + chip_width("2倍") / 2;
+        assert_eq!(
+            Ui::optstrip_chip_at(chip0_x, by + PILL_H / 2, "缩放", &rows[0]),
+            Some(0)
+        );
     }
 
 

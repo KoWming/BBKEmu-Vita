@@ -55,7 +55,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.45";
+const BUILD_TAG: &str = "BBKEMU V0.46";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -181,6 +181,11 @@ struct AppState {
     held_key: Option<BbkKey>,
     input_blocked: CtrlButtons,
     next_key_repeat_us: u64,
+    /// Last frame's front-touch state, so a tap is one event per press.
+    prev_touch_down: bool,
+    /// Primary pill label drawn on the games page last frame; the touch hit
+    /// test needs it before the next compose can rebuild the panel.
+    menu_primary: String,
 }
 
 /// The START menu has three pages: the game list, the settings panel and the
@@ -291,6 +296,8 @@ fn app_new() -> Box<AppState> {
         held_key: None,
         input_blocked: 0,
         next_key_repeat_us: 0,
+        prev_touch_down: false,
+        menu_primary: String::new(),
     });
 
     // Apply persisted settings that only matter through side effects.
@@ -661,12 +668,25 @@ fn run_frame(state: &mut AppState) {
     let _ = ctrl_peek_buffer_positive(&mut ctrl);
     let buttons = ctrl.buttons;
     let mut touch_key = None;
+    let mut menu_tap: Option<(i32, i32)> = None;
+    let mut touch = SceTouchData::default();
+    let touched = touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0;
+    if touched && !state.prev_touch_down {
+        let x = touch.report[0].x.max(0) as i32 * SCREEN_WIDTH as i32 / 1920;
+        let y = touch.report[0].y.max(0) as i32 * SCREEN_HEIGHT as i32 / 1088;
+        if state.menu_open {
+            menu_tap = Some((x, y));
+        }
+    }
     if state.keyboard_visible && !state.menu_open {
-        let mut touch = SceTouchData::default();
-        if touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0 {
+        if touched && touch.report_num > 0 {
             let keys: Vec<TouchKey> = state.ui.keyboard.iter().map(|(k, _)| *k).collect();
             touch_key = map_touch(&keys, touch.report[0].x.max(0) as u32, touch.report[0].y.max(0) as u32);
         }
+    }
+    state.prev_touch_down = touched;
+    if let Some((x, y)) = menu_tap {
+        handle_menu_touch(state, x, y);
     }
     process_input(state, buttons, touch_key, now_us);
 
@@ -1068,6 +1088,114 @@ fn menu_activate(state: &mut AppState) {
     }
 }
 
+/// Touch on the menu: one tap, one action, mirroring the drawn geometry
+/// through the `ui::…_at` hit tests. Returns true when the tap was consumed
+/// so the frame loop can keep it out of the game key path.
+fn handle_menu_touch(state: &mut AppState, x: i32, y: i32) -> bool {
+    // The rail is live on every page.
+    if let Some(cell) = ui::Ui::rail_cell_at(x, y) {
+        match cell {
+            0 => state.menu_page = MenuPage::Games,
+            1 => open_save_page(state),
+            2 => {
+                state.menu_page = MenuPage::Settings;
+                state.settings_index = 0;
+            }
+            _ => {
+                // Keyboard cell: same as SELECT in a game; inside the menu
+                // it just closes the menu if a game is running.
+                if state.running_game {
+                    state.keyboard_visible = !state.keyboard_visible;
+                }
+                if state.keyboard_visible && state.running_game {
+                    state.menu_open = false;
+                }
+            }
+        }
+        return true;
+    }
+
+    match state.menu_page {
+        MenuPage::Games => {
+            if let Some(pill) = ui::Ui::pill_at(x, y, &state.menu_primary) {
+                match pill {
+                    ui::Pill::Primary => menu_activate(state),
+                    ui::Pill::Settings => {
+                        state.menu_page = MenuPage::Settings;
+                        state.settings_index = 0;
+                    }
+                }
+                return true;
+            }
+            if let Some(row) = ui::Ui::list_row_at(x, y) {
+                let browser = match state.file_browser.as_ref() {
+                    Some(b) => b,
+                    None => return true,
+                };
+                let (first, rows) = ui::list_window(browser_row_count(browser), state.menu_index);
+                let target = first + row;
+                if target < rows + first && target < browser_row_count(browser) {
+                    state.menu_index = target;
+                }
+                return true;
+            }
+            false
+        }
+        MenuPage::Settings => {
+            let rows = settings_rows(&state.cfg, state.running_game);
+            if rows.is_empty() {
+                return false;
+            }
+            // A chip tap on the bottom strip sets that option directly.
+            if let Some(sel) = rows.get(state.settings_index.min(rows.len() - 1)) {
+                if let Some(target) = ui::Ui::optstrip_chip_at(x, y, &sel.label, sel) {
+                    if let Some(cur) = sel.current {
+                        apply_setting_delta(state, state.settings_index.min(rows.len() - 1), target as i32 - cur as i32);
+                    }
+                    return true;
+                }
+            }
+            if let Some(idx) = ui::Ui::grid_field_at(x, y, rows.len()) {
+                state.settings_index = idx;
+                // Tapping the toggle graphic flips it in place.
+                if idx < SETTING_LABELS.len() {
+                    if let Some(row) = rows.get(idx) {
+                        if row.options.len() == 2
+                            && (row.value == "开" || row.value == "关")
+                            && ui::Ui::grid_toggle_at(x, y, idx)
+                        {
+                            apply_setting_delta(state, idx, 1);
+                        }
+                    }
+                }
+                return true;
+            }
+            false
+        }
+        MenuPage::Save => {
+            let rows = save_rows(
+                state.running_game && state.save_game.is_some(),
+                state.save_slots,
+            );
+            if let Some(idx) = ui::Ui::list_row_at(x, y) {
+                let (first, _rows) = ui::list_window(rows.len(), state.save_index);
+                let target = first + idx;
+                if target < rows.len() {
+                    state.save_index = target;
+                }
+                return true;
+            }
+            if let Some(row) = rows.get(state.save_index.min(rows.len().saturating_sub(1))) {
+                if ui::Ui::row_action_at(x, y, &row.cta) {
+                    apply_save_row(state, state.save_index.min(rows.len().saturating_sub(1)));
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// 按字符（不是字节）截断，给提示条留一点余量；中文一字算一个字符。
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1150,14 +1278,17 @@ fn compose_menu(state: &mut AppState) {
             None => (Vec::new(), InfoPanel::empty(ui_text::INFO_EMPTY)),
         };
         state.file_browser = browser;
+        state.menu_primary = info.primary.clone();
         (title.to_string(), items, info, state.menu_index)
     });
     let settings = matches!(state.menu_page, MenuPage::Settings).then(|| {
+        state.menu_primary.clear();
         let rows = settings_rows(&state.cfg, state.running_game);
         let selected = state.settings_index.min(rows.len().saturating_sub(1));
         (rows, selected)
     });
     let saves = matches!(state.menu_page, MenuPage::Save).then(|| {
+        state.menu_primary.clear();
         let target = state.save_game.clone().unwrap_or_default();
         let can_save = state.running_game && state.cfg.last_game == target;
         let rows = save_rows(can_save, state.save_slots);
@@ -2170,13 +2301,6 @@ fn on_off(value: bool) -> String {
     ui_text::on_off(value).to_string()
 }
 
-/// Rows of the settings page. The trailing rows are actions: "Back" is
-/// always last, and "Restart game" sits before it while a game is loaded.
-/// Rows of the save page: a write row and a read row per slot, then "back".
-///
-/// Two rows per slot instead of a save/load mode switch keeps the destructive
-/// action visible: the row that says "覆盖槽位 2" is exactly the row that
-/// overwrites it.
 /// Page title: which game these slots belong to.
 fn save_page_title(game: &str) -> String {
     let stem = Path::new(game)
@@ -2245,6 +2369,13 @@ fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
     if !edge(SCE_CTRL_CROSS) {
         return;
     }
+    apply_save_row(state, idx);
+}
+
+/// Execute the save page row `idx` (paired write/read rows per slot, then
+/// the back row). Shared by the pad path above and the touch path.
+fn apply_save_row(state: &mut AppState, idx: usize) {
+    let back = SAVE_SLOTS * 2;
     if idx == back {
         state.menu_page = MenuPage::Games;
         return;
@@ -2274,6 +2405,8 @@ fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
     refresh_save_slots(state);
 }
 
+/// Rows of the settings page. The trailing rows are actions: "Back" is
+/// always last, and "Restart game" sits before it while a game is loaded.
 fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
     use ui::SettingRow as Row;
 
@@ -2494,6 +2627,16 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
 
     // Destructive/action rows require an explicit confirm, not left/right.
     if idx >= SETTING_LABELS.len() && !edge(SCE_CTRL_CROSS) { return; }
+    apply_setting_delta(state, idx, delta);
+}
+
+/// Move one settings row by `delta` steps. Shared by the pad path above and
+/// the touch path (a chip tap becomes the delta between current and target).
+fn apply_setting_delta(state: &mut AppState, idx: usize, delta: i32) {
+    let count = settings_rows(&state.cfg, state.running_game).len();
+    let back = count - 1;
+    let restart = if state.running_game { Some(count - 2) } else { None };
+    let quit = if state.running_game { Some(count - 3) } else { None };
     match idx {
         SET_SCALE => {
             let max = max_scale(state.cfg.landscape) as i32;
