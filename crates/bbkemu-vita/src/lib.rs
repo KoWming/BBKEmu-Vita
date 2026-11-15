@@ -55,7 +55,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.46";
+const BUILD_TAG: &str = "BBKEMU V0.47";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -1157,17 +1157,6 @@ fn handle_menu_touch(state: &mut AppState, x: i32, y: i32) -> bool {
             }
             if let Some(idx) = ui::Ui::grid_field_at(x, y, rows.len()) {
                 state.settings_index = idx;
-                // Tapping the toggle graphic flips it in place.
-                if idx < SETTING_LABELS.len() {
-                    if let Some(row) = rows.get(idx) {
-                        if row.options.len() == 2
-                            && (row.value == "开" || row.value == "关")
-                            && ui::Ui::grid_toggle_at(x, y, idx)
-                        {
-                            apply_setting_delta(state, idx, 1);
-                        }
-                    }
-                }
                 return true;
             }
             false

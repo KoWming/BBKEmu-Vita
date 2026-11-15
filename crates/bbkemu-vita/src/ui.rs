@@ -210,8 +210,6 @@ const PILL_PAD: i32 = 18;
 /// Settings field grid: two columns of label-over-value cells.
 const FIELD_H: i32 = 50;
 const FIELD_GAP: i32 = 16;
-const TOGGLE_W: i32 = 44;
-const TOGGLE_H: i32 = 22;
 const KEY_R: i32 = 5;
 const PANEL_R: i32 = 10;
 const TOAST_R: i32 = 8;
@@ -771,16 +769,6 @@ impl Ui {
         (ax..ax + w).contains(&x) && (by..by + PILL_H).contains(&y)
     }
 
-    /// True when a point lands on the toggle drawn for grid field `idx`.
-    pub fn grid_toggle_at(x: i32, y: i32, idx: usize) -> bool {
-        let gx = RAIL_W + 18;
-        let right = SCREEN_WIDTH as i32 - PAD - 10;
-        let col_w = (right - gx - FIELD_GAP) / 2;
-        let fx = gx + (idx % 2) as i32 * (col_w + FIELD_GAP);
-        let fy = CONTENT_TOP + 2 + (idx / 2) as i32 * FIELD_H;
-        (fx..fx + TOGGLE_W).contains(&x) && (fy + 18..fy + 18 + TOGGLE_H).contains(&y)
-    }
-
     /// Flat solid pill: one fill, no rim, no top rule, so the label is the
     /// only thing on it.
     fn button(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str) {
@@ -856,8 +844,8 @@ impl Ui {
     }
 
     /// Two columns of label-over-value fields, selection capsule included.
-    /// Boolean options (exactly two values, 开/关) render as a capsule
-    /// toggle; everything else shows its live value as text.
+    /// Every field shows its live value as text — booleans included (the
+    /// 关/开 chips on the bottom strip are the tap target for them).
     fn draw_settings_grid(&self, fb: &mut [u32], rows: &[SettingRow], selected: usize, hint: &str) {
         let sk = self.skin;
         let x = RAIL_W + 18;
@@ -879,13 +867,10 @@ impl Ui {
                 fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 8, [ROW_R; 4], sk.menu_sel);
             }
             draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), sk.text_dim, 2);
-            let toggle = row.options.len() == 2
-                && (row.value == "开" || row.value == "关")
-                && row.current.is_some();
-            if toggle {
-                let on = row.value == "开";
-                self.draw_toggle(fb, fx, fy + 18, on);
-            } else if !row.value.is_empty() {
+            // Boolean rows read as plain text like every other field: the
+            // user asked for the switch graphic gone (v0.47), and the bottom
+            // chip strip already offers 关/开 as direct taps.
+            if !row.value.is_empty() {
                 draw_text(fb, fx, fy + 22, clip_text(&row.value, col_w - 20, 2), sk.text_main, 2);
             }
             fill_rect(fb, fx, fy + FIELD_H - 6, col_w - 12, 1, sk.line);
@@ -910,18 +895,6 @@ impl Ui {
                 2,
             );
         }
-    }
-
-    /// 44x22 capsule switch: filled and knob right when on, groove and knob
-    /// left when off.
-    fn draw_toggle(&self, fb: &mut [u32], x: i32, y: i32, on: bool) {
-        let sk = self.skin;
-        let ground = if on { sk.green } else { sk.track };
-        fill_round(fb, x, y, TOGGLE_W, TOGGLE_H, [TOGGLE_H / 2; 4], ground);
-        let knob = TOGGLE_H - 6;
-        let kx = if on { x + TOGGLE_W - knob - 3 } else { x + 3 };
-        let ink = if on { sk.menu_bg } else { sk.text_dim };
-        fill_round(fb, kx, y + 3, knob, knob, [knob / 2; 4], ink);
     }
 
     /// Option chips for the selected setting, laid out left to right on the
@@ -1715,11 +1688,11 @@ mod tests {
         }
     }
 
-    /// The settings grid paints the selected field as a capsule, booleans as
-    /// a 44x22 toggle, and the selected field's options as chips on the
-    /// bottom strip.
+    /// The settings grid paints the selected field as a capsule, values as
+    /// plain text, and the selected field's options as chips on the bottom
+    /// strip.
     #[test]
-    fn settings_grid_uses_toggles_and_chips() {
+    fn settings_grid_uses_text_values_and_chips() {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let rows = vec![
@@ -1747,23 +1720,19 @@ mod tests {
         assert!(chips.iter().any(|p| *p == MENU_SEL), "no selection capsule");
         assert!(strip_green(&chips) > 100, "no option chip on the bottom strip");
 
-        // Boolean row: a toggle ground in the field area, chips still on the
-        // strip.
+        // Boolean row: no switch graphic any more — the field area stays
+        // free of the accent ground, and the strip still offers 关/开 chips.
         let mut bools = fb();
         ui.draw_settings(&mut bools, "设置", &rows, 1, text::settings_hint());
         let x = RAIL_W + 18;
         let col_w = (SCREEN_WIDTH as i32 - PAD - 10 - x - FIELD_GAP) / 2;
         let fx = x + col_w + FIELD_GAP;
         let fy = CONTENT_TOP + 2;
-        let mut hits = 0;
-        for dy in 18..18 + TOGGLE_H {
-            for dx in 0..TOGGLE_W {
-                if bools[(fy + dy) as usize * SCREEN_WIDTH + (fx + dx) as usize] == DECK.green {
-                    hits += 1;
-                }
-            }
-        }
-        assert!(hits > 200, "boolean row did not paint a toggle");
+        let field_green = (fy..fy + FIELD_H)
+            .flat_map(|y| (fx..fx + col_w).map(move |xx| (xx, y)))
+            .filter(|(xx, y)| bools[*y as usize * SCREEN_WIDTH + *xx as usize] == DECK.green)
+            .count();
+        assert_eq!(field_green, 0, "boolean field still paints a toggle");
         assert!(strip_green(&bools) > 100, "no chip strip for the boolean row");
     }
 
@@ -1846,12 +1815,6 @@ mod tests {
             DECK.menu_sel,
             "grid hit missed the capsule"
         );
-        // Toggle: the boolean row (index 1) paints its switch at its field.
-        assert!(Ui::grid_toggle_at(
-            gx + col_w + FIELD_GAP + TOGGLE_W / 2,
-            fy + 18 + TOGGLE_H / 2,
-            1
-        ));
         // Option chip strip: first chip of row 0 centre.
         let chip0_x = gx + text_width("缩放", 2) + 18 + chip_width("2倍") / 2;
         assert_eq!(
