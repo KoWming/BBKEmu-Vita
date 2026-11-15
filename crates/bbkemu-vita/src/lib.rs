@@ -55,7 +55,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.44";
+const BUILD_TAG: &str = "BBKEMU V0.45";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -956,8 +956,8 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
 }
 
 /// Rows a single shoulder press skips; matches the list viewport
-/// (`(CARD_H - HEAD_H - 8) / ROW_H` in the UI layout).
-const LIST_PAGE: usize = 10;
+/// (`(CONTENT_BOTTOM - CONTENT_TOP) / ROW_H` in the UI layout, 13 rows).
+const LIST_PAGE: usize = 13;
 
 fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
     if state.menu_page == MenuPage::Settings {
@@ -2153,7 +2153,7 @@ const SET_KEYBOARD: usize = 11;
 /// 设置行的标题（中文）。顺序与 `SET_*` 常量一致。
 const SETTING_LABELS: [&str; 12] = [
     "缩放",       // Scale
-    "主题",       // Theme
+    "滤镜",       // LCD palette (was 主题)
     "皮肤",       // Menu skin
     "残影",       // Ghosting
     "屏幕",       // Screen
@@ -2705,7 +2705,7 @@ mod settings_tests {
             labels,
             vec![
                 "缩放",
-                "主题",
+                "滤镜",
                 "皮肤",
                 "残影",
                 "屏幕",

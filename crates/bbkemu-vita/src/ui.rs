@@ -1,18 +1,19 @@
 //! Software rasterized UI drawn directly into the 960x544 ABGR framebuffer:
-//! the two-pane home screen, the settings page, the touch keyboard, the
-//! in-game bezel and transient messages.
+//! the Deck 2 menu pages (icon rail + title strip + rows + detail column +
+//! action pills), the touch keyboard, the in-game bezel and transient
+//! messages.
 //!
 //! Text uses two embedded anti-aliased bitmap fonts: 16x16 hanzi (see
 //! [`crate::cjk_font`]) and half-width 8x16 Latin (see [`crate::latin_font`]),
 //! so game names such as `一中传奇.gam` render verbatim and file sizes line up
 //! in a column; no external font library is needed.
 //!
-//! Layout follows the reference launcher the user asked for: a title strip on
-//! top, a scrolling game list on the left, a details card on the right with
-//! the launch button, and a key-hint strip along the bottom. The palette is
-//! BBK-flavoured - deep slate chrome, a green "LCD" accent for selection and
-//! page marks, amber for values (the machine's own label ink). Primary
-//! buttons are a single flat fill: no rim, no top rule.
+//! Layout follows `design/redesign/` (the v0.45 redesign, itself modelled on
+//! the reference launcher the user supplied): a 48 px icon rail, a 44 px
+//! title strip, full-width plain rows with a leading save dot, a 280 px
+//! detail column of label-over-value fields, and fully-rounded action pills
+//! on the bottom strip. No cards, no headers: hairlines and spacing carry
+//! the structure. The palette still belongs entirely to the active skin.
 
 use bbkemu_core::font_data::FONT_DATA;
 use bbkemu_core::input::BbkKey;
@@ -172,41 +173,50 @@ pub const TEXT_MAIN: u32 = DECK.text_main;
 pub const TEXT_DIM: u32 = DECK.text_dim;
 
 // --- geometry --------------------------------------------------------------
+//
+// Deck 2 layout (design/redesign, v0.45): a 48 px icon rail on the left, a
+// 44 px title strip, a 36 px action strip along the bottom, and between them
+// a full-width row list with a 280 px detail column on its right. The card
+// frames are gone; hairlines and spacing carry the structure, exactly like
+// the reference launcher the user pointed at.
 
-const TOP_H: i32 = 46;
-const BOTTOM_H: i32 = 44;
+const TOP_H: i32 = 44;
+const BOTTOM_H: i32 = 36;
 const PAD: i32 = 14;
-/// Left (list) card width; the details card takes the rest.
-const LIST_W: i32 = 424;
-const CARD_Y: i32 = TOP_H + 6;
-const CARD_H: i32 = SCREEN_HEIGHT as i32 - BOTTOM_H - 6 - CARD_Y;
-const HEAD_H: i32 = 30;
-/// Corner radii. "Small" on purpose: the shape should read as a soft edge at
-/// 960x544, not as a pill.
-const CARD_R: i32 = 8;
-const BTN_R: i32 = 6;
-const CHIP_R: i32 = 6;
+/// Left icon rail: width, cell size, corner radius, gaps.
+const RAIL_W: i32 = 48;
+const CELL: i32 = 34;
+const CELL_R: i32 = 8;
+const CELL_GAP: i32 = 10;
+const CELL_TOP: i32 = 10;
+/// Detail column on the right of the list pages.
+const DETAIL_W: i32 = 280;
+const CONTENT_TOP: i32 = TOP_H + 8;
+const CONTENT_BOTTOM: i32 = SCREEN_HEIGHT as i32 - BOTTOM_H - 8;
+/// List rows and their plain selection capsule.
+const ROW_H: i32 = 34;
+const ROW_R: i32 = 8;
+/// Leading dot: filled when a save exists for the row.
+const DOT_D: i32 = 8;
+const DOT_R: i32 = 4;
+/// Scrollbar groove between the list and the detail divider.
+const SCROLL_W: i32 = 4;
+/// Bottom action pills: fully rounded, solid for the primary action.
+const PILL_H: i32 = 34;
+const PILL_R: i32 = 17;
+const PILL_PAD: i32 = 18;
+/// Settings field grid: two columns of label-over-value cells.
+const FIELD_H: i32 = 50;
+const FIELD_GAP: i32 = 16;
+const TOGGLE_W: i32 = 44;
+const TOGGLE_H: i32 = 22;
 const KEY_R: i32 = 5;
 const PANEL_R: i32 = 10;
 const TOAST_R: i32 = 8;
-const ROW_H: i32 = 38;
-/// Selected row fill and the accent bar inside it.
-const ROW_R: i32 = 6;
-const ROW_BAR_R: i32 = 2;
-/// Height of the accent bar: centred in the row rather than filling it, so the
-/// rounded selection reads as one chip instead of a striped band.
-const ROW_BAR_H: i32 = 20;
-/// Space kept clear on the card's right edge so the selection fill never runs
-/// under the scrollbar groove.
-const LIST_GUTTER: i32 = 16;
-/// Save badge: one 16 px glyph plus 5 px of padding either side.
-const BADGE_W: i32 = 26;
-const BADGE_H: i32 = 20;
-const BADGE_R: i32 = 5;
 
 /// Rows the list viewport can show at once.
 pub fn list_rows() -> usize {
-    (((CARD_H - HEAD_H - 8) / ROW_H).max(1)) as usize
+    (((CONTENT_BOTTOM - CONTENT_TOP) / ROW_H).max(1)) as usize
 }
 
 /// First painted row and how many rows are painted, for a list of `len` rows
@@ -255,29 +265,6 @@ const CHIP_PAD: i32 = 12;
 
 fn chip_width(label: &str) -> i32 {
     text_width(label, 2) + 2 * CHIP_PAD
-}
-
-/// Group chip indices into rows that fit `width`; used to size the block
-/// before it is drawn (chips are bottom-aligned, so the height must be known
-/// in advance).
-fn chip_rows(options: &[String], width: i32) -> Vec<Vec<usize>> {
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut row: Vec<usize> = Vec::new();
-    let mut used = 0;
-    for (i, option) in options.iter().enumerate() {
-        let w = chip_width(option);
-        let gap = if row.is_empty() { 0 } else { 8 };
-        if !row.is_empty() && used + gap + w > width {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-        }
-        used += if used == 0 { w } else { gap + w };
-        row.push(i);
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
 }
 
 /// One row of the settings page: what the list column shows plus what the
@@ -422,9 +409,93 @@ impl Ui {
         }
     }
 
+    // -- shell ----------------------------------------------------------
+
+    /// Rail + title strip + bottom strip + the hairline that separates the
+    /// content from the bottom strip. `nav` is the highlighted rail cell,
+    /// `counter` the "n / total" read-out, `hint` the left bottom text.
+    fn draw_shell(
+        &self,
+        fb: &mut [u32],
+        nav: usize,
+        title: &str,
+        cat: &str,
+        counter: &str,
+        hint: &str,
+    ) {
+        let sk = self.skin;
+        // Ground, rail, and the two strips.
+        fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, sk.menu_bg);
+        fill_rect(fb, 0, 0, RAIL_W, SCREEN_HEIGHT as i32, sk.panel_backdrop);
+        fill_rect(fb, RAIL_W, 0, SCREEN_WIDTH as i32 - RAIL_W, TOP_H, sk.bar_bg);
+        fill_rect(
+            fb,
+            RAIL_W,
+            SCREEN_HEIGHT as i32 - BOTTOM_H,
+            SCREEN_WIDTH as i32 - RAIL_W,
+            BOTTOM_H,
+            sk.bar_bg,
+        );
+        fill_rect(fb, RAIL_W, TOP_H - 1, SCREEN_WIDTH as i32 - RAIL_W, 1, sk.line);
+        fill_rect(
+            fb,
+            RAIL_W,
+            SCREEN_HEIGHT as i32 - BOTTOM_H,
+            SCREEN_WIDTH as i32 - RAIL_W,
+            1,
+            sk.line,
+        );
+
+        self.draw_rail(fb, nav);
+
+        // Title, category, counter.
+        let tx = RAIL_W + 18;
+        let end = draw_text(fb, tx, 14, clip_text(title, 300, 2), sk.text_main, 2);
+        if !cat.is_empty() {
+            fill_rect(fb, end + 12, 14, 1, 16, sk.line);
+            draw_text(fb, end + 24, 14, clip_text(cat, 300, 2), sk.text_dim, 2);
+        }
+        if !counter.is_empty() {
+            let cw = text_width(counter, 2);
+            draw_text(fb, SCREEN_WIDTH as i32 - PAD - cw, 14, counter, sk.accent, 2);
+        }
+
+        // Bottom strip: hint left, action captions right (the pills themselves
+        // are drawn by the page, which knows which actions are live).
+        if !hint.is_empty() {
+            draw_text(
+                fb,
+                RAIL_W + 18,
+                SCREEN_HEIGHT as i32 - BOTTOM_H + 10,
+                clip_text(hint, SCREEN_WIDTH as i32 - RAIL_W - 300, 2),
+                sk.text_dim,
+                2,
+            );
+        }
+    }
+
+    /// The four rail cells (games / saves / settings / keyboard). Selected
+    /// cell gets a filled capsule; the icon itself is a handful of rounded
+    /// rects, the same shapes as `design/redesign/gen.py` ICONS.
+    fn draw_rail(&self, fb: &mut [u32], nav: usize) {
+        let sk = self.skin;
+        for idx in 0..4usize {
+            let cy = CELL_TOP + idx as i32 * (CELL + CELL_GAP);
+            let cx = (RAIL_W - CELL) / 2;
+            let on = idx == nav;
+            if on {
+                fill_round(fb, cx, cy, CELL, CELL, [CELL_R; 4], sk.green);
+            }
+            let ink = if on { sk.menu_bg } else { sk.text_dim };
+            let cut = if on { sk.green } else { sk.panel_backdrop };
+            draw_icon(fb, idx, RAIL_W / 2 - 12, cy + (CELL - 24) / 2, ink, cut);
+        }
+    }
+
     // -- home screen --------------------------------------------------------
 
-    /// Two-pane home screen: game list on the left, details on the right.
+    /// Home page: full-width game rows on the left, detail fields on the
+    /// right, action pills along the bottom.
     ///
     /// The list is a scrolling viewport, not a panel sized to the item count:
     /// a directory easily holds 150+ games, and a panel that tall used to be
@@ -438,73 +509,27 @@ impl Ui {
         info: &InfoPanel,
         hint: &str,
     ) {
-        self.draw_shell(fb, title, &format!("{}/{}", (selected + 1).min(items.len()), items.len()), hint);
-
-        let list_x = PAD;
-        let info_x = PAD + LIST_W + 10;
-        let info_w = SCREEN_WIDTH as i32 - info_x - PAD;
-
-        self.draw_card(fb, list_x, CARD_Y, LIST_W, CARD_H, text::GAME_LIST_TITLE);
-        self.draw_card(fb, info_x, CARD_Y, info_w, CARD_H, text::GAME_INFO_TITLE);
-
-        self.draw_list(fb, list_x, items, selected);
-        self.draw_info(fb, info_x, info_w, info);
-    }
-
-    /// Title strip + key-hint strip shown on every page.
-    fn draw_shell(&self, fb: &mut [u32], title: &str, counter: &str, hint: &str) {
-        fill_rect(fb, 0, 0, SCREEN_WIDTH as i32, TOP_H, self.skin.bar_bg);
-        fill_rect(fb, 0, TOP_H - 2, SCREEN_WIDTH as i32, 2, self.skin.line);
-        // Green tick before the title, echoing the LCD edge of the machine.
-        fill_rect(fb, PAD, TOP_H / 2 - 8, 4, 16, self.skin.green);
-        let tx = PAD + 12;
-        draw_text(fb, tx, 15, clip_text(title, 600, 2), self.skin.text_main, 2);
-        let cw = text_width(counter, 2);
-        draw_text(fb, SCREEN_WIDTH as i32 - PAD - cw, 15, counter, self.skin.accent, 2);
-
-        fill_rect(fb, 0, SCREEN_HEIGHT as i32 - BOTTOM_H, SCREEN_WIDTH as i32, BOTTOM_H, self.skin.bar_bg);
-        fill_rect(fb, 0, SCREEN_HEIGHT as i32 - BOTTOM_H, SCREEN_WIDTH as i32, 2, self.skin.line);
-        draw_text(
+        self.draw_shell(
             fb,
-            PAD,
-            SCREEN_HEIGHT as i32 - BOTTOM_H + 14,
-            clip_text(hint, SCREEN_WIDTH as i32 - 2 * PAD, 2),
-            self.skin.text_dim,
-            2,
+            0,
+            title,
+            "",
+            &format!("{} / {}", (selected + 1).min(items.len()), items.len()),
+            hint,
         );
+        self.draw_list(fb, items, selected);
+        self.draw_info(fb, info);
     }
 
-    /// Card frame: header strip with a title and a hairline body border.
-    /// The selected-row treatment, shared by every list in the UI: a rounded
-    /// fill with a short, rounded accent bar on its leading edge. Home, the
-    /// settings page and the save page all paint this, so a selection reads
-    /// the same wherever the player sees it.
-    fn draw_row_selection(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32) {
-        fill_round(fb, x, y, w, h, [ROW_R; 4], self.skin.menu_sel);
-        let bar_h = ROW_BAR_H.min(h - 8).max(6);
-        let bar_y = y + (h - bar_h) / 2;
-        fill_round(fb, x + 4, bar_y, 4, bar_h, [ROW_BAR_R; 4], self.skin.green);
-    }
-
-    fn draw_card(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, title: &str) {
-        // Rounded frame: outline first, body inset by the hairline, then the
-        // header strip rounded only at the top so it nests in the frame.
-        round_frame(fb, x, y, w, h, CARD_R, self.skin.line, self.skin.panel_bg);
-        fill_round(
-            fb,
-            x + 1,
-            y + 1,
-            w - 2,
-            HEAD_H - 1,
-            [(CARD_R - 1).max(0), (CARD_R - 1).max(0), 0, 0],
-            self.skin.panel_head,
-        );
-        fill_rect(fb, x + 1, y + HEAD_H, w - 2, 1, self.skin.line);
-        draw_text(fb, x + 14, y + 8, clip_text(title, w - 28, 2), self.skin.text_dim, 2);
-    }
-
-    fn draw_list(&self, fb: &mut [u32], x: i32, items: &[MenuEntry], selected: usize) {
-        let top = CARD_Y + HEAD_H + 4;
+    /// Plain full-width rows: leading dot marks a saved title, the selection
+    /// is a capsule fill only (no bar), a hair-thin scrollbar sits against the
+    /// detail divider.
+    fn draw_list(&self, fb: &mut [u32], items: &[MenuEntry], selected: usize) {
+        let sk = self.skin;
+        let x = RAIL_W + 18;
+        let list_right = SCREEN_WIDTH as i32 - DETAIL_W - 8;
+        let row_w = list_right - x - SCROLL_W - 10;
+        let top = CONTENT_TOP;
         let visible = list_rows();
         let (first, rows) = list_window(items.len(), selected);
 
@@ -513,105 +538,101 @@ impl Ui {
             let iy = top + row as i32 * ROW_H;
             let is_sel = idx == selected;
             if is_sel {
-                // The fill stops short of the scrollbar groove: it used to run
-                // under the track, which read as a glitch rather than as depth.
-                self.draw_row_selection(fb, x + 4, iy, LIST_W - 8 - LIST_GUTTER, ROW_H - 4);
+                fill_round(fb, x, iy, row_w, ROW_H - 2, [ROW_R; 4], sk.menu_sel);
             }
-            let color = if is_sel { self.skin.text_main } else { self.skin.text_dim };
-            let text_x = x + 18;
-            let value_w = item.value.as_deref().map(|v| text_width(v, 2) + 26).unwrap_or(0);
-            let badge_w = if item.saved { BADGE_W + 10 } else { 0 };
-            let label = clip_text(&item.label, LIST_W - 36 - value_w - badge_w, 2);
-            let label_end = draw_text(fb, text_x, iy + 10, label, color, 2);
             if item.saved {
-                let bx = label_end + 8;
-                // One pixel below dead centre: the badge glyph then sits on the
-                // same baseline as the label, which the eye checks first.
-                let by = iy + (ROW_H - 4 - BADGE_H) / 2 + 1;
-                fill_round(fb, bx, by, BADGE_W, BADGE_H, [BADGE_R; 4], self.skin.badge_bg);
-                draw_text(fb, bx + 5, by + 2, text::BADGE_SAVE, self.skin.text_main, 2);
+                let dy = iy + (ROW_H - 2 - DOT_D) / 2;
+                fill_round(fb, x + 12, dy, DOT_D, DOT_D, [DOT_R; 4], sk.green);
             }
+            let color = if is_sel { sk.text_main } else { sk.text_dim };
+            let value_w = item.value.as_deref().map(|v| text_width(v, 2) + 20).unwrap_or(0);
+            let label = clip_text(&item.label, row_w - 36 - value_w, 2);
+            draw_text(fb, x + 32, iy + (ROW_H - 18) / 2, label, color, 2);
             if let Some(value) = item.value.as_deref() {
-                let vx = x + LIST_W - 24 - text_width(value, 2);
-                draw_text(fb, vx, iy + 10, value, self.skin.text_dim, 2);
+                let vx = x + row_w - 14 - text_width(value, 2);
+                draw_text(fb, vx, iy + (ROW_H - 18) / 2, value, sk.text_dim, 2);
             }
         }
 
         if items.is_empty() {
-            draw_text(fb, x + 18, top + 10, text::NO_GAMES, self.skin.text_dim, 2);
+            draw_text(fb, x + 32, top + (ROW_H - 18) / 2, text::NO_GAMES, sk.text_dim, 2);
         }
 
-        // Thin scrollbar on the card's right edge: with 150+ cartridges the
+        // Thin scrollbar against the detail divider: with 150+ cartridges the
         // viewport only ever shows a slice, so the position needs to be
         // visible at a glance.
         if items.len() > visible {
-            let track_x = x + LIST_W - 9;
-            let track_h = rows as i32 * ROW_H - 6;
-            fill_rect(fb, track_x, top, 3, track_h, self.skin.track);
+            let track_x = x + row_w + 6;
+            let track_h = (rows as i32 * ROW_H - 6).max(1);
+            fill_round(fb, track_x, top + 3, SCROLL_W, track_h, [2; 4], sk.track);
             let thumb_h = ((visible as i32 * track_h) / items.len() as i32).max(24);
             let span = (track_h - thumb_h).max(1);
             let pos = (first as i32 * span) / (items.len() - visible).max(1) as i32;
-            fill_rect(fb, track_x, top + pos, 3, thumb_h, self.skin.text_dim);
+            fill_round(fb, track_x, top + 3 + pos, SCROLL_W, thumb_h, [2; 4], sk.text_dim);
         }
     }
 
-    fn draw_info(&self, fb: &mut [u32], x: i32, w: i32, info: &InfoPanel) {
-        let inner = w - 36;
-        let mut y = CARD_Y + HEAD_H + 16;
+    /// Detail column: fields as label-over-value cells with hairlines, then
+    /// the action pills on the bottom strip.
+    fn draw_info(&self, fb: &mut [u32], info: &InfoPanel) {
+        let sk = self.skin;
+        let x = SCREEN_WIDTH as i32 - DETAIL_W;
+        fill_rect(fb, x - 8, CONTENT_TOP - 4, 1, CONTENT_BOTTOM - CONTENT_TOP, sk.line);
+        let left = x + 10;
+        let width = DETAIL_W - 24;
 
+        let mut y = CONTENT_TOP + 2;
         if info.title.is_empty() {
             if let Some(msg) = info.empty.as_deref() {
-                draw_text(fb, x + 18, y, clip_text(msg, inner, 2), self.skin.text_dim, 2);
+                draw_text(fb, left, y + 6, clip_text(msg, width, 2), sk.text_dim, 2);
             }
-            self.draw_buttons(fb, x, w, info);
-            return;
+        } else {
+            // The row's name heads the column in accent ink, then the fields
+            // follow as label-over-value cells.
+            draw_text(fb, left, y + 4, clip_text(&info.title, width, 2), sk.accent, 2);
+            y += FIELD_H + 4;
+            for (label, value) in &info.fields {
+                if y + FIELD_H > CONTENT_BOTTOM {
+                    break;
+                }
+                draw_text(fb, left, y + 4, clip_text(label, width, 2), sk.text_dim, 2);
+                draw_text(fb, left, y + 24, clip_text(value, width, 2), sk.text_main, 2);
+                y += FIELD_H;
+                fill_rect(fb, left, y - 8, width, 1, sk.line);
+            }
         }
 
-        // Heading: scale 4 keeps ASCII and 16px CJK at the same 32px height.
-        draw_text(fb, x + 18, y, clip_text(&info.title, inner, 4), self.skin.accent, 4);
-        y += 44;
-        fill_rect(fb, x + 18, y, inner, 1, self.skin.line);
-        y += 14;
-
-        for (label, value) in &info.fields {
-            draw_text(fb, x + 18, y, clip_text(label, 80, 2), self.skin.text_dim, 2);
-            draw_text(
-                fb,
-                x + 100,
-                y,
-                clip_text(value, inner - 82, 2),
-                self.skin.text_main,
-                2,
-            );
-            y += 28;
-        }
-
-        self.draw_buttons(fb, x, w, info);
+        self.draw_buttons(fb, info);
     }
 
-    /// Primary (launch, flat solid fill) and secondary (outlined) buttons along
-    /// the card floor.
-    fn draw_buttons(&self, fb: &mut [u32], x: i32, w: i32, info: &InfoPanel) {
-        let h = 44;
-        let by = CARD_Y + CARD_H - h - 16;
-        let gap = 12;
-        let bw = (w - 36 - gap) / 2;
+    /// Action pills, right-aligned on the bottom strip. The primary action
+    /// (launch / enter) is a solid capsule; the secondary one (settings) is
+    /// outlined so the two read apart without any rim decoration.
+    fn draw_buttons(&self, fb: &mut [u32], info: &InfoPanel) {
+        let sk = self.skin;
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        let mut right = SCREEN_WIDTH as i32 - PAD - 2;
+
+        let secondary = format!("\u{25B3} {}", text::BTN_SETTINGS);
+        let sw = text_width(&secondary, 2) + 2 * PILL_PAD;
+        let sx = (right - sw).max(RAIL_W + 2);
+        round_frame(fb, sx, by, sw, PILL_H, PILL_R, sk.line, sk.panel_head);
+        self.center_label(fb, sx, by, sw, PILL_H, &secondary, sk.text_main);
+        right = sx - 10;
 
         if !info.primary.is_empty() {
-            let bx = x + 18;
-            fill_round(fb, bx, by, bw, h, [BTN_R; 4], self.skin.primary);
-            self.center_label(fb, bx, by, bw, h, &format!("\u{00D7} {}", info.primary), self.skin.text_main);
+            let primary = format!("\u{00D7} {}", info.primary);
+            let pw = text_width(&primary, 2) + 2 * PILL_PAD;
+            let px = (right - pw).max(RAIL_W + 2);
+            fill_round(fb, px, by, pw, PILL_H, [PILL_R; 4], sk.primary);
+            self.center_label(fb, px, by, pw, PILL_H, &primary, sk.text_main);
         }
-
-        let bx = x + 18 + bw + gap;
-        round_frame(fb, bx, by, bw, h, BTN_R, self.skin.line, self.skin.panel_head);
-        self.center_label(fb, bx, by, bw, h, &format!("\u{25B3} {}", text::BTN_SETTINGS), self.skin.text_main);
     }
 
-    /// Flat primary button: one solid fill, no rim or top rule, so the label
-    /// is the only thing on it.
+    /// Flat solid pill: one fill, no rim, no top rule, so the label is the
+    /// only thing on it.
     fn button(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str) {
-        fill_round(fb, x, y, w, h, [BTN_R; 4], self.skin.primary);
+        fill_round(fb, x, y, w, h, [PILL_R.min(h / 2); 4], self.skin.primary);
         self.center_label(fb, x, y, w, h, label, self.skin.text_main);
     }
 
@@ -622,10 +643,10 @@ impl Ui {
 
     // -- settings page ------------------------------------------------------
 
-    /// Settings page: the option list on the left, and on the right what the
-    /// highlighted option does plus every value it can take. Two cards keeps
-    /// the page in the same visual language as the home screen instead of a
-    /// single narrow column with dead margins.
+    /// Settings page: a two-column grid of label-over-value fields instead of
+    /// a list-plus-detail split; the selected field gets the same capsule the
+    /// list rows use, and the option chips for the selected row sit in a
+    /// strip along the bottom.
     pub fn draw_settings(
         &self,
         fb: &mut [u32],
@@ -645,9 +666,9 @@ impl Ui {
         );
     }
 
-    /// The two-column row page, shared by settings and the save menu: the card
-    /// captions differ but the geometry must not, or the two pages would drift
-    /// apart every time one of them is tweaked.
+    /// The row page, shared by settings and the save menu. Settings paints a
+    /// field grid; the save page keeps the list/detail split because its
+    /// right column explains one selected slot in prose.
     pub fn draw_page(
         &self,
         fb: &mut [u32],
@@ -658,136 +679,192 @@ impl Ui {
         selected: usize,
         hint: &str,
     ) {
-        self.draw_shell(fb, title, &format!("{}/{}", selected + 1, rows.len()), hint);
-
-        let list_x = PAD;
-        self.draw_card(fb, list_x, CARD_Y, LIST_W, CARD_H, list_title);
-        self.draw_settings_list(fb, list_x, rows, selected);
-
-        let info_x = list_x + LIST_W + 10;
-        let info_w = SCREEN_WIDTH as i32 - PAD - info_x;
-        self.draw_card(fb, info_x, CARD_Y, info_w, CARD_H, detail_title);
-        if let Some(row) = rows.get(selected) {
-            self.draw_settings_detail(fb, info_x, info_w, row);
+        let _ = detail_title; // kept for the call-site shape; the deck has no column headers
+        let grid = list_title == text::SETTINGS_CARD_TITLE;
+        let nav = if grid { 2 } else { 1 };
+        // The settings grid puts its option chips on the bottom strip, so the
+        // shell hint would collide; the grid draws its own hint instead.
+        self.draw_shell(
+            fb,
+            nav,
+            title,
+            "", // the deck put the category here; the pages have no stable one
+            &format!("{} / {}", selected + 1, rows.len()),
+            if grid { "" } else { hint },
+        );
+        if grid {
+            self.draw_settings_grid(fb, rows, selected, hint);
+        } else {
+            self.draw_settings_list(fb, rows, selected);
+            if let Some(row) = rows.get(selected) {
+                self.draw_settings_detail(fb, row);
+            }
+            self.draw_row_actions(fb, rows.get(selected));
         }
     }
 
-    fn draw_settings_list(&self, fb: &mut [u32], x: i32, rows: &[SettingRow], selected: usize) {
-        let w = LIST_W;
-        // 28 px keeps all fourteen rows on one screen once a game is running.
-        let row_h = 28;
-        let top = CARD_Y + HEAD_H + 4;
-        let visible = ((CARD_H - HEAD_H - 8) / row_h).max(1) as usize;
+    /// Two columns of label-over-value fields, selection capsule included.
+    /// Boolean options (exactly two values, 开/关) render as a capsule
+    /// toggle; everything else shows its live value as text.
+    fn draw_settings_grid(&self, fb: &mut [u32], rows: &[SettingRow], selected: usize, hint: &str) {
+        let sk = self.skin;
+        let x = RAIL_W + 18;
+        let right = SCREEN_WIDTH as i32 - PAD - 10;
+        let col_w = (right - x - FIELD_GAP) / 2;
+        let top = CONTENT_TOP + 2;
+
+        for (idx, row) in rows.iter().enumerate() {
+            let col = idx % 2;
+            let line = idx / 2;
+            let fx = x + col as i32 * (col_w + FIELD_GAP);
+            let fy = top + line as i32 * FIELD_H;
+            if fy + FIELD_H > CONTENT_BOTTOM {
+                break;
+            }
+            if idx == selected {
+                fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 4, [ROW_R; 4], sk.menu_sel);
+            }
+            draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), sk.text_dim, 2);
+            let toggle = row.options.len() == 2
+                && (row.value == "开" || row.value == "关")
+                && row.current.is_some();
+            if toggle {
+                let on = row.value == "开";
+                self.draw_toggle(fb, fx, fy + 24, on);
+            } else if !row.value.is_empty() {
+                draw_text(fb, fx, fy + 24, clip_text(&row.value, col_w - 20, 2), sk.text_main, 2);
+            }
+            fill_rect(fb, fx, fy + FIELD_H - 10, col_w - 12, 1, sk.line);
+        }
+
+        // Selected row's option chips, in a strip along the bottom; when the
+        // row has no chips the plain key hint keeps the strip.
+        let mut chips = false;
+        if let Some(row) = rows.get(selected) {
+            if !row.options.is_empty() && !row.value.is_empty() {
+                self.draw_optstrip(fb, &row.label, row);
+                chips = true;
+            }
+        }
+        if !chips && !hint.is_empty() {
+            draw_text(
+                fb,
+                RAIL_W + 18,
+                SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - 16) / 2,
+                clip_text(hint, SCREEN_WIDTH as i32 - RAIL_W - 36, 2),
+                self.skin.text_dim,
+                2,
+            );
+        }
+    }
+
+    /// 44x22 capsule switch: filled and knob right when on, groove and knob
+    /// left when off.
+    fn draw_toggle(&self, fb: &mut [u32], x: i32, y: i32, on: bool) {
+        let sk = self.skin;
+        let ground = if on { sk.green } else { sk.track };
+        fill_round(fb, x, y, TOGGLE_W, TOGGLE_H, [TOGGLE_H / 2; 4], ground);
+        let knob = TOGGLE_H - 6;
+        let kx = if on { x + TOGGLE_W - knob - 3 } else { x + 3 };
+        let ink = if on { sk.menu_bg } else { sk.text_dim };
+        fill_round(fb, kx, y + 3, knob, knob, [knob / 2; 4], ink);
+    }
+
+    /// Option chips for the selected setting, laid out left to right on the
+    /// bottom strip: caption, then one capsule per value.
+    fn draw_optstrip(&self, fb: &mut [u32], caption: &str, row: &SettingRow) {
+        let sk = self.skin;
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        let mut cx = RAIL_W + 18;
+        let cw = text_width(caption, 2);
+        draw_text(fb, cx, by + (PILL_H - 16) / 2, caption, sk.text_main, 2);
+        cx += cw + 18;
+        let limit = SCREEN_WIDTH as i32 - PAD - 10;
+        for idx in 0..row.options.len() {
+            let label = &row.options[idx];
+            let w = chip_width(label);
+            if cx + w > limit {
+                break;
+            }
+            let on = row.current == Some(idx);
+            if on {
+                fill_round(fb, cx, by, w, PILL_H, [PILL_R; 4], sk.green);
+            } else {
+                round_frame(fb, cx, by, w, PILL_H, PILL_R, sk.line, sk.panel_head);
+            }
+            let ink = if on { sk.menu_bg } else { sk.text_dim };
+            draw_text(fb, cx + CHIP_PAD, by + (PILL_H - 16) / 2, label, ink, 2);
+            cx += w + 8;
+        }
+    }
+
+    /// Save page list: plain rows like the home list, with the row's live
+    /// value (slot size) right-aligned.
+    fn draw_settings_list(&self, fb: &mut [u32], rows: &[SettingRow], selected: usize) {
+        let sk = self.skin;
+        let x = RAIL_W + 18;
+        let list_right = SCREEN_WIDTH as i32 - DETAIL_W - 8;
+        let row_w = list_right - x - SCROLL_W - 10;
+        let top = CONTENT_TOP;
+        let visible = list_rows().max(1);
         let count = rows.len().min(visible);
         let first = if rows.len() <= visible {
             0
         } else {
-            let half = visible / 2;
-            selected.saturating_sub(half).min(rows.len() - visible)
+            selected.saturating_sub(visible / 2).min(rows.len() - visible)
         };
 
         for (row, idx) in (first..first + count).enumerate() {
             let item = &rows[idx];
-            let iy = top + row as i32 * row_h;
+            let iy = top + row as i32 * ROW_H;
             let is_sel = idx == selected;
             if is_sel {
-                // Same width and the same trailing gap as the game list, so a
-                // selection does not change shape when the page changes.
-                self.draw_row_selection(fb, x + 4, iy, w - 8 - LIST_GUTTER, row_h - 2);
+                fill_round(fb, x, iy, row_w, ROW_H - 2, [ROW_R; 4], sk.menu_sel);
             }
-            let color = if is_sel { self.skin.text_main } else { self.skin.text_dim };
-            draw_text(fb, x + 18, iy + 6, clip_text(&item.label, w / 2 - 20, 2), color, 2);
+            let color = if is_sel { sk.text_main } else { sk.text_dim };
+            let value_w = if item.value.is_empty() { 0 } else { text_width(&item.value, 2) + 20 };
+            draw_text(fb, x + 14, iy + (ROW_H - 18) / 2, clip_text(&item.label, row_w - 28 - value_w, 2), color, 2);
             if !item.value.is_empty() {
-                let v = clip_text(&item.value, w / 2 - 30, 2);
-                let vx = x + w - 24 - text_width(v, 2);
-                draw_text(fb, vx, iy + 6, v, self.skin.accent, 2);
+                let v = clip_text(&item.value, row_w / 2, 2);
+                let vx = x + row_w - 14 - text_width(v, 2);
+                draw_text(fb, vx, iy + (ROW_H - 18) / 2, v, sk.accent, 2);
             }
         }
     }
 
-    /// Detail column: the option name and its live value in large type at the
-    /// top, the explanation centered in the space that is left, and the chips
-    /// with every value the option cycles through pinned to the bottom edge -
-    /// so the card is anchored on both sides instead of bottom-heavy.
-    fn draw_settings_detail(&self, fb: &mut [u32], x: i32, w: i32, row: &SettingRow) {
-        const CHIP_H: i32 = 34;
-        const CHIP_GAP: i32 = 8;
-        const LINE_H: i32 = 26;
-        const BIG_H: i32 = 34;
+    /// Detail column for one row: prose explanation, wrapped.
+    fn draw_settings_detail(&self, fb: &mut [u32], row: &SettingRow) {
+        let sk = self.skin;
+        let x = SCREEN_WIDTH as i32 - DETAIL_W;
+        fill_rect(fb, x - 8, CONTENT_TOP - 4, 1, CONTENT_BOTTOM - CONTENT_TOP, sk.line);
+        let left = x + 10;
+        let width = DETAIL_W - 24;
 
-        let left = x + 20;
-        let width = w - 40;
-        let bottom = CARD_Y + CARD_H - 16;
-
-        // Top block: name, then the live value underneath in accent ink.
-        let mut y = CARD_Y + HEAD_H + 16;
-        draw_text(fb, left, y, clip_text(&row.label, width, 4), self.skin.text_main, 4);
-        y += BIG_H;
-        // Only cycled values are announced in large type. Action rows can
-        // carry a value too (a save slot's size), but repeating "2.0 MB" under
-        // the row name reads as if the size were the thing being chosen.
-        if !row.value.is_empty() && !row.options.is_empty() {
-            draw_text(fb, left, y, clip_text(&row.value, width, 4), self.skin.accent, 4);
-            y += BIG_H;
-        }
-        y += 6;
-        fill_rect(fb, left, y, width, 1, self.skin.line);
-        y += 12;
-
-        // Bottom block: the chips and their caption, measured bottom-up.
-        let groups = chip_rows(&row.options, width);
-        let chips_h = if groups.is_empty() {
-            0
-        } else {
-            groups.len() as i32 * (CHIP_H + CHIP_GAP) - CHIP_GAP
-        };
-        let chips_y = bottom - chips_h;
-        let band_bottom = if chips_h > 0 { chips_y - 38 } else { bottom };
-
-        // Explanation: anchored under the top block so the header and its
-        // sentence read as one unit; the slack falls before the chips, which
-        // are pinned to the bottom edge.
-        let lines = wrap_text(&row.desc, width, 2);
-        let desc_h = lines.len() as i32 * LINE_H - (LINE_H - 16);
-        let _ = (band_bottom, desc_h);
-        let mut ly = y;
-        for line in lines {
-            draw_text(fb, left, ly, line, self.skin.text_dim, 2);
-            ly += LINE_H;
-        }
-
-        if chips_h == 0 {
-            // Action rows get a button on the card floor, matching the home
-            // screen's primary button so "press X" reads as the same gesture.
-            if !row.cta.is_empty() {
-                let h = 44;
-                let bw = width.min(260);
-                self.button(fb, left, bottom - h, bw, h, &format!("\u{00D7} {}", row.cta));
+        let mut y = CONTENT_TOP + 2;
+        for line in wrap_text(&row.desc, width, 2) {
+            if y + 26 > CONTENT_BOTTOM {
+                break;
             }
+            draw_text(fb, left, y, line, sk.text_dim, 2);
+            y += 26;
+        }
+    }
+
+    /// Save page actions: the row's CTA as a solid pill on the bottom strip,
+    /// plus a ○ 读取 pill when the row is a load row.
+    fn draw_row_actions(&self, fb: &mut [u32], row: Option<&SettingRow>) {
+        let Some(row) = row else { return };
+        if row.cta.is_empty() {
             return;
         }
-        draw_text(fb, left, chips_y - 26, text::SETTINGS_VALUES_TITLE, self.skin.text_dim, 2);
-        let mut cy = chips_y;
-        for group in groups {
-            let mut cx = left;
-            for idx in group {
-                let label = &row.options[idx];
-                let cw = chip_width(label);
-                let on = row.current == Some(idx);
-                if on {
-                    fill_round(fb, cx, cy, cw, CHIP_H, [CHIP_R; 4], self.skin.accent);
-                } else {
-                    // 1px outline keeps the chips readable on the card body.
-                    round_frame(fb, cx, cy, cw, CHIP_H, CHIP_R, self.skin.line, self.skin.panel_head);
-                }
-                let ink = if on { self.skin.menu_bg } else { self.skin.text_dim };
-                draw_text(fb, cx + CHIP_PAD, cy + (CHIP_H - 16) / 2, label, ink, 2);
-                cx += cw + CHIP_GAP;
-            }
-            cy += CHIP_H + CHIP_GAP;
-        }
+        let sk = self.skin;
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        let label = format!("\u{00D7} {}", row.cta);
+        let w = text_width(&label, 2) + 2 * PILL_PAD;
+        let x = SCREEN_WIDTH as i32 - PAD - w;
+        fill_round(fb, x, by, w, PILL_H, [PILL_R; 4], sk.primary);
+        self.center_label(fb, x, by, w, PILL_H, &label, sk.text_main);
     }
-
     // -- in-game chrome -----------------------------------------------------
 
     /// Thin bezel around the emulated LCD so it reads as a screen set into the
@@ -854,6 +931,65 @@ impl Ui {
             fill_rect(fb, x + TOAST_R, 94, w - 2 * TOAST_R, 2, self.skin.green);
             draw_text(fb, x + 20, 66, clip_text(msg, w - 40, 2), self.skin.text_main, 2);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rail icons
+// ---------------------------------------------------------------------------
+
+/// One rounded-rect shape of a rail icon, on a 24x24 canvas: x, y, w, h,
+/// corner radius, and whether it is ink (drawn in the icon colour) or cut
+/// (drawn in the ground behind it, punching the shape out of the ink).
+/// Same table as `design/redesign/gen.py` ICONS, so the shipped UI and the
+/// design deck are one and the same drawing.
+type IconShape = (i32, i32, i32, i32, i32, bool);
+
+const ICON_PAD: [IconShape; 6] = [
+    (2, 8, 20, 10, 5, true),
+    (4, 10, 16, 6, 3, false),
+    (7, 10, 2, 6, 1, true),
+    (5, 12, 6, 2, 1, true),
+    (14, 11, 3, 3, 2, true),
+    (17, 13, 3, 3, 2, true),
+];
+const ICON_FLOPPY: [IconShape; 6] = [
+    (2, 2, 20, 20, 4, true),
+    (4, 4, 16, 16, 2, false),
+    (7, 2, 10, 5, 2, true),
+    (9, 3, 6, 2, 1, false),
+    (6, 13, 12, 5, 2, true),
+    (8, 14, 8, 3, 1, false),
+];
+const ICON_FADER: [IconShape; 6] = [
+    (2, 5, 20, 2, 1, true),
+    (2, 12, 20, 2, 1, true),
+    (2, 19, 20, 2, 1, true),
+    (5, 3, 6, 6, 3, true),
+    (12, 10, 6, 6, 3, true),
+    (16, 17, 6, 6, 3, true),
+];
+const ICON_KEYBOARD: [IconShape; 7] = [
+    (2, 6, 20, 12, 3, true),
+    (4, 8, 16, 8, 2, false),
+    (6, 9, 2, 2, 1, true),
+    (9, 9, 2, 2, 1, true),
+    (12, 9, 2, 2, 1, true),
+    (15, 9, 2, 2, 1, true),
+    (7, 13, 10, 2, 1, true),
+];
+
+/// Draw icon `idx` (games / saves / settings / keyboard) at (ox, oy).
+fn draw_icon(fb: &mut [u32], idx: usize, ox: i32, oy: i32, ink: u32, cut: u32) {
+    let shapes: &[IconShape] = match idx {
+        0 => &ICON_PAD,
+        1 => &ICON_FLOPPY,
+        2 => &ICON_FADER,
+        _ => &ICON_KEYBOARD,
+    };
+    for (x, y, w, h, r, is_ink) in shapes {
+        let color = if *is_ink { ink } else { cut };
+        fill_round(fb, ox + x, oy + y, *w, *h, [*r; 4], color);
     }
 }
 
@@ -1183,46 +1319,10 @@ mod tests {
         }
     }
 
-    /// Selected row: a rounded fill that stops before the scrollbar groove,
-    /// with the accent bar shortened and centred inside it.
+    /// Home rows: the selection is a rounded capsule that stops short of the
+    /// scrollbar groove, which in turn stops short of the detail divider.
     #[test]
-    /// Settings and the save page used to paint a square fill with a
-    /// full-height bar on the card's edge; the selection has to look the same
-    /// wherever it appears, gaps included.
-    #[test]
-    fn pages_share_the_home_selection_treatment() {
-        let keys = touch_keyboard();
-        let ui = Ui::new(&keys);
-        let rows = vec![
-            SettingRow::action("A", "first", "go"),
-            SettingRow::action("B", "second", "go"),
-        ];
-        let mut fb = fb();
-        ui.draw_page(&mut fb, "t", "list", "detail", &rows, 1, HINT);
-
-        let x = PAD;
-        let row_h = 28;
-        let iy = CARD_Y + HEAD_H + 4 + row_h;
-        let sel_w = LIST_W - 8 - LIST_GUTTER;
-        let at = |x: i32, y: i32| fb[y as usize * SCREEN_WIDTH + x as usize];
-        let mid = iy + (row_h - 2) / 2;
-
-        // Same card geometry as home, so the gap between the columns matches.
-        assert_eq!(at(x + LIST_W + 10, CARD_Y + 10), DECK.line, "detail card moved");
-
-        assert_ne!(at(x + 4, iy), MENU_SEL, "top-left corner is square");
-        assert_ne!(at(x + 4, iy + row_h - 3), MENU_SEL, "bottom-left is square");
-        assert_eq!(at(x + 4, mid), MENU_SEL);
-        assert_eq!(at(x + 4 + sel_w - 1, mid), MENU_SEL);
-        assert_ne!(at(x + 4 + sel_w, mid), MENU_SEL, "fill is wider than home's");
-
-        let bar_x = x + 8;
-        assert_eq!(at(bar_x + 1, iy + 6), DECK.green);
-        assert_ne!(at(bar_x + 1, iy + 1), DECK.green, "bar reaches the row top");
-        assert_ne!(at(bar_x, iy + 4), DECK.green, "bar corners are square");
-    }
-
-    fn selection_row_is_rounded_short_and_clears_the_scrollbar() {
+    fn home_selection_is_a_capsule_clear_of_the_scrollbar() {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let items: Vec<MenuEntry> = (0..152)
@@ -1231,69 +1331,112 @@ mod tests {
         let mut fb = fb();
         ui.draw_home(&mut fb, "t", &items, 0, &info("x"), HINT);
 
-        let x = PAD;
-        let iy = CARD_Y + HEAD_H + 4;
-        let sel_w = LIST_W - 8 - LIST_GUTTER;
+        let x = RAIL_W + 18;
+        let iy = CONTENT_TOP;
+        let row_w = SCREEN_WIDTH as i32 - DETAIL_W - 8 - x - SCROLL_W - 10;
         let at = |x: i32, y: i32| fb[y as usize * SCREEN_WIDTH + x as usize];
         let mid = iy + ROW_H / 2;
 
-        // Rounded corners: the page background shows through.
-        assert_ne!(at(x + 4, iy), MENU_SEL, "top-left corner is square");
-        assert_ne!(at(x + 4 + sel_w - 1, iy), MENU_SEL, "top-right corner is square");
-        assert_ne!(at(x + 4, iy + ROW_H - 5), MENU_SEL, "bottom-left corner is square");
-        // ... while the straight edges are filled.
-        assert_eq!(at(x + 4, mid), MENU_SEL);
-        assert_eq!(at(x + 4 + sel_w - 1, mid), MENU_SEL);
+        // Rounded corners: the page ground shows through the capsule corners.
+        assert_ne!(at(x, iy), MENU_SEL, "top-left corner is square");
+        assert_ne!(at(x + row_w - 1, iy), MENU_SEL, "top-right corner is square");
+        assert_eq!(at(x, mid), MENU_SEL);
+        assert_eq!(at(x + row_w - 1, mid), MENU_SEL);
 
-        // The fill used to run under the scrollbar, which read as a glitch.
-        assert_ne!(at(x + 4 + sel_w, mid), MENU_SEL);
-        let track_x = x + LIST_W - 9;
+        // The capsule must not run under the scrollbar groove.
+        let track_x = x + row_w + 6;
         for y in iy..iy + ROW_H {
-            for tx in track_x..track_x + 3 {
+            for tx in track_x..track_x + SCROLL_W {
                 assert_ne!(at(tx, y), MENU_SEL, "selection covers the scrollbar at ({tx},{y})");
             }
         }
-
-        // Accent bar: 20 px tall, centred, rounded off.
-        let bar_x = x + 8;
-        let bar_y = iy + (ROW_H - 4 - ROW_BAR_H) / 2;
-        assert_eq!(at(bar_x + 1, bar_y + 2), DECK.green);
-        assert_eq!(at(bar_x + 1, bar_y + ROW_BAR_H - 3), DECK.green);
-        assert_ne!(at(bar_x + 1, bar_y - 3), DECK.green, "bar reaches the row top");
-        assert_ne!(at(bar_x + 1, bar_y + ROW_BAR_H + 3), DECK.green, "bar reaches the row bottom");
-        assert_ne!(at(bar_x, bar_y), DECK.green, "bar corners are square");
     }
 
-    /// Titles with a save carry a `存` tag after the name; the others do not.
+    /// Home rows and save rows share the same capsule treatment: same left
+    /// edge, same row pitch, same fill.
     #[test]
-    fn rows_with_a_save_carry_the_badge() {
+    fn list_and_save_rows_share_the_capsule() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let rows = vec![
+            SettingRow::action("A", "first", "go"),
+            SettingRow::action("B", "second", "go"),
+        ];
+        let mut save = fb();
+        ui.draw_page(&mut save, "t", "存档槽位", "说明", &rows, 1, HINT);
+
+        let items = vec![MenuEntry::new("A"), MenuEntry::new("B")];
+        let mut home = fb();
+        ui.draw_home(&mut home, "t", &items, 1, &info("B"), HINT);
+
+        let x = RAIL_W + 18;
+        let at = |fb: &[u32], x: i32, y: i32| fb[y as usize * SCREEN_WIDTH + x as usize];
+        // Mid-height of the selected row, away from the corner arcs.
+        let iy = CONTENT_TOP + ROW_H + (ROW_H - 2) / 2;
+        assert_eq!(at(&save, x + 2, iy), MENU_SEL, "save row lost the capsule");
+        assert_eq!(at(&home, x + 2, iy), MENU_SEL, "home row lost the capsule");
+    }
+
+    /// The leading dot marks a saved title and nothing else.
+    #[test]
+    fn rows_with_a_save_carry_the_dot() {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let items = vec![MenuEntry::new("A.gam").with_save(), MenuEntry::new("B.gam")];
         let mut fb = fb();
-        ui.draw_home(&mut fb, "t", &items, 0, &info("x"), HINT);
+        ui.draw_home(&mut fb, "t", &items, 1, &info("x"), HINT);
 
-        let top = CARD_Y + HEAD_H + 4;
-        let badge_pixels = |row: i32| -> Vec<(i32, i32)> {
-            let iy = top + row * ROW_H;
-            let mut hits = Vec::new();
-            for y in iy..iy + ROW_H.min(SCREEN_HEIGHT as i32) {
-                for x in PAD..PAD + LIST_W {
-                    if fb[y as usize * SCREEN_WIDTH + x as usize] == DECK.badge_bg {
-                        hits.push((x, y));
+        let x = RAIL_W + 18 + 12;
+        let dot_hits = |row: i32| -> usize {
+            let iy = CONTENT_TOP + row * ROW_H;
+            let dy = iy + (ROW_H - 2 - DOT_D) / 2;
+            let mut hits = 0;
+            for dxi in 0..DOT_D {
+                for dyi in 0..DOT_D {
+                    if fb[(dy + dyi) as usize * SCREEN_WIDTH + (x + dxi) as usize] == DECK.green {
+                        hits += 1;
                     }
                 }
             }
             hits
         };
-        let first = badge_pixels(0);
-        assert!(!first.is_empty(), "saved row has no badge");
-        assert!(badge_pixels(1).is_empty(), "unsaved row gained a badge");
+        assert!(dot_hits(0) > 20, "saved row has no dot");
+        assert_eq!(dot_hits(1), 0, "unsaved row gained a dot");
+    }
 
-        // Right of the label, not on top of it.
-        let label_end = PAD + 18 + text_width("A.gam", 2);
-        let left = first.iter().map(|(x, _)| *x).min().unwrap();
-        assert!(left >= label_end + 8, "badge starts at {left}, label ends at {label_end}");
+    /// The rail marks the live page: home lights cell 0, the save page cell
+    /// 1, settings cell 2 - and only its own cell.
+    #[test]
+    fn rail_highlights_the_current_page() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let cell_on = |fb: &[u32], idx: usize| -> usize {
+            let cx = (RAIL_W - CELL) / 2;
+            let cy = CELL_TOP + idx as i32 * (CELL + CELL_GAP);
+            let mut hits = 0;
+            for y in 0..CELL {
+                for x in 0..CELL {
+                    if fb[(cy + y) as usize * SCREEN_WIDTH + (cx + x) as usize] == DECK.green {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+        let items = vec![MenuEntry::new("A.gam")];
+        let mut home = fb();
+        ui.draw_home(&mut home, "t", &items, 0, &info("A.gam"), HINT);
+        assert!(cell_on(&home, 0) > 200, "home page did not light cell 0");
+        assert!(cell_on(&home, 1) < 20, "home page lit the save cell");
+
+        let rows = vec![SettingRow::action("返回", "", "返回列表")];
+        let mut save = fb();
+        ui.draw_page(&mut save, "t", "存档槽位", "说明", &rows, 0, HINT);
+        assert!(cell_on(&save, 1) > 200, "save page did not light cell 1");
+
+        let mut set = fb();
+        ui.draw_settings(&mut set, "t", &rows, 0, HINT);
+        assert!(cell_on(&set, 2) > 200, "settings page did not light cell 2");
     }
 
     /// Long game lists used to produce a panel taller than the screen, which
@@ -1346,19 +1489,23 @@ mod tests {
         assert!(buffer.iter().any(|p| *p != 0), "empty home drew nothing");
     }
 
-    /// The two panes must not overlap: the list card ends before the info card
-    /// starts, otherwise long names would be painted twice on top of each
-    /// other.
+    /// The list viewport, the scrollbar and the detail divider never share
+    /// pixels: rows stop at the groove, the groove stops at the divider.
     #[test]
     fn panes_do_not_overlap() {
-        let list_right = PAD + LIST_W;
-        let info_left = PAD + LIST_W + 10;
-        assert!(info_left > list_right);
-        assert_eq!(info_left + (SCREEN_WIDTH as i32 - info_left - PAD) + PAD, SCREEN_WIDTH as i32);
+        let x = RAIL_W + 18;
+        let list_right = SCREEN_WIDTH as i32 - DETAIL_W - 8;
+        let row_w = list_right - x - SCROLL_W - 10;
+        assert!(row_w > 0, "no room for rows");
+        let track_x = x + row_w + 6;
+        assert!(
+            track_x + SCROLL_W < SCREEN_WIDTH as i32 - DETAIL_W,
+            "scrollbar runs into the detail divider"
+        );
     }
 
-    /// The selected row keeps the green accent; the launch button is a plain
-    /// solid fill so the two are told apart by shape, not by a shared rim.
+    /// The selected row keeps the capsule; the launch pill is a plain solid
+    /// fill so the two are told apart by shape, not by a shared rim.
     #[test]
     fn home_paints_primary_button_and_selection() {
         let keys = touch_keyboard();
@@ -1371,11 +1518,11 @@ mod tests {
         assert!(buffer.iter().any(|p| *p == DECK.green), "no selection accent");
     }
 
-    /// Cards and buttons have rounded corners: the exact corner pixel keeps the
-    /// backdrop, the edge a radius in carries the frame, and the arc in between
-    /// is anti-aliased rather than a stair step.
+    /// Pills are rounded capsules: the exact corner keeps the backdrop, one
+    /// radius in is solid fill, and no accent strip or selection colour
+    /// survives inside the pill rectangle.
     #[test]
-    fn cards_and_buttons_have_rounded_corners() {
+    fn pills_are_rounded_and_flat() {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
         let items: Vec<MenuEntry> = (0..12).map(|i| MenuEntry::new(&format!("game{i}.gam"))).collect();
@@ -1384,74 +1531,88 @@ mod tests {
         ui.draw_home(&mut buffer, "步步高模拟器", &items, 3, &info("game3.gam"), HINT);
         let px = |buf: &[u32], x: i32, y: i32| buf[y as usize * SCREEN_WIDTH + x as usize];
 
-        // Left card, top-left corner.
-        let (cx, cy) = (PAD, CARD_Y);
-        assert_eq!(px(&buffer, cx, cy), MENU_BG, "card corner is cut back");
-        assert_eq!(px(&buffer, cx + CARD_R, cy), DECK.line, "top edge is the frame");
-        let arc = (0..CARD_R)
-            .filter(|dx| {
-                let p = px(&buffer, cx + dx, cy);
-                p != MENU_BG && p != DECK.line
-            })
-            .count();
-        assert!(arc > 0, "card corner has no anti-aliased arc");
+        // Re-derive the primary pill rectangle the way draw_buttons places it.
+        let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
+        let right = SCREEN_WIDTH as i32 - PAD - 2;
+        let secondary = format!("\u{25B3} {}", text::BTN_SETTINGS);
+        let sx = right - (text_width(&secondary, 2) + 2 * PILL_PAD);
+        let primary = format!("\u{00D7} {}", text::BTN_START);
+        let pw = text_width(&primary, 2) + 2 * PILL_PAD;
+        let bx = sx - 10 - pw;
+        assert_ne!(px(&buffer, bx, by), DECK.primary, "pill corner is cut back");
+        assert_eq!(px(&buffer, bx + PILL_R, by + 1), DECK.primary, "pill body is a solid fill");
 
-        // Primary button, top-left corner: cut, then solid one radius in.
-        let info_x = PAD + LIST_W + 10;
-        let (bx, by) = (info_x + 18, CARD_Y + CARD_H - 44 - 16);
-        assert_ne!(px(&buffer, bx, by), DECK.primary, "button corner is cut back");
-        assert_eq!(
-            px(&buffer, bx + BTN_R, by + 1),
-            DECK.primary,
-            "button body is a solid fill"
-        );
-
-    }
-
-    /// Both primary buttons are a single flat fill: no rim, no top rule, so the
-    /// label is the only ink on them.
-    #[test]
-    fn primary_buttons_have_no_accent_strip() {
-        let keys = touch_keyboard();
-        let ui = Ui::new(&keys);
-        let items: Vec<MenuEntry> = (0..12).map(|i| MenuEntry::new(&format!("game{i}.gam"))).collect();
-
-        let px = |buf: &[u32], x: i32, y: i32| buf[y as usize * SCREEN_WIDTH + x as usize];
-
-        // Home screen: the launch button sits on the card floor (draw_buttons).
-        let mut buffer = fb();
-        ui.draw_home(&mut buffer, "步步高模拟器", &items, 3, &info("game3.gam"), HINT);
-        // draw_info() hosts the buttons: the right card, inset 18, split in two.
-        let info_x = PAD + LIST_W + 10;
-        let info_w = SCREEN_WIDTH as i32 - info_x - PAD;
-        let bw = (info_w - 36 - 12) / 2;
-        let (bx, by) = (info_x + 18, CARD_Y + CARD_H - 44 - 16);
-        // The corner itself is anti-aliased; one radius in is solid fill.
-        assert_eq!(
-            px(&buffer, bx + BTN_R, by + 1),
-            DECK.primary,
-            "launch button is a solid fill"
-        );
-        for y in by..by + 44 {
-            for x in bx..bx + bw {
-                assert_ne!(px(&buffer, x, y), DECK.green, "launch button rim at ({x},{y})");
+        for y in by..by + PILL_H {
+            for x in bx..bx + pw {
+                let p = px(&buffer, x, y);
+                assert_ne!(p, DECK.green, "accent strip on the pill at ({x},{y})");
+                assert_ne!(p, MENU_SEL, "selection colour on the pill at ({x},{y})");
             }
         }
 
-        // Settings call-to-action: the shared helper.
+        // The shared helper (save page CTA) is the same flat capsule.
         let mut buffer = fb();
         ui.button(&mut buffer, 40, 60, 260, 44, "\u{00D7} 返回列表");
-        assert_eq!(
-            px(&buffer, 40 + BTN_R, 61),
-            DECK.primary,
-            "cta is a solid fill"
-        );
+        assert_eq!(px(&buffer, 40 + 22, 61), DECK.primary, "cta is a solid fill");
         for y in 60..104 {
             for x in 40..300 {
                 assert_ne!(px(&buffer, x, y), DECK.green, "cta rim at ({x},{y})");
             }
         }
     }
+
+    /// The settings grid paints the selected field as a capsule, booleans as
+    /// a 44x22 toggle, and the selected field's options as chips on the
+    /// bottom strip.
+    #[test]
+    fn settings_grid_uses_toggles_and_chips() {
+        let keys = touch_keyboard();
+        let ui = Ui::new(&keys);
+        let rows = vec![
+            SettingRow::choice(
+                "缩放",
+                "3倍".to_string(),
+                "",
+                vec!["2倍".into(), "3倍".into(), "4倍".into()],
+            ),
+            SettingRow::choice("作弊码", "开".to_string(), "", vec!["关".into(), "开".into()]),
+            SettingRow::action("返回", "", "返回列表"),
+        ];
+        let strip_green = |fb: &[u32]| -> usize {
+            fb.iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    **p == DECK.green && (i / SCREEN_WIDTH) as i32 >= SCREEN_HEIGHT as i32 - BOTTOM_H
+                })
+                .count()
+        };
+
+        // Chip row: current option is a filled capsule on the bottom strip.
+        let mut chips = fb();
+        ui.draw_settings(&mut chips, "设置", &rows, 0, text::settings_hint());
+        assert!(chips.iter().any(|p| *p == MENU_SEL), "no selection capsule");
+        assert!(strip_green(&chips) > 100, "no option chip on the bottom strip");
+
+        // Boolean row: a toggle ground in the field area, chips still on the
+        // strip.
+        let mut bools = fb();
+        ui.draw_settings(&mut bools, "设置", &rows, 1, text::settings_hint());
+        let x = RAIL_W + 18;
+        let col_w = (SCREEN_WIDTH as i32 - PAD - 10 - x - FIELD_GAP) / 2;
+        let fx = x + col_w + FIELD_GAP;
+        let fy = CONTENT_TOP + 2;
+        let mut hits = 0;
+        for dy in 24..24 + TOGGLE_H {
+            for dx in 0..TOGGLE_W {
+                if bools[(fy + dy) as usize * SCREEN_WIDTH + (fx + dx) as usize] == DECK.green {
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits > 200, "boolean row did not paint a toggle");
+        assert!(strip_green(&bools) > 100, "no chip strip for the boolean row");
+    }
+
 
     #[test]
     fn cjk_labels_paint_pixels() {
@@ -1514,7 +1675,7 @@ mod tests {
         let ui = Ui::new(&keys);
         let rows = vec![
             SettingRow::choice("缩放", "5倍".to_string(), "", vec!["4倍".into(), "5倍".into()]),
-            SettingRow::choice("主题", "灰".to_string(), "", vec!["灰".into(), "绿".into()]),
+            SettingRow::choice("滤镜", "灰".to_string(), "", vec!["灰".into(), "绿".into()]),
             SettingRow::action("返回", "", "返回列表"),
         ];
         let mut buffer = fb();
