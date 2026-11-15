@@ -503,8 +503,10 @@ impl Ui {
     }
 
     /// The four rail cells (games / saves / settings / keyboard). Selected
-    /// cell gets a filled capsule; the icon itself is a handful of rounded
-    /// rects, the same shapes as `design/redesign/gen.py` ICONS.
+    /// cell gets a filled capsule in the SAME colour as the list selection
+    /// (v0.48: one selection colour across the whole deck); the icon itself
+    /// is a handful of rounded rects, the same shapes as
+    /// `design/redesign/gen.py` ICONS.
     fn draw_rail(&self, fb: &mut [u32], nav: usize) {
         let sk = self.skin;
         for idx in 0..4usize {
@@ -512,10 +514,10 @@ impl Ui {
             let cx = (RAIL_W - CELL) / 2;
             let on = idx == nav;
             if on {
-                fill_round(fb, cx, cy, CELL, CELL, [CELL_R; 4], sk.green);
+                fill_round(fb, cx, cy, CELL, CELL, [CELL_R; 4], sk.menu_sel);
             }
-            let ink = if on { sk.menu_bg } else { sk.text_dim };
-            let cut = if on { sk.green } else { sk.panel_backdrop };
+            let ink = if on { sk.text_main } else { sk.text_dim };
+            let cut = if on { sk.menu_sel } else { sk.panel_backdrop };
             draw_icon(fb, idx, RAIL_W / 2 - 12, cy + (CELL - 24) / 2, ink, cut);
         }
     }
@@ -898,7 +900,8 @@ impl Ui {
     }
 
     /// Option chips for the selected setting, laid out left to right on the
-    /// bottom strip: caption, then one capsule per value.
+    /// bottom strip: caption, then one capsule per value. The current value
+    /// is filled with the list-selection colour (v0.48), not the accent.
     fn draw_optstrip(&self, fb: &mut [u32], caption: &str, row: &SettingRow) {
         let sk = self.skin;
         let by = SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - PILL_H) / 2;
@@ -915,11 +918,11 @@ impl Ui {
             }
             let on = row.current == Some(idx);
             if on {
-                fill_round(fb, cx, by, w, PILL_H, [PILL_R; 4], sk.green);
+                fill_round(fb, cx, by, w, PILL_H, [PILL_R; 4], sk.menu_sel);
             } else {
                 round_frame(fb, cx, by, w, PILL_H, PILL_R, sk.line, sk.panel_head);
             }
-            let ink = if on { sk.menu_bg } else { sk.text_dim };
+            let ink = if on { sk.text_main } else { sk.text_dim };
             draw_text(fb, cx + CHIP_PAD, by + (PILL_H - 16) / 2, label, ink, 2);
             cx += w + 8;
         }
@@ -1532,7 +1535,8 @@ mod tests {
     }
 
     /// The rail marks the live page: home lights cell 0, the save page cell
-    /// 1, settings cell 2 - and only its own cell.
+    /// 1, settings cell 2 - and only its own cell. The lit cell uses the
+    /// same colour as a selected list row (v0.48), so count that.
     #[test]
     fn rail_highlights_the_current_page() {
         let keys = touch_keyboard();
@@ -1543,7 +1547,7 @@ mod tests {
             let mut hits = 0;
             for y in 0..CELL {
                 for x in 0..CELL {
-                    if fb[(cy + y) as usize * SCREEN_WIDTH + (cx + x) as usize] == DECK.green {
+                    if fb[(cy + y) as usize * SCREEN_WIDTH + (cx + x) as usize] == DECK.menu_sel {
                         hits += 1;
                     }
                 }
@@ -1632,17 +1636,20 @@ mod tests {
     }
 
     /// The selected row keeps the capsule; the launch pill is a plain solid
-    /// fill so the two are told apart by shape, not by a shared rim.
+    /// fill so the two are told apart by shape, not by a shared rim. The
+    /// accent green now survives only on the saved-row dot.
     #[test]
     fn home_paints_primary_button_and_selection() {
         let keys = touch_keyboard();
         let ui = Ui::new(&keys);
-        let items: Vec<MenuEntry> = (0..12).map(|i| MenuEntry::new(&format!("game{i}.gam"))).collect();
+        let items: Vec<MenuEntry> = (0..12)
+            .map(|i| MenuEntry::new(&format!("game{i}.gam")).with_save())
+            .collect();
         let mut buffer = fb();
         ui.draw_home(&mut buffer, "步步高模拟器", &items, 3, &info("game3.gam"), HINT);
         assert!(buffer.iter().any(|p| *p == DECK.primary), "no primary button");
         assert!(buffer.iter().any(|p| *p == MENU_SEL), "no selected row");
-        assert!(buffer.iter().any(|p| *p == DECK.green), "no selection accent");
+        assert!(buffer.iter().any(|p| *p == DECK.green), "no saved dot");
     }
 
     /// Pills are rounded capsules: the exact corner keeps the backdrop, one
@@ -1705,20 +1712,21 @@ mod tests {
             SettingRow::choice("作弊码", "开".to_string(), "", vec!["关".into(), "开".into()]),
             SettingRow::action("返回", "", "返回列表"),
         ];
-        let strip_green = |fb: &[u32]| -> usize {
+        let strip_sel = |fb: &[u32]| -> usize {
             fb.iter()
                 .enumerate()
                 .filter(|(i, p)| {
-                    **p == DECK.green && (i / SCREEN_WIDTH) as i32 >= SCREEN_HEIGHT as i32 - BOTTOM_H
+                    **p == DECK.menu_sel && (i / SCREEN_WIDTH) as i32 >= SCREEN_HEIGHT as i32 - BOTTOM_H
                 })
                 .count()
         };
 
-        // Chip row: current option is a filled capsule on the bottom strip.
+        // Chip row: current option is a filled capsule on the bottom strip,
+        // in the same colour as the selected field (v0.48).
         let mut chips = fb();
         ui.draw_settings(&mut chips, "设置", &rows, 0, text::settings_hint());
         assert!(chips.iter().any(|p| *p == MENU_SEL), "no selection capsule");
-        assert!(strip_green(&chips) > 100, "no option chip on the bottom strip");
+        assert!(strip_sel(&chips) > 100, "no option chip on the bottom strip");
 
         // Boolean row: no switch graphic any more — the field area stays
         // free of the accent ground, and the strip still offers 关/开 chips.
@@ -1733,7 +1741,7 @@ mod tests {
             .filter(|(xx, y)| bools[*y as usize * SCREEN_WIDTH + *xx as usize] == DECK.green)
             .count();
         assert_eq!(field_green, 0, "boolean field still paints a toggle");
-        assert!(strip_green(&bools) > 100, "no chip strip for the boolean row");
+        assert!(strip_sel(&bools) > 100, "no chip strip for the boolean row");
     }
 
     /// The touch hit tests must land where the eye sees the target: every
@@ -1912,8 +1920,10 @@ mod tests {
     }
 
     /// Every shipped skin must paint its own page ground, selection fill and
-    /// selection bar — the three colours that define a skin at a glance — and
+    /// counter accent — the three colours that define a skin at a glance — and
     /// they must differ from Deck so switching is visible at all.
+    /// (v0.48: rail cells and option chips now share the selection fill, so
+    /// the old "selection bar" green is no longer painted on this page.)
     #[test]
     fn every_skin_paints_its_own_chrome() {
         let items: Vec<MenuEntry> = (0..12)
@@ -1943,8 +1953,8 @@ mod tests {
                 palette
             );
             assert!(
-                buffer.iter().any(|p| *p == palette.green),
-                "skin {:?} never paints its selection bar",
+                buffer.iter().any(|p| *p == palette.accent),
+                "skin {:?} never paints its counter accent",
                 palette
             );
         }
@@ -1952,7 +1962,7 @@ mod tests {
         for palette in [PAPER, POCKET, AURORA] {
             assert_ne!(palette.menu_bg, DECK.menu_bg);
             assert_ne!(palette.menu_sel, DECK.menu_sel);
-            assert_ne!(palette.green, DECK.green);
+            assert_ne!(palette.accent, DECK.accent);
         }
     }
 
