@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.51
+APP_VER  := 00.52
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -38,7 +38,8 @@ STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
 # .rodata, so the panel would have shown stale/garbage text). Linking the full
 # staticlib costs ~140 KiB in the ELF and nothing at runtime.
 LDFLAGS := -Wl,-q \
-           -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096
+           -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096 \
+           -Wl,--section-start=.init_array=0x81100000
 
 TARGET := bbkemu
 BUILD  := build

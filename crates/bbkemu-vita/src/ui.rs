@@ -61,6 +61,10 @@ pub struct SkinPalette {
     pub primary: u32,
     /// Values / highlights.
     pub accent: u32,
+    /// Ink drawn on a selection capsule (row, rail cell, field, chip).
+    pub on_sel: u32,
+    /// Ink drawn on the primary pill.
+    pub on_primary: u32,
     pub text_main: u32,
     pub text_dim: u32,
     /// `存` badge fill.
@@ -85,6 +89,8 @@ pub const DECK: SkinPalette = SkinPalette {
     green: rgba(126, 217, 87, 255),
     primary: rgba(36, 112, 70, 255),
     accent: rgba(255, 200, 87, 255),
+    on_sel: rgba(236, 240, 246, 255),
+    on_primary: rgba(236, 240, 246, 255),
     text_main: rgba(236, 240, 246, 255),
     text_dim: rgba(146, 154, 166, 255),
     badge_bg: rgba(30, 92, 58, 255),
@@ -103,10 +109,18 @@ pub const PAPER: SkinPalette = SkinPalette {
     panel_head: rgba(238, 234, 224, 255),
     line: rgba(22, 22, 26, 255),
     track: rgba(207, 201, 187, 255),
-    menu_sel: rgba(214, 69, 43, 255),
+    // The red is deep enough that paper-white ink clears 4.8:1 on it; at the
+    // old (214, 69, 43) nothing reached 4.2:1, so every label on a selection
+    // read as a smudge.
+    menu_sel: rgba(196, 54, 32, 255),
     green: rgba(22, 22, 26, 255),
     primary: rgba(22, 22, 26, 255),
     accent: rgba(214, 69, 43, 255),
+    // Ink on paper is nearly black, which is also the pill fill, so the two
+    // surfaces carry their own ink: printed white on the red capsule and on
+    // the black button.
+    on_sel: rgba(246, 243, 236, 255),
+    on_primary: rgba(246, 243, 236, 255),
     text_main: rgba(22, 22, 26, 255),
     text_dim: rgba(120, 114, 101, 255),
     badge_bg: rgba(214, 69, 43, 255),
@@ -130,6 +144,8 @@ pub const POCKET: SkinPalette = SkinPalette {
     green: rgba(183, 239, 154, 255),
     primary: rgba(34, 84, 52, 255),
     accent: rgba(183, 239, 154, 255),
+    on_sel: rgba(223, 255, 190, 255),
+    on_primary: rgba(223, 255, 190, 255),
     text_main: rgba(223, 255, 190, 255),
     text_dim: rgba(108, 152, 118, 255),
     badge_bg: rgba(34, 84, 52, 255),
@@ -152,6 +168,8 @@ pub const AURORA: SkinPalette = SkinPalette {
     green: rgba(103, 232, 249, 255),
     primary: rgba(99, 102, 241, 255),
     accent: rgba(165, 180, 252, 255),
+    on_sel: rgba(238, 240, 250, 255),
+    on_primary: rgba(238, 240, 250, 255),
     text_main: rgba(238, 240, 250, 255),
     text_dim: rgba(148, 152, 184, 255),
     badge_bg: rgba(30, 64, 82, 255),
@@ -162,6 +180,44 @@ pub const AURORA: SkinPalette = SkinPalette {
 
 /// Palette names, in settings order.
 pub const SKINS: [SkinPalette; 4] = [DECK, PAPER, POCKET, AURORA];
+
+/// Relative luminance of a packed ABGR colour; alpha is ignored because every
+/// chrome colour is painted over an opaque surface.
+///
+/// Gamma 2 instead of the WCAG sRGB curve: two multiplies per channel, no
+/// `powf`, so the guard costs nothing in the frame path and stays off libm
+/// (Vita's newlib needs an explicit `-lm` for `powf`). Ratios come out a bit
+/// higher than the sRGB table; only the ordering and the guard threshold have
+/// to hold, and they do on every shipped palette.
+fn luminance(c: u32) -> f32 {
+    fn channel(v: u32) -> f32 {
+        let s = (v & 0xFF) as f32 / 255.0;
+        s * s
+    }
+    0.2126 * channel(c) + 0.7152 * channel(c >> 8) + 0.0722 * channel(c >> 16)
+}
+
+/// WCAG contrast ratio between two opaque colours, 1.0 … 21.0.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Lowest legible ratio for the deck. Every label is drawn at 2x (16 px type
+/// on a 32 px grid), which WCAG scores as large text: 3.0 is the bar.
+pub const MIN_CONTRAST: f32 = 3.0;
+
+/// `want` when it reads against `bg`, else `fallback`. Guards against a skin
+/// that reuses one colour as both a surface and its own ink, which is how the
+/// paper skin shipped an invisible button label.
+pub fn legible(bg: u32, want: u32, fallback: u32) -> u32 {
+    if contrast(bg, want) >= MIN_CONTRAST {
+        want
+    } else {
+        fallback
+    }
+}
 
 // Legacy aliases: the constants the chrome was built on. Tests and lib.rs
 // reached for these directly; they now point at the default skin so the old
@@ -487,9 +543,10 @@ impl Ui {
             draw_text(fb, end + 24, 14, clip_text(cat, 200, 2), sk.text_dim, 2);
         }
         if !counter.is_empty() {
+            // Top-right corner. Centring it (v0.50) left it stranded in a
+            // strip that has no right-hand content, reading as a list caption.
             let cw = text_width(counter, 2);
-            let cx = RAIL_W + (SCREEN_WIDTH as i32 - RAIL_W - cw) / 2;
-            draw_text(fb, cx, 14, counter, sk.accent, 2);
+            draw_text(fb, SCREEN_WIDTH as i32 - PAD - cw, 14, counter, sk.accent, 2);
         }
 
         // Bottom strip: hint left, action captions right (the pills themselves
@@ -549,7 +606,7 @@ impl Ui {
             if on {
                 fill_round(fb, cx, cy, CELL, CELL, [CELL_R; 4], sk.menu_sel);
             }
-            let ink = if on { sk.text_main } else { sk.text_dim };
+            let ink = if on { sk.on_sel } else { sk.text_dim };
             let cut = if on { sk.menu_sel } else { sk.panel_bg };
             draw_icon(fb, idx, RAIL_W / 2 - 12, cy + (CELL - 24) / 2, ink, cut);
         }
@@ -607,13 +664,17 @@ impl Ui {
                 let dy = iy + (ROW_H - 2 - DOT_D) / 2;
                 fill_round(fb, x + 12, dy, DOT_D, DOT_D, [DOT_R; 4], sk.green);
             }
-            let color = if is_sel { sk.text_main } else { sk.text_dim };
+            let color = if is_sel { sk.on_sel } else { sk.text_dim };
             let value_w = item.value.as_deref().map(|v| text_width(v, 2) + 20).unwrap_or(0);
             let label = clip_text(&item.label, row_w - 36 - value_w, 2);
             draw_text(fb, x + 32, iy + (ROW_H - 18) / 2, label, color, 2);
             if let Some(value) = item.value.as_deref() {
                 let vx = x + row_w - 14 - text_width(value, 2);
-                let val_color = if is_sel { sk.accent } else { sk.text_dim };
+                let val_color = if is_sel {
+                    legible(sk.menu_sel, sk.accent, sk.on_sel)
+                } else {
+                    sk.text_dim
+                };
                 draw_text(fb, vx, iy + (ROW_H - 18) / 2, value, val_color, 2);
             }
         }
@@ -678,12 +739,30 @@ impl Ui {
 
         let secondary = format!("\u{25B3} {}", text::BTN_SETTINGS);
         round_frame(fb, sx, by, sw, PILL_H, PILL_R, sk.line, sk.panel_head);
-        self.center_label(fb, sx, by, sw, PILL_H, &secondary, sk.text_main);
+        self.center_label(
+            fb,
+            sx,
+            by,
+            sw,
+            PILL_H,
+            &secondary,
+            sk.text_main,
+            legible(sk.panel_head, sk.green, sk.text_main),
+        );
 
         if let Some((px, pw)) = primary_rect {
             let primary = format!("\u{00D7} {}", info.primary);
             fill_round(fb, px, by, pw, PILL_H, [PILL_R; 4], sk.primary);
-            self.center_label(fb, px, by, pw, PILL_H, &primary, sk.text_main);
+            self.center_label(
+                fb,
+                px,
+                by,
+                pw,
+                PILL_H,
+                &primary,
+                sk.on_primary,
+                legible(sk.primary, sk.green, sk.on_primary),
+            );
         }
     }
 
@@ -808,11 +887,22 @@ impl Ui {
     /// Flat solid pill: one fill, no rim, no top rule, so the label is the
     /// only thing on it.
     fn button(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str) {
-        fill_round(fb, x, y, w, h, [PILL_R.min(h / 2); 4], self.skin.primary);
-        self.center_label(fb, x, y, w, h, label, self.skin.text_main);
+        let sk = self.skin;
+        fill_round(fb, x, y, w, h, [PILL_R.min(h / 2); 4], sk.primary);
+        self.center_label(
+            fb,
+            x,
+            y,
+            w,
+            h,
+            label,
+            sk.on_primary,
+            legible(sk.primary, sk.green, sk.on_primary),
+        );
     }
 
-    fn center_label(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str, color: u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn center_label(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str, color: u32, key_color: u32) {
         let tw = text_width(label, 2);
         let start_x = x + (w - tw).max(2) / 2;
         let start_y = y + (h - 16) / 2;
@@ -822,7 +912,7 @@ impl Ui {
             if matches!(first, '\u{00D7}' | '\u{25B3}' | '\u{25A1}' | '\u{25CB}') && chars.as_str().starts_with(' ') {
                 let mut buf = [0u8; 4];
                 let s = first.encode_utf8(&mut buf);
-                let next_x = draw_text(fb, start_x, start_y, s, self.skin.green, 2);
+                let next_x = draw_text(fb, start_x, start_y, s, key_color, 2);
                 draw_text(fb, next_x, start_y, chars.as_str(), color, 2);
                 return;
             }
@@ -916,13 +1006,18 @@ impl Ui {
                 // on the selected row too, matching the other column.
                 fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 8, [ROW_R; 4], sk.menu_sel);
             }
-            let label_color = if is_sel { sk.accent } else { sk.text_dim };
+            let label_color = if is_sel {
+                legible(sk.menu_sel, sk.accent, sk.on_sel)
+            } else {
+                sk.text_dim
+            };
             draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), label_color, 2);
             // Boolean rows read as plain text like every other field: the
             // user asked for the switch graphic gone (v0.47), and the bottom
             // chip strip already offers 关/开 as direct taps.
             if !row.value.is_empty() {
-                draw_text(fb, fx, fy + 22, clip_text(&row.value, col_w - 20, 2), sk.text_main, 2);
+                let value_color = if is_sel { sk.on_sel } else { sk.text_main };
+                draw_text(fb, fx, fy + 22, clip_text(&row.value, col_w - 20, 2), value_color, 2);
             }
             fill_rect(fb, fx, fy + FIELD_H - 6, col_w - 12, 1, sk.line);
         }
@@ -970,7 +1065,7 @@ impl Ui {
             } else {
                 round_frame(fb, cx, by, w, PILL_H, PILL_R, sk.line, sk.panel_head);
             }
-            let ink = if on { sk.text_main } else { sk.text_dim };
+            let ink = if on { sk.on_sel } else { sk.text_dim };
             draw_text(fb, cx + CHIP_PAD, by + (PILL_H - 16) / 2, label, ink, 2);
             cx += w + 8;
         }
@@ -999,13 +1094,18 @@ impl Ui {
             if is_sel {
                 fill_round(fb, x, iy, row_w, ROW_H - 2, [ROW_R; 4], sk.menu_sel);
             }
-            let color = if is_sel { sk.text_main } else { sk.text_dim };
+            let color = if is_sel { sk.on_sel } else { sk.text_dim };
             let value_w = if item.value.is_empty() { 0 } else { text_width(&item.value, 2) + 20 };
             draw_text(fb, x + 14, iy + (ROW_H - 18) / 2, clip_text(&item.label, row_w - 28 - value_w, 2), color, 2);
             if !item.value.is_empty() {
                 let v = clip_text(&item.value, row_w / 2, 2);
                 let vx = x + row_w - 14 - text_width(v, 2);
-                draw_text(fb, vx, iy + (ROW_H - 18) / 2, v, sk.accent, 2);
+                let vc = if is_sel {
+                    legible(sk.menu_sel, sk.accent, sk.on_sel)
+                } else {
+                    sk.accent
+                };
+                draw_text(fb, vx, iy + (ROW_H - 18) / 2, v, vc, 2);
             }
         }
     }
@@ -1041,7 +1141,16 @@ impl Ui {
         let w = text_width(&label, 2) + 2 * PILL_PAD;
         let x = SCREEN_WIDTH as i32 - PAD - w;
         fill_round(fb, x, by, w, PILL_H, [PILL_R; 4], sk.primary);
-        self.center_label(fb, x, by, w, PILL_H, &label, sk.text_main);
+        self.center_label(
+            fb,
+            x,
+            by,
+            w,
+            PILL_H,
+            &label,
+            sk.on_primary,
+            legible(sk.primary, sk.green, sk.on_primary),
+        );
     }
     // -- in-game chrome -----------------------------------------------------
 
@@ -2047,5 +2156,65 @@ mod tests {
                 assert!(gap >= 60, "{name} ink {ink_l} is lost on ground {ground} for {palette:?}");
             }
         }
+    }
+
+    /// Every ink the chrome paints on a filled surface must clear the 3:1 bar.
+    /// The paper skin used to set `accent == menu_sel` and `primary ==
+    /// text_main`, which painted a red label on a red capsule and a black
+    /// button label on a black pill — both invisible on hardware.
+    #[test]
+    fn every_skin_keeps_its_surface_ink_legible() {
+        for sk in SKINS {
+            let pairs = [
+                ("selection label", sk.menu_sel, sk.on_sel),
+                (
+                    "selection value",
+                    sk.menu_sel,
+                    legible(sk.menu_sel, sk.accent, sk.on_sel),
+                ),
+                (
+                    "selection field label",
+                    sk.menu_sel,
+                    legible(sk.menu_sel, sk.accent, sk.on_sel),
+                ),
+                ("primary label", sk.primary, sk.on_primary),
+                (
+                    "primary key glyph",
+                    sk.primary,
+                    legible(sk.primary, sk.green, sk.on_primary),
+                ),
+                (
+                    "outlined pill key glyph",
+                    sk.panel_head,
+                    legible(sk.panel_head, sk.green, sk.text_main),
+                ),
+                ("card value", sk.panel_bg, sk.text_main),
+                ("card label", sk.panel_bg, sk.text_dim),
+                ("counter", sk.panel_bg, sk.accent),
+                ("detail title", sk.panel_bg, sk.accent),
+                ("hint key", sk.bar_bg, sk.green),
+                ("hint text", sk.bar_bg, sk.text_dim),
+                ("empty-state text", sk.menu_bg, sk.text_dim),
+            ];
+            for (name, bg, ink) in pairs {
+                let ratio = contrast(bg, ink);
+                assert!(
+                    ratio >= MIN_CONTRAST,
+                    "{name} {ink:#010x} on {bg:#010x} is {ratio:.2}:1 in {sk:?}"
+                );
+            }
+        }
+    }
+
+    /// The guard itself has to fire only when the wanted ink really is lost.
+    #[test]
+    fn legible_falls_back_only_when_the_ink_would_disappear() {
+        let bg = PAPER.menu_sel;
+        assert_eq!(legible(bg, PAPER.accent, PAPER.on_sel), PAPER.on_sel);
+        assert_eq!(legible(bg, PAPER.on_sel, 0), PAPER.on_sel);
+        // Deck's amber reads on its blue capsule, so the accent survives.
+        assert_eq!(legible(DECK.menu_sel, DECK.accent, DECK.on_sel), DECK.accent);
+        assert!(contrast(0xFF000000, 0xFFFFFFFF) > 20.0);
+        assert!((contrast(PAPER.menu_bg, PAPER.menu_bg) - 1.0).abs() < 0.001);
     }
 }
