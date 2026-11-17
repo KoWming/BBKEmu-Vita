@@ -481,27 +481,57 @@ impl Ui {
 
         // Title, category, counter.
         let tx = RAIL_W + 18;
-        let end = draw_text(fb, tx, 14, clip_text(title, 300, 2), sk.text_main, 2);
+        let end = draw_text(fb, tx, 14, clip_text(title, 240, 2), sk.text_main, 2);
         if !cat.is_empty() {
             fill_rect(fb, end + 12, 14, 1, 16, sk.line);
-            draw_text(fb, end + 24, 14, clip_text(cat, 300, 2), sk.text_dim, 2);
+            draw_text(fb, end + 24, 14, clip_text(cat, 200, 2), sk.text_dim, 2);
         }
         if !counter.is_empty() {
             let cw = text_width(counter, 2);
-            draw_text(fb, SCREEN_WIDTH as i32 - PAD - cw, 14, counter, sk.accent, 2);
+            let cx = RAIL_W + (SCREEN_WIDTH as i32 - RAIL_W - cw) / 2;
+            draw_text(fb, cx, 14, counter, sk.accent, 2);
         }
 
         // Bottom strip: hint left, action captions right (the pills themselves
         // are drawn by the page, which knows which actions are live).
         if !hint.is_empty() {
-            draw_text(
+            self.draw_hint_line(
                 fb,
                 RAIL_W + 18,
                 SCREEN_HEIGHT as i32 - BOTTOM_H + 10,
-                clip_text(hint, SCREEN_WIDTH as i32 - RAIL_W - 300, 2),
-                sk.text_dim,
-                2,
+                SCREEN_WIDTH as i32 - RAIL_W - 300,
+                hint,
             );
+        }
+    }
+
+    /// Draws a bottom footer hint line with key symbols highlighted in `self.skin.green`.
+    fn draw_hint_line(&self, fb: &mut [u32], x: i32, y: i32, max_w: i32, hint: &str) {
+        let sk = self.skin;
+        let clipped = clip_text(hint, max_w, 2);
+        let mut cur_x = x;
+        let mut first = true;
+        for pair in clipped.split("   ") {
+            if !first {
+                cur_x = draw_text(fb, cur_x, y, "   ", sk.text_dim, 2);
+            }
+            first = false;
+            if let Some(space_idx) = pair.find(' ') {
+                let key = &pair[..space_idx];
+                let rest = &pair[space_idx..];
+                let is_key = matches!(
+                    key,
+                    "×" | "□" | "△" | "○" | "上下" | "左右" | "L/R" | "START" | "SELECT" | "↑↓" | "←→"
+                ) || key.starts_with('\u{00D7}')
+                    || key.starts_with('\u{25B3}')
+                    || key.starts_with('\u{25A1}')
+                    || key.starts_with('\u{25CB}');
+                let key_color = if is_key { sk.green } else { sk.text_dim };
+                cur_x = draw_text(fb, cur_x, y, key, key_color, 2);
+                cur_x = draw_text(fb, cur_x, y, rest, sk.text_dim, 2);
+            } else {
+                cur_x = draw_text(fb, cur_x, y, pair, sk.text_dim, 2);
+            }
         }
     }
 
@@ -546,7 +576,7 @@ impl Ui {
             fb,
             0,
             title,
-            "",
+            "GAM · 步步高",
             &format!("{} / {}", (selected + 1).min(items.len()), items.len()),
             hint,
         );
@@ -583,7 +613,8 @@ impl Ui {
             draw_text(fb, x + 32, iy + (ROW_H - 18) / 2, label, color, 2);
             if let Some(value) = item.value.as_deref() {
                 let vx = x + row_w - 14 - text_width(value, 2);
-                draw_text(fb, vx, iy + (ROW_H - 18) / 2, value, sk.text_dim, 2);
+                let val_color = if is_sel { sk.accent } else { sk.text_dim };
+                draw_text(fb, vx, iy + (ROW_H - 18) / 2, value, val_color, 2);
             }
         }
 
@@ -783,7 +814,20 @@ impl Ui {
 
     fn center_label(&self, fb: &mut [u32], x: i32, y: i32, w: i32, h: i32, label: &str, color: u32) {
         let tw = text_width(label, 2);
-        draw_text(fb, x + (w - tw).max(2) / 2, y + (h - 16) / 2, label, color, 2);
+        let start_x = x + (w - tw).max(2) / 2;
+        let start_y = y + (h - 16) / 2;
+
+        let mut chars = label.chars();
+        if let Some(first) = chars.next() {
+            if matches!(first, '\u{00D7}' | '\u{25B3}' | '\u{25A1}' | '\u{25CB}') && chars.as_str().starts_with(' ') {
+                let mut buf = [0u8; 4];
+                let s = first.encode_utf8(&mut buf);
+                let next_x = draw_text(fb, start_x, start_y, s, self.skin.green, 2);
+                draw_text(fb, next_x, start_y, chars.as_str(), color, 2);
+                return;
+            }
+        }
+        draw_text(fb, start_x, start_y, label, color, 2);
     }
 
     // -- settings page ------------------------------------------------------
@@ -833,7 +877,7 @@ impl Ui {
             fb,
             nav,
             title,
-            "", // the deck put the category here; the pages have no stable one
+            if grid { "BBKEMU" } else { "" },
             &format!("{} / {}", selected + 1, rows.len()),
             if grid { "" } else { hint },
         );
@@ -866,12 +910,14 @@ impl Ui {
             if fy + FIELD_H > CONTENT_BOTTOM {
                 break;
             }
-            if idx == selected {
+            let is_sel = idx == selected;
+            if is_sel {
                 // Capsule ends above the hairline so the rule stays visible
                 // on the selected row too, matching the other column.
                 fill_round(fb, fx - 8, fy - 2, col_w + 16, FIELD_H - 8, [ROW_R; 4], sk.menu_sel);
             }
-            draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), sk.text_dim, 2);
+            let label_color = if is_sel { sk.accent } else { sk.text_dim };
+            draw_text(fb, fx, fy + 4, clip_text(&row.label, col_w - 20, 2), label_color, 2);
             // Boolean rows read as plain text like every other field: the
             // user asked for the switch graphic gone (v0.47), and the bottom
             // chip strip already offers 关/开 as direct taps.
@@ -891,13 +937,12 @@ impl Ui {
             }
         }
         if !chips && !hint.is_empty() {
-            draw_text(
+            self.draw_hint_line(
                 fb,
                 RAIL_W + 18,
                 SCREEN_HEIGHT as i32 - BOTTOM_H + (BOTTOM_H - 16) / 2,
-                clip_text(hint, SCREEN_WIDTH as i32 - RAIL_W - 36, 2),
-                self.skin.text_dim,
-                2,
+                SCREEN_WIDTH as i32 - RAIL_W - 36,
+                hint,
             );
         }
     }
@@ -1679,23 +1724,37 @@ mod tests {
         assert_ne!(px(&buffer, bx, by), DECK.primary, "pill corner is cut back");
         assert_eq!(px(&buffer, bx + PILL_R, by + 1), DECK.primary, "pill body is a solid fill");
 
+        assert_ne!(px(&buffer, bx + PILL_R, by), DECK.green, "pill top rim has no accent strip");
+        assert_ne!(px(&buffer, bx + PILL_R, by + PILL_H - 1), DECK.green, "pill bottom rim has no accent strip");
+        let mut has_green_glyph = false;
         for y in by..by + PILL_H {
             for x in bx..bx + pw {
                 let p = px(&buffer, x, y);
-                assert_ne!(p, DECK.green, "accent strip on the pill at ({x},{y})");
                 assert_ne!(p, MENU_SEL, "selection colour on the pill at ({x},{y})");
+                if p == DECK.green {
+                    has_green_glyph = true;
+                }
             }
         }
+        assert!(has_green_glyph, "key glyph on the pill must be highlighted with green");
 
         // The shared helper (save page CTA) is the same flat capsule.
         let mut buffer = fb();
         ui.button(&mut buffer, 40, 60, 260, 44, "\u{00D7} 返回列表");
         assert_eq!(px(&buffer, 40 + 22, 61), DECK.primary, "cta is a solid fill");
+        assert_ne!(px(&buffer, 40 + 22, 60), DECK.green, "cta top rim has no accent strip");
+        assert_ne!(px(&buffer, 40 + 22, 103), DECK.green, "cta bottom rim has no accent strip");
+        let mut cta_has_green = false;
         for y in 60..104 {
             for x in 40..300 {
-                assert_ne!(px(&buffer, x, y), DECK.green, "cta rim at ({x},{y})");
+                let p = px(&buffer, x, y);
+                assert_ne!(p, MENU_SEL, "selection colour on cta at ({x},{y})");
+                if p == DECK.green {
+                    cta_has_green = true;
+                }
             }
         }
+        assert!(cta_has_green, "cta key glyph must be highlighted with green");
     }
 
     /// The settings grid paints the selected field as a capsule, values as
