@@ -1,5 +1,7 @@
 //! Main emulator orchestrator
 
+use std::collections::VecDeque;
+
 use anyhow::{bail, ensure, Result};
 
 use crate::audio::Audio;
@@ -56,6 +58,16 @@ pub struct Emulator {
     /// checks (HLE far return, BRK = game exit). Breakpoint debugging
     /// tools can turn this off to restore the fully instrumented path.
     fast_step: bool,
+    /// Ring buffer of recently executed program counters.
+    ///
+    /// Empty (and free) unless [`Emulator::start_pc_trace`] asked for one;
+    /// it exists so a rare runaway jump can be replayed after the fact on a
+    /// target where no interactive debugger is available.
+    pc_trace: VecDeque<u16>,
+    /// Capacity of `pc_trace`; zero means tracing is off.
+    pc_trace_cap: usize,
+    /// Opcode byte seen at each recorded PC, packed as `pc << 8 | opcode`.
+    pc_trace_ops: VecDeque<u16>,
 }
 
 struct HleFarCall {
@@ -89,6 +101,9 @@ impl Emulator {
             timer_cycle_remainder: 0,
             hle_far_calls: Vec::new(),
             fast_step: true,
+            pc_trace: VecDeque::new(),
+            pc_trace_cap: 0,
+            pc_trace_ops: VecDeque::new(),
         }
     }
 
@@ -169,20 +184,15 @@ impl Emulator {
         self.cpu.memory_mut().bank_switch.set(0xB, data_bank + 2);
         self.cpu.memory_mut().bank_switch.set(0xC, data_bank + 3);
 
-        // Setup save area (offset differs between models)
-        let save_base = if self.model.bank_sys_d == 0x0E88 {
-            0x8000 // A4988
-        } else {
-            0x7000 // A4980
-        };
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xF8] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xF9] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFA] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFB] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFC] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFD] = 0x02;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFE] = 0x03;
-        self.cpu.memory_mut().flash[flash_base + save_base + 0xFF] = 0x02;
+        // The upstream code poked an 8-byte "save area" signature at
+        // `flash_base + save_base + 0xF8` (0xF0F8 for A4980, 0x100F8 for
+        // A4988).  That address is inside the game payload window that starts
+        // at 0xD000, so for games whose loadable image is longer than 0x20F8
+        // bytes the poke overwrites live code.  魔塔 is one of them: the bytes
+        // it clobbered are the tail of its flash-write helper, which then runs
+        // into `02 02 ...` (an NMOS JAM opcode our CPU steps over) and jumps
+        // into zeroed RAM, where a BRK ends the "game".  The signature is not
+        // read back by anything we emulate, so it is not written at all.
 
         // Set system control
         self.cpu.memory_mut().write(0x2029, 0x0D);
@@ -323,6 +333,16 @@ impl Emulator {
         crate::graphics_compat::prepare(&mut self.cpu);
         let pc = self.cpu.pc();
 
+        if self.pc_trace_cap != 0 {
+            if self.pc_trace.len() == self.pc_trace_cap {
+                self.pc_trace.pop_front();
+                self.pc_trace_ops.pop_front();
+            }
+            self.pc_trace.push_back(pc);
+            let opcode = self.cpu.memory().read(pc) as u16;
+            self.pc_trace_ops.push_back(opcode);
+        }
+
         if pc == HLE_FAR_RETURN {
             if let Some(call) = self.hle_far_calls.pop() {
                 for (index, bank) in call.banks.into_iter().enumerate() {
@@ -412,6 +432,32 @@ impl Emulator {
     /// Whether the fast execution path is enabled.
     pub fn fast_step(&self) -> bool {
         self.fast_step
+    }
+
+    /// Begin recording the last `capacity` program counters.
+    ///
+    /// Cheap per-instruction (one push, one pop) and off by default; the
+    /// trace is a debugging aid for runaway jumps, not a feature of the
+    /// emulation itself.
+    pub fn start_pc_trace(&mut self, capacity: usize) {
+        self.pc_trace = VecDeque::with_capacity(capacity.min(1 << 20));
+        self.pc_trace_cap = capacity.min(1 << 20);
+    }
+
+    /// Stop recording and drop what was recorded.
+    pub fn stop_pc_trace(&mut self) {
+        self.pc_trace.clear();
+        self.pc_trace_cap = 0;
+    }
+
+    /// Recently executed program counters, oldest first.
+    pub fn pc_trace(&self) -> impl Iterator<Item = u16> + '_ {
+        self.pc_trace.iter().copied()
+    }
+
+    /// Opcode byte fetched at each traced program counter, oldest first.
+    pub fn pc_trace_opcodes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.pc_trace_ops.iter().map(|v| *v as u8)
     }
 
     fn handle_interrupts(&mut self) {

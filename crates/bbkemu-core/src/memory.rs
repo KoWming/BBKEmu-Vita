@@ -285,11 +285,6 @@ impl Memory {
         if addr == registers::PB {
             self.ram[addr as usize] = 0;
         }
-
-        // Prevent auto power off
-        if addr == 0x2028 {
-            self.ram[addr as usize] = 0xFF;
-        }
     }
 
     /// Read a 16-bit value (little-endian)
@@ -445,6 +440,20 @@ impl Memory {
     fn write_physical(&mut self, addr: u32, val: u8) {
         if addr < 0x8000 {
             // RAM
+            //
+            // 0x2028 is the OS idle countdown (seconds). The OS decrements it
+            // once a second and, when it reaches zero, sets 0x201E bit 4: a
+            // power-off request. The machine then ends the running game, which
+            // the emulator surfaces as "game exited" - a real handheld switching
+            // itself off, which is not something we want to reproduce while
+            // somebody is playing. Keep the countdown from reaching zero so the
+            // request is never raised; every other value still passes through,
+            // so the OS keeps counting normally.
+            let val = if addr == 0x2028 && val == 0 {
+                0xFF
+            } else {
+                val
+            };
             self.ram[addr as usize] = val;
         } else if (0x200000..0x400000).contains(&addr) {
             // Flash
@@ -762,6 +771,26 @@ mod tests {
         assert_eq!(Bus::get_byte(&mut memory, registers::DATA1), 0x56);
         assert_eq!(Bus::get_byte(&mut memory, registers::DATA1), 0x56);
         assert_eq!(memory.ram[registers::ADDR1L as usize], 0x00);
+    }
+
+    #[test]
+    fn idle_countdown_cannot_reach_the_power_off_request() {
+        let mut memory = Memory::new();
+        memory.init();
+
+        memory.write(0x2028, 5);
+        assert_eq!(
+            memory.ram[0x2028], 5,
+            "ordinary countdown values pass through"
+        );
+        memory.write(0x2028, 1);
+        assert_eq!(memory.ram[0x2028], 1);
+
+        // The OS decrements this once a second and raises the power-off request
+        // (0x201E bit 4) when it reaches zero; wrap it instead so a game is never
+        // interrupted by the handheld trying to switch itself off.
+        memory.write(0x2028, 0);
+        assert_eq!(memory.ram[0x2028], 0xFF);
     }
 
     #[test]
