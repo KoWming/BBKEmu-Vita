@@ -2074,7 +2074,14 @@ mod preview_tests {
         let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
             return;
         };
-        let cfg = Config::default();
+        // Keep the preview self-consistent: BBKEMU_SKIN=paper should show
+        // 「皮肤 / 纸面」 in the settings row, not the default skin's name.
+        let mut cfg = Config::default();
+        if let Some(skin) =
+            std::env::var("BBKEMU_SKIN").ok().and_then(|n| crate::config::Skin::parse(n.trim()))
+        {
+            cfg.skin = skin;
+        }
         let rows = settings_rows(&cfg, true);
         let selected: usize = std::env::var("BBKEMU_SEL")
             .ok()

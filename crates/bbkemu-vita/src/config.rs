@@ -85,7 +85,7 @@ impl Skin {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "deck" => Some(Self::Deck),
             "paper" => Some(Self::Paper),
