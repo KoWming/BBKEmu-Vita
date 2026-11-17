@@ -112,7 +112,7 @@ impl FrameBuffer {
         #[cfg(target_os = "vita")]
         unsafe {
             let dst = self.scanout.1 as *mut u32;
-            std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), dst, self.pixels.len());
+            copy_to_scanout(self.pixels.as_ptr(), dst, self.pixels.len());
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             dst.cast()
         }
@@ -120,6 +120,28 @@ impl FrameBuffer {
         {
             self.pixels.as_mut_ptr().cast()
         }
+    }
+}
+
+/// Move one finished frame into the display block.
+///
+/// The scanout block lives in CDRAM: non-cacheable, so every store is its own
+/// bus transaction and a word-at-a-time copy of 2 MB dominates the frame on
+/// hardware. The buffer is 256 KiB aligned and a row is 3840 bytes (a multiple
+/// of 16), so the whole frame moves in 16-byte stores instead - a quarter of
+/// the transactions, and each one fills a complete 128-bit line pair.
+///
+/// # Safety
+/// `src` must point at `words` readable `u32`s; `dst` at `words` writable
+/// `u32`s, 16-byte aligned. `words` must be a multiple of four.
+#[inline]
+unsafe fn copy_to_scanout(src: *const u32, dst: *mut u32, words: usize) {
+    debug_assert_eq!(words % 4, 0, "scanout copy needs whole 16-byte chunks");
+    let mut i = 0;
+    while i + 4 <= words {
+        let quad = std::ptr::read(src.add(i).cast::<[u32; 4]>());
+        std::ptr::write(dst.add(i).cast::<[u32; 4]>(), quad);
+        i += 4;
     }
 }
 
@@ -295,6 +317,12 @@ extern "C" {
     ) -> SceUID;
     fn sceKernelGetMemBlockBase(block: SceUID, base: *mut *mut c_void) -> c_int;
     fn sceKernelFreeMemBlock(block: SceUID) -> c_int;
+    fn scePowerSetArmClockFrequency(freq: c_int) -> c_int;
+    fn scePowerSetBusClockFrequency(freq: c_int) -> c_int;
+    fn scePowerSetGpuClockFrequency(freq: c_int) -> c_int;
+    fn scePowerSetGpuXbarClockFrequency(freq: c_int) -> c_int;
+    fn scePowerGetArmClockFrequency() -> c_int;
+    fn scePowerGetBusClockFrequency() -> c_int;
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -377,6 +405,24 @@ mod host_stubs {
     pub unsafe fn sceKernelFreeMemBlock(_block: SceUID) -> c_int {
         unimplemented!("host build")
     }
+    pub unsafe fn scePowerSetArmClockFrequency(_freq: c_int) -> c_int {
+        unimplemented!("host build")
+    }
+    pub unsafe fn scePowerSetBusClockFrequency(_freq: c_int) -> c_int {
+        unimplemented!("host build")
+    }
+    pub unsafe fn scePowerSetGpuClockFrequency(_freq: c_int) -> c_int {
+        unimplemented!("host build")
+    }
+    pub unsafe fn scePowerSetGpuXbarClockFrequency(_freq: c_int) -> c_int {
+        unimplemented!("host build")
+    }
+    pub unsafe fn scePowerGetArmClockFrequency() -> c_int {
+        unimplemented!("host build")
+    }
+    pub unsafe fn scePowerGetBusClockFrequency() -> c_int {
+        unimplemented!("host build")
+    }
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -399,6 +445,28 @@ pub fn now_micros() -> u64 {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64
+    }
+}
+
+/// Ask the kernel for the fastest clocks it will grant.
+///
+/// A homebrew process starts on the conservative profile (333 MHz ARM /
+/// 166 MHz bus), while the emulator's frame is pure integer work plus a 2 MB
+/// uncached copy - both scale with the ARM and BUS clock. The kernel silently
+/// clamps a frequency it does not support, so ask for the documented maximum
+/// and report what actually stuck (the value is shown on the diagnostics HUD).
+pub fn request_max_clocks() -> (c_int, c_int) {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        scePowerSetArmClockFrequency(444);
+        scePowerSetBusClockFrequency(222);
+        scePowerSetGpuClockFrequency(222);
+        scePowerSetGpuXbarClockFrequency(222);
+        (scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency())
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        (0, 0)
     }
 }
 

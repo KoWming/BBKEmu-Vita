@@ -16,12 +16,14 @@
 
 mod cjk_data;
 mod cjk_font;
-mod config;
+pub mod config;
 mod input_map;
 mod latin_font;
 mod persistence;
 #[cfg(test)]
 mod behavior_tests;
+#[cfg(test)]
+mod perf_tests;
 mod text;
 mod ui;
 mod vita;
@@ -55,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.53";
+const BUILD_TAG: &str = "BBKEMU V0.54";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -186,6 +188,88 @@ struct AppState {
     /// Primary pill label drawn on the games page last frame; the touch hit
     /// test needs it before the next compose can rebuild the panel.
     menu_primary: String,
+    /// Scratch rows for the LCD upscale, reused instead of re-allocated.
+    blit: BlitScratch,
+    /// Per-stage frame cost, shown by the diagnostics HUD.
+    perf: Perf,
+    /// ARM/BUS clock in MHz the kernel granted at startup (0 on host builds).
+    clocks: (i32, i32),
+}
+
+/// Where one frame's microseconds went.
+///
+/// The Vita has 16_667 us per frame, and vblank quantises whatever we do: a
+/// frame that overruns by a single microsecond costs a whole extra period, so
+/// the loop snaps to 60/30/20/15 fps. Knowing *which* stage ate the budget is
+/// the difference between tuning and guessing, so every frame accumulates its
+/// stage costs here and the HUD shows the average once a second.
+#[derive(Default, Clone, Copy)]
+struct Perf {
+    input: u32,
+    emulate: u32,
+    audio: u32,
+    decode: u32,
+    blit: u32,
+    chrome: u32,
+    present: u32,
+    wait: u32,
+    idle: u32,
+    frames: u32,
+    /// Consecutive frame budgets that came in over 17 ms; auto-shows the HUD.
+    slow: u32,
+    /// Whether the HUD is on because the machine is too slow to hit 60.
+    auto: bool,
+    /// Milliseconds per stage over the last complete window, in the order
+    /// `emulate, decode, blit, chrome, present, wait, idle`.
+    ///
+    /// Snapshotted on window boundaries so the on-screen numbers hold still
+    /// instead of ramping up as the current window fills.
+    avg: [f32; 7],
+}
+
+impl Perf {
+    const WINDOW: u32 = 60;
+
+    /// Fold the frame totals into "ms per stage" and decide about the HUD.
+    fn tick(&mut self, frame_us: u64) {
+        self.frames += 1;
+        if self.frames < Self::WINDOW {
+            return;
+        }
+        let avg_us = frame_us.max(1);
+        if avg_us > 17_000 {
+            self.slow = self.slow.saturating_add(1);
+            if self.slow >= 2 {
+                self.auto = true;
+            }
+        } else {
+            self.slow = 0;
+            if avg_us < 15_500 {
+                self.auto = false;
+            }
+        }
+        let window = Self::WINDOW as f32 * 1000.0;
+        self.avg = [
+            self.emulate as f32 / window,
+            self.decode as f32 / window,
+            self.blit as f32 / window,
+            self.chrome as f32 / window,
+            self.present as f32 / window,
+            self.wait as f32 / window,
+            self.idle as f32 / window,
+        ];
+        self.frames = 0;
+        self.input = 0;
+        self.emulate = 0;
+        self.audio = 0;
+        self.decode = 0;
+        self.blit = 0;
+        self.chrome = 0;
+        self.present = 0;
+        self.wait = 0;
+        self.idle = 0;
+    }
+
 }
 
 /// The START menu has three pages: the game list, the settings panel and the
@@ -298,6 +382,9 @@ fn app_new() -> Box<AppState> {
         next_key_repeat_us: 0,
         prev_touch_down: false,
         menu_primary: String::new(),
+        blit: BlitScratch::default(),
+        perf: Perf::default(),
+        clocks: request_max_clocks(),
     });
 
     // Apply persisted settings that only matter through side effects.
@@ -689,6 +776,8 @@ fn run_frame(state: &mut AppState) {
         handle_menu_touch(state, x, y);
     }
     process_input(state, buttons, touch_key, now_us);
+    let t_emulate = now_micros();
+    state.perf.input += (t_emulate - now_us) as u32;
 
     // --- Emulation --------------------------------------------------------
     if state.running_game && !state.menu_open {
@@ -704,6 +793,9 @@ fn run_frame(state: &mut AppState) {
         // Still advance the frame counter for key repeat bookkeeping.
         state.frames += 1;
     }
+
+    let t_audio = now_micros();
+    state.perf.emulate += (t_audio - t_emulate) as u32;
 
     // --- Audio ------------------------------------------------------------
     let paused = !state.running_game || state.menu_open;
@@ -721,9 +813,17 @@ fn run_frame(state: &mut AppState) {
         state.audio_ring.push_stereo(&stereo);
     }
 
+    let t_render = now_micros();
+    state.perf.audio += (t_render - t_audio) as u32;
+
     // --- Render -----------------------------------------------------------
     diag_mark("render");
     render(state);
+    if state.perf.auto || state.cfg.diagnostics {
+        draw_perf_hud(state);
+    }
+    let t_present = now_micros();
+    let _ = t_render;
     diag_mark("present");
 
     // --- Present + pacing --------------------------------------------------
@@ -745,8 +845,12 @@ fn run_frame(state: &mut AppState) {
         ..Default::default()
     };
     let display_result = display_set_frame_buf(&fb);
+    let t_wait = now_micros();
+    state.perf.present += (t_wait - t_present) as u32;
     if display_result >= 0 {
         display_wait_vblank_start();
+        let t_vblank = now_micros();
+        state.perf.wait += (t_vblank - t_wait) as u32;
         // Only recycle the old front buffer after successful presentation.
         std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
     } else if state.frames % 60 == 0 {
@@ -761,6 +865,9 @@ fn run_frame(state: &mut AppState) {
     if elapsed < FRAME_US {
         delay_micros((FRAME_US - elapsed) as u32);
     }
+    let frame_total = now_micros().saturating_sub(now_us);
+    state.perf.idle += FRAME_US.saturating_sub(elapsed) as u32;
+    state.perf.tick(frame_total);
     state.frames += 1;
     state.last_frame_us = now_us;
     state.prev_buttons = buttons;
@@ -1204,7 +1311,9 @@ fn render(state: &mut AppState) {
         // The menu owns the whole screen: no LCD decode, no blit, no ghosting
         // update. Skipping the LCD means nothing behind the panel can change
         // from one frame to the next, so the menu has no source of flicker.
+        let t0 = now_micros();
         compose_menu(state);
+        state.perf.chrome += (now_micros() - t0) as u32;
     } else {
         // Ghosting follows *emulated* time. One `run_frame()` is exactly 66_666
         // CPU cycles at 4 MHz, i.e. 16.667 ms of game time, however long the
@@ -1213,15 +1322,19 @@ fn render(state: &mut AppState) {
         // read as the picture pulsing whenever the game got busy.
         state.emu.set_lcd_frame_dt_us(EMULATED_FRAME_US);
         let ghost = ui_text::ghost_frames(state.cfg.ghosting);
+        let t0 = now_micros();
         state.emu.render_lcd_with_orientation(&mut state.lcd_buf, ghost);
-        blit_lcd(
+        let t1 = now_micros();
+        blit_lcd_into(
             &mut state.frame_fb,
             &state.lcd_buf,
             state.cfg.landscape,
             state.cfg.scale as u8,
             state.cfg.render,
             state.ui.skin.panel_backdrop,
+            &mut state.blit,
         );
+        let t2 = now_micros();
         // Bezel: the LCD reads as a screen set into the machine, not a
         // rectangle floating on black. Drawn after the blit so the inner black
         // edge overlaps the panel by one pixel.
@@ -1232,6 +1345,10 @@ fn render(state: &mut AppState) {
         if state.keyboard_visible {
             state.ui.draw_keyboard(&mut state.frame_fb);
         }
+        let t3 = now_micros();
+        state.perf.decode += (t1 - t0) as u32;
+        state.perf.blit += (t2 - t1) as u32;
+        state.perf.chrome += (t3 - t2) as u32;
     }
 
     let fb = &mut state.frame_fb;
@@ -1244,6 +1361,53 @@ fn render(state: &mut AppState) {
         ui_helpers::draw_text(fb, 18, 16, &msg, 0xFFFFC857, 2);
     }
     state.ui.draw_message(fb, now_ms);
+}
+
+/// Where the last second of frames went, drawn straight onto the framebuffer.
+///
+/// Shown when `diagnostics` is on, or automatically once the loop has missed
+/// its budget for two seconds in a row: a screenshot of this strip is enough to
+/// tell a slow emulator from a slow blit from an uncached copy that costs more
+/// than the whole rest of the frame.
+/// Ink and plate of the on-screen frame counter.
+const PERF_HUD_INK: u32 = 0xFFFFC857;
+/// Plate behind the counter, 84% opaque so the LCD stays readable underneath.
+const PERF_HUD_PLATE: u32 = 0xD8000000;
+
+/// Where the last [`Perf::WINDOW`] frames went, as three short lines.
+///
+/// `CPY` is the display hand-over (cache flush plus `sceDisplaySetFrameBuf`)
+/// and `WAI` is time parked on the vblank, which is the one cost the emulator
+/// cannot remove: it says how far the frame missed the 16.7 ms deadline.
+fn perf_hud_lines(perf: &Perf, fps: f64, clocks: (i32, i32)) -> [String; 3] {
+    let a = perf.avg;
+    [
+        format!("EMU {:5.2} DEC {:5.2} BLT {:5.2}", a[0], a[1], a[2]),
+        format!("CPY {:5.2} WAI {:5.2} IDL {:5.2}", a[4], a[5], a[6]),
+        format!("CHR {:5.2} FPS {:5.1} CLK {}/{}", a[3], fps, clocks.0, clocks.1),
+    ]
+}
+
+/// Draw `lines` as a translucent plate in the top-left corner.
+fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) {
+    let width = lines
+        .iter()
+        .map(|line| ui_helpers::text_width(line, 1))
+        .max()
+        .unwrap_or(0)
+        + 12;
+    let height = lines.len() as i32 * 16 + 8;
+    ui_helpers::fill_rect(fb, 6, 6, width.max(120), height, PERF_HUD_PLATE);
+    let mut y = 10;
+    for line in lines {
+        ui_helpers::draw_text(fb, 12, y, line, PERF_HUD_INK, 1);
+        y += 16;
+    }
+}
+
+fn draw_perf_hud(state: &mut AppState) {
+    let lines = perf_hud_lines(&state.perf, state.fps, state.clocks);
+    draw_overlay_lines(&mut state.frame_fb, &lines);
 }
 
 /// Paint the menu over an opaque backdrop. Kept apart from [`render`] so the
@@ -1791,6 +1955,44 @@ pub fn blit_lcd(
     filter: ScreenFilter,
     backdrop: u32,
 ) {
+    // Convenience path for tests and previews: allocate the scratch here.
+    let mut scratch = BlitScratch::default();
+    blit_lcd_into(fb, lcd, landscape, scale_cfg, filter, backdrop, &mut scratch);
+}
+
+/// Reusable buffers for one upscale. Hoisted out of the blit so the frame loop
+/// does not allocate 9 KiB on every frame (and so the compiler can keep the
+/// scratch rows in registers/L1 instead of re-zeroing them).
+pub struct BlitScratch {
+    /// Converted source row, one entry per LCD column, plus the row beneath it.
+    src: [u32; 160],
+    below: [u32; 160],
+    /// One source cell row expanded to `scale` pixels per cell (fill sweep),
+    /// and the same row painted with the darkened segment seams.
+    row: [u32; 960],
+    seam_row: [u32; 960],
+}
+
+impl Default for BlitScratch {
+    fn default() -> Self {
+        Self {
+            src: [0; 160],
+            below: [0; 160],
+            row: [0; 960],
+            seam_row: [0; 960],
+        }
+    }
+}
+
+pub fn blit_lcd_into(
+    fb: &mut [u32],
+    lcd: &[u16],
+    landscape: bool,
+    scale_cfg: u8,
+    filter: ScreenFilter,
+    backdrop: u32,
+    scratch: &mut BlitScratch,
+) {
     let (lw, lh) = lcd_dims(landscape);
     let (ox, oy, _dw, _dh) = lcd_rect(landscape, scale_cfg);
     let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
@@ -1800,8 +2002,8 @@ pub fn blit_lcd(
     fill_backdrop(fb, ox, oy, lw * scale, lh * scale, backdrop);
 
     match filter {
-        ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, false),
-        ScreenFilter::Dots => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, true),
+        ScreenFilter::Sharp => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, false, scratch),
+        ScreenFilter::Dots => blit_blocks(fb, lcd, lw, lh, ox, oy, scale, true, scratch),
     }
 }
 
@@ -1826,9 +2028,15 @@ fn fill_backdrop(fb: &mut [u32], ox: usize, oy: usize, dw: usize, dh: usize, bac
     }
 }
 
-/// Nearest-neighbour upscale: every source pixel becomes a solid `scale`×`scale`
+/// Nearest-neighbour upscale: every source pixel becomes a solid `scale`x`scale`
 /// square, optionally with a darkened one-pixel border that imitates the gaps
 /// between real LCD segments.
+///
+/// The whole row is expanded once into `scratch.row` and then stamped into
+/// `scale` output rows with a single `copy_from_slice` per row. The earlier
+/// version walked every destination pixel, converted the source colour twice
+/// per cell (body plus seam) and issued one `fill` per cell - on hardware that
+/// made the upscale the most expensive stage of the frame.
 fn blit_blocks(
     fb: &mut [u32],
     lcd: &[u16],
@@ -1838,53 +2046,53 @@ fn blit_blocks(
     oy: usize,
     scale: usize,
     dark_seams: bool,
+    scratch: &mut BlitScratch,
 ) {
-    for y in 0..lh {
-        let src_row = &lcd[y * lw..(y + 1) * lw];
-        let next_row = if y + 1 < lh {
-            Some(&lcd[(y + 1) * lw..(y + 2) * lw])
-        } else {
-            None
-        };
-        for (x, px) in src_row.iter().enumerate() {
-            let body = rgb565_to_argb(*px);
-            // A cell border is not the background colour: it picks up a little
-            // of the dots around it, which is what keeps a hard black/white
-            // edge from looking like a cut-out square.
-            let right = src_row
-                .get(x + 1)
-                .map(|p| rgb565_to_argb(*p))
-                .unwrap_or(body);
-            let down = next_row
-                .and_then(|r| r.get(x))
-                .map(|p| rgb565_to_argb(*p))
-                .unwrap_or(body);
-            let seam = shade(avg3(body, right, down), 4, 8);
+    let lw = lw.min(scratch.src.len());
+    let row_len = (lw * scale).min(SCREEN_WIDTH);
+    let seams = dark_seams && scale >= 3;
 
-            let dst_x = ox + x * scale;
-            let top = oy + y * scale;
-            for sy in 0..scale {
-                let row = (top + sy) * SCREEN_WIDTH + dst_x;
-                if row + scale <= fb.len() {
-                    fb[row..row + scale].fill(body);
-                }
+    for y in 0..lh {
+        let src_row = &lcd[y * lw..y * lw + lw];
+        for (dst, px) in scratch.src[..lw].iter_mut().zip(src_row) {
+            *dst = rgb565_to_argb(*px);
+        }
+        if y + 1 < lh {
+            let next = &lcd[(y + 1) * lw..(y + 1) * lw + lw];
+            for (dst, px) in scratch.below[..lw].iter_mut().zip(next) {
+                *dst = rgb565_to_argb(*px);
             }
-            if dark_seams && scale >= 3 {
-                if x + 1 < lw {
-                    for sy in 0..scale {
-                        let p = (top + sy) * SCREEN_WIDTH + dst_x + scale - 1;
-                        if p < fb.len() {
-                            fb[p] = seam;
-                        }
-                    }
-                }
-                if y + 1 < lh {
-                    let row = (top + scale - 1) * SCREEN_WIDTH + dst_x;
-                    if row + scale <= fb.len() {
-                        fb[row..row + scale].fill(seam);
-                    }
-                }
+        } else {
+            scratch.below[..lw].copy_from_slice(&scratch.src[..lw]);
+        }
+
+        // Expand the cell row: solid blocks, seams on the segment edge.
+        for x in 0..lw {
+            let body = scratch.src[x];
+            let base = x * scale;
+            let end = base + scale;
+            scratch.row[base..end].fill(body);
+            if seams {
+                let right = if x + 1 < lw { scratch.src[x + 1] } else { body };
+                let cell_seam = shade(avg3(body, right, scratch.below[x]), 4, 8);
+                scratch.row[end - 1] = cell_seam;
+                scratch.seam_row[base..end].fill(cell_seam);
             }
+        }
+        // A cell's bottom edge picks up the seam ink; the last cell row keeps
+        // the plain blocks (there is nothing below it to blend with).
+        let bottom_row = seams && y + 1 < lh;
+        for sy in 0..scale {
+            let top = (oy + y * scale + sy) * SCREEN_WIDTH + ox;
+            if top + row_len > fb.len() {
+                break;
+            }
+            let src = if bottom_row && sy == scale - 1 {
+                &scratch.seam_row[..row_len]
+            } else {
+                &scratch.row[..row_len]
+            };
+            fb[top..top + row_len].copy_from_slice(src);
         }
     }
 }

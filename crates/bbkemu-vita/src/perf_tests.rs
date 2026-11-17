@@ -1,0 +1,158 @@
+//! Host cost breakdown of one emulated frame.
+//!
+//! The Vita has to fit the whole frame - emulate, decode the LCD, upscale,
+//! draw the bezel, hand the buffer to `sceDisplay` - into 16.7 ms. This module
+//! measures each stage separately on the host so a regression can be attributed
+//! to one stage instead of "it got slower".
+//!
+//! ```text
+//! cargo test -p bbkemu-vita --release perf_ -- --ignored --nocapture
+//! ```
+//!
+//! Set `BBK_GAME` (a `.gam` path) to profile a specific title, and
+//! `BBK_PERF_SCALE` to try another zoom level.
+
+use super::*;
+use std::time::Instant;
+
+const DEFAULT_GAME: &str = "魔塔.gam";
+const FRAMES: u64 = 600;
+const WARMUP: u64 = 60;
+
+/// Load the game plus both ROMs, or `None` when the assets are absent (the
+/// test then falls back to a synthetic frame so it still measures the drawing
+/// stages).
+fn load_real() -> Option<Emulator> {
+    let game = std::env::var("BBK_GAME").unwrap_or_else(|_| DEFAULT_GAME.to_string());
+    let games = std::env::var("BBK_GAME_DIR").unwrap_or_else(|_| {
+        "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/games".to_string()
+    });
+    let roms = std::env::var("BBK_ROM_DIR")
+        .unwrap_or_else(|_| "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/roms/4980".to_string());
+    let gam = std::fs::read(Path::new(&games).join(&game)).ok()?;
+    let quirks = std::fs::read(Path::new(&roms).join("8.BIN")).ok()?;
+    let os = std::fs::read(Path::new(&roms).join("E.BIN")).ok()?;
+
+    let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
+    emu.set_fast_step(true);
+    emu.load_rom_8(&quirks);
+    emu.load_rom_e(&os);
+    emu.load_gam(&gam);
+    emu.start();
+    Some(emu)
+}
+
+fn synthetic() -> Emulator {
+    let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
+    emu.set_fast_step(true);
+    emu.cpu.memory_mut().bank_switch.set(5, 0x20D);
+    emu.cpu.memory_mut().flash[0xD500..0xD503].copy_from_slice(&[0x4C, 0x00, 0x55]);
+    emu.cpu.set_pc(0x5500);
+    emu.start();
+    emu
+}
+
+#[test]
+#[ignore = "host benchmark; run explicitly with --release"]
+fn perf_frame_breakdown() {
+    let mut emu = load_real().unwrap_or_else(synthetic);
+    let scale = std::env::var("BBK_PERF_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(5);
+    let mut lcd = vec![0u16; 159 * 96];
+    let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let cfg = Config::default();
+    let ghost = ui_text::ghost_frames(cfg.ghosting);
+
+    let mut t_emu = 0f64;
+    let mut t_decode = 0f64;
+    let mut t_blit = 0f64;
+
+    let total = FRAMES + WARMUP;
+    for frame in 0..total {
+        let a = Instant::now();
+        emu.run_frame();
+        let b = Instant::now();
+        emu.render_lcd_with_orientation(&mut lcd, ghost);
+        let c = Instant::now();
+        blit_lcd(&mut fb, &lcd, true, scale, ScreenFilter::Sharp, ui::DECK.panel_backdrop);
+        let d = Instant::now();
+        if frame >= WARMUP {
+            t_emu += (b - a).as_secs_f64();
+            t_decode += (c - b).as_secs_f64();
+            t_blit += (d - c).as_secs_f64();
+        }
+    }
+
+    let n = FRAMES as f64;
+    let (emu_ms, dec_ms, blit_ms) = (t_emu / n * 1e3, t_decode / n * 1e3, t_blit / n * 1e3);
+    let sum = emu_ms + dec_ms + blit_ms;
+    println!("perf: scale={scale} frames={FRAMES}");
+    println!("  emulate   {emu_ms:7.3} ms/frame");
+    println!("  decode    {dec_ms:7.3} ms/frame");
+    println!("  blit      {blit_ms:7.3} ms/frame");
+    println!("  sum       {sum:7.3} ms/frame ({:.0} fps host)", 1e3 / sum);
+    // A9 at 444 MHz is roughly an order of magnitude slower per core than a
+    // desktop x86 core for this kind of scalar integer work.
+    println!("  sum x8    {:7.1} ms/frame ({:.0} fps est. on Vita)", sum * 8.0, 1e3 / (sum * 8.0));
+
+    assert!(sum < 12.0, "host frame budget regression: {sum:.3} ms");
+}
+
+#[test]
+fn perf_window_averages_the_stages_and_flags_a_slow_frame() {
+    let mut perf = Perf::default();
+    // One window of 45 ms frames: 2.4 emulate + 0.9 decode + 3.6 blit +
+    // 0.6 chrome + 39.0 hand-over, parked on the vblank for 16 ms.
+    perf.emulate = 144_000;
+    perf.decode = 54_000;
+    perf.blit = 216_000;
+    perf.chrome = 36_000;
+    perf.present = 2_340_000;
+    perf.wait = 960_000;
+    for _ in 0..Perf::WINDOW {
+        perf.tick(45_000);
+    }
+    assert_eq!(perf.avg[0], 2.4);
+    assert_eq!(perf.avg[2], 3.6);
+    assert_eq!(perf.avg[4], 39.0);
+    assert!(!perf.auto, "one slow window must not raise the HUD");
+
+    // A second slow window confirms it, and the accumulators restarted.
+    for _ in 0..Perf::WINDOW {
+        perf.tick(45_000);
+    }
+    assert!(perf.auto, "two slow windows should show the HUD");
+    assert_eq!(perf.avg[0], 0.0, "accumulators must reset each window");
+
+    // A comfortable window hides it again.
+    perf.emulate = 60_000;
+    for _ in 0..Perf::WINDOW {
+        perf.tick(2_000);
+    }
+    assert!(!perf.auto, "a fast window must hide the HUD");
+}
+
+#[test]
+fn perf_hud_reports_each_stage_and_paints_over_the_lcd() {
+    let mut perf = Perf {
+        avg: [2.4, 0.9, 3.6, 0.6, 39.0, 16.0, 0.0],
+        ..Default::default()
+    };
+    perf.auto = true;
+    let lines = perf_hud_lines(&perf, 15.0, (444, 222));
+    assert!(lines[0].starts_with("EMU  2.40"), "{}", lines[0]);
+    assert!(lines[0].contains("BLT  3.60"), "{}", lines[0]);
+    assert!(lines[1].starts_with("CPY 39.00"), "{}", lines[1]);
+    assert!(lines[2].contains("FPS  15.0"), "{}", lines[2]);
+    assert!(lines[2].ends_with("CLK 444/222"), "{}", lines[2]);
+
+    // The plate must be visible over whatever the LCD drew underneath.
+    let mut fb = vec![ui::DECK.panel_bg; SCREEN_WIDTH * SCREEN_HEIGHT];
+    draw_overlay_lines(&mut fb, &lines);
+    let ink = fb.iter().filter(|p| **p == PERF_HUD_INK).count();
+    assert!(ink > 200, "hud ink barely drawn: {ink} px");
+    let plate = fb.iter().filter(|p| **p == PERF_HUD_PLATE).count();
+    assert!(plate > 5_000, "hud plate too small: {plate} px");
+}

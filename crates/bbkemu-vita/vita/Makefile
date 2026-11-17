@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.53
+APP_VER  := 00.54
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -29,7 +29,7 @@ CFLAGS := -O2 -Wall -Wextra -std=c11 \
 # Rust std pulls pthread-embedded; sce* stubs resolve the Rust FFI imports.
 STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
          -lSceAppMgr_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub \
-         -lSceIofilemgr_stub -lSceSysmodule_stub
+         -lSceIofilemgr_stub -lSceSysmodule_stub -lScePower_stub
 
 # --gc-sections is deliberately OFF: with `-Wl,-q` LLD treats the Rust
 # staticlib's SHF_MERGE|SHF_STRINGS sections as collectable pieces and silently
