@@ -281,6 +281,14 @@ pub struct Config {
 /// Hold-to-move pace for the pad, matching a comfortable keyboard repeat.
 pub const DEFAULT_KEY_REPEAT_MS: u64 = 120;
 
+/// Layout version of `config.txt`.
+///
+/// v2 is the first file that can mean "repeat off" on purpose: before it the
+/// only value ever written was `0`, which used to be the sole option and is
+/// now a choice. Files without the marker are read with the v1 meaning, so an
+/// upgraded install still gets hold-to-move without touching its settings.
+pub const CONFIG_VERSION: u32 = 2;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -309,6 +317,8 @@ impl Config {
 
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
+        let mut version = 1u32;
+        let mut stored_repeat: Option<u64> = None;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -348,9 +358,10 @@ impl Config {
                 }
                 "key_repeat" | "key_repeat_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
-                        cfg.key_repeat_ms = ms.min(1000);
+                        stored_repeat = Some(ms.min(1000));
                     }
                 }
+                "cfg_version" => version = value.parse().unwrap_or(1),
                 "cheats" => cfg.cheats = value == "1" || value.eq_ignore_ascii_case("true"),
                 "model" => {
                     if let Some(m) = ModelKind::parse(value) {
@@ -378,6 +389,12 @@ impl Config {
                 _ => {}
             }
         }
+        // A v1 file could only say "off" because nothing else existed yet.
+        if version >= 2 {
+            if let Some(ms) = stored_repeat {
+                cfg.key_repeat_ms = ms;
+            }
+        }
         cfg.scale = cfg.scale.clamp(2, if cfg.landscape { 5 } else { 3 });
         cfg
     }
@@ -391,7 +408,8 @@ impl Config {
     /// The exact file body written by `save`, exposed so tests can round-trip it.
     pub fn to_text(&self) -> String {
         format!(
-            "theme={}\nskin={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\ndiagnostics={}\nscale={}\nlast_game={}\n",
+            "cfg_version={}\ntheme={}\nskin={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\ndiagnostics={}\nscale={}\nlast_game={}\n",
+            CONFIG_VERSION,
             self.theme.name(),
             self.skin.name(),
             self.ghosting,
@@ -445,6 +463,22 @@ mod audit_tests {
         cfg.diagnostics = true;
         cfg.scale = 4;
         assert!(Config::parse(&cfg.to_text()).diagnostics);
+    }
+
+    /// Before v0.55 the only value ever written was `0` (repeat did not
+    /// exist), so an upgraded install must not keep the old meaning.
+    #[test]
+    fn old_config_files_still_get_hold_to_move() {
+        let v1 = Config::parse("theme=green\nkey_repeat=0\nscale=4");
+        assert_eq!(v1.key_repeat_ms, DEFAULT_KEY_REPEAT_MS);
+        // v2 files mean what they say, including "off".
+        assert_eq!(Config::parse("cfg_version=2\nkey_repeat=0").key_repeat_ms, 0);
+        assert_eq!(Config::parse("cfg_version=2\nkey_repeat=80").key_repeat_ms, 80);
+        // the writer stamps the version so the next launch is unambiguous
+        assert!(Config::default().to_text().starts_with("cfg_version=2\n"));
+        let mut cfg = Config::default();
+        cfg.key_repeat_ms = 0;
+        assert_eq!(Config::parse(&cfg.to_text()).key_repeat_ms, 0);
     }
 
     #[test]

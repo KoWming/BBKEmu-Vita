@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.55";
+const BUILD_TAG: &str = "BBKEMU V0.56";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -222,6 +222,10 @@ struct Perf {
     slow: u32,
     /// Whether the HUD is on because the machine is too slow to hit 60.
     auto: bool,
+    /// Key presses re-sent by the hold-to-move logic in the current window.
+    repeats: u32,
+    /// `repeats` as of the last completed window (what the HUD prints).
+    last_repeats: u32,
     /// Milliseconds per stage over the last complete window, in the order
     /// `emulate, decode, blit, chrome, present, wait, idle`.
     ///
@@ -271,6 +275,8 @@ impl Perf {
         self.present = 0;
         self.wait = 0;
         self.idle = 0;
+        self.last_repeats = self.repeats;
+        self.repeats = 0;
     }
 
 }
@@ -962,6 +968,7 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
                 // The pad only says "held"; walking needs another press, so the
                 // frame loop re-sends it at the configured pace.
                 if key_repeat_due(state.cfg.key_repeat_ms, now_us, state.next_key_repeat_us) {
+                    state.perf.repeats = state.perf.repeats.saturating_add(1);
                     state.emu.key_down(k);
                     state.next_key_repeat_us =
                         now_us.saturating_add(state.cfg.key_repeat_ms.saturating_mul(1000));
@@ -1181,6 +1188,7 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons, now_us: u64) {
     // keeps scrolling after a short delay, at the same pace as in-game keys.
     let held_dir = if up { -1 } else if down { 1 } else { 0 };
     if menu_repeat_step(state, held_dir, now_us) {
+        state.perf.repeats = state.perf.repeats.saturating_add(1);
         nav(&mut state.menu_index, held_dir, item_count);
     }
     // Shoulders jump a whole page, like the launcher the layout follows.
@@ -1455,7 +1463,20 @@ fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) {
 }
 
 fn draw_perf_hud(state: &mut AppState) {
-    let lines = perf_hud_lines(&state.perf, state.fps, state.clocks);
+    let mut lines = perf_hud_lines(&state.perf, state.fps, state.clocks);
+    // With diagnostics on, say whether hold-to-move actually fired: "rpt" is
+    // the number of extra presses sent in the last window, "int" the setting.
+    if state.cfg.diagnostics {
+        let mut all: Vec<String> = lines.to_vec();
+        all.push(format!(
+            "INP RPT {}/{} INT {}ms",
+            state.perf.last_repeats,
+            Perf::WINDOW,
+            state.cfg.key_repeat_ms
+        ));
+        draw_overlay_lines(&mut state.frame_fb, &all);
+        return;
+    }
     draw_overlay_lines(&mut state.frame_fb, &lines);
 }
 
