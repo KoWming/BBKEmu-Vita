@@ -253,6 +253,10 @@ pub struct Config {
     /// Timer speed multiplier (desktop: `--timer-rate`)
     pub timer_rate: f32,
     /// Minimum key repeat interval in ms (desktop: `--key-repeat-interval`)
+    /// Milliseconds between repeated key presses while a direction is held.
+    ///
+    /// The pad has no auto-repeat of its own, so without this a held direction
+    /// moves exactly one step. `0` turns the repeat off.
     pub key_repeat_ms: u64,
     /// Apply cheat codes found in `ux0:/data/bbkemu/cheats/<game>.txt`
     pub cheats: bool,
@@ -274,6 +278,9 @@ pub struct Config {
     pub scale: u32,
 }
 
+/// Hold-to-move pace for the pad, matching a comfortable keyboard repeat.
+pub const DEFAULT_KEY_REPEAT_MS: u64 = 120;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -282,7 +289,7 @@ impl Default for Config {
             ghosting: 2,
             cpu_rate: 1.0,
             timer_rate: 1.0,
-            key_repeat_ms: 0,
+            key_repeat_ms: DEFAULT_KEY_REPEAT_MS,
             cheats: false,
             model: ModelKind::Auto,
             render: ScreenFilter::Sharp,

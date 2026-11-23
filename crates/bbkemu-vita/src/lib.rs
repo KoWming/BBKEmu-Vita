@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.54";
+const BUILD_TAG: &str = "BBKEMU V0.55";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -183,6 +183,9 @@ struct AppState {
     held_key: Option<BbkKey>,
     input_blocked: CtrlButtons,
     next_key_repeat_us: u64,
+    /// Direction the game list is currently repeating in, and when it fires next.
+    menu_repeat_dir: i32,
+    menu_repeat_next_us: u64,
     /// Last frame's front-touch state, so a tap is one event per press.
     prev_touch_down: bool,
     /// Primary pill label drawn on the games page last frame; the touch hit
@@ -380,6 +383,8 @@ fn app_new() -> Box<AppState> {
         held_key: None,
         input_blocked: 0,
         next_key_repeat_us: 0,
+        menu_repeat_dir: 0,
+        menu_repeat_next_us: 0,
         prev_touch_down: false,
         menu_primary: String::new(),
         blit: BlitScratch::default(),
@@ -455,7 +460,7 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     emu.set_fast_step(true);
     emu.set_cpu_rate(state.cfg.cpu_rate);
     emu.set_timer_rate(state.cfg.timer_rate);
-    emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    emu.set_key_repeat_interval(0); // paced by the frame loop, see below
     emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
     let root = format!("ux0:/data/bbkemu/firmware/{}", model.id);
@@ -546,7 +551,7 @@ fn after_restore(state: &mut AppState) {
     state.held_key = None;
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
     state.emu.set_timer_rate(state.cfg.timer_rate);
-    state.emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    state.emu.set_key_repeat_interval(0); // paced by the frame loop, see below
     state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
     set_cheats_enabled(state, state.cfg.cheats);
@@ -873,6 +878,40 @@ fn run_frame(state: &mut AppState) {
     state.prev_buttons = buttons;
 }
 
+/// Whether holding a direction should step the list again.
+///
+/// The edge handlers above already moved once, so this waits an initial delay
+/// before repeating, then follows the configured key-repeat pace. Returns
+/// `false` whenever the repeat is off or the direction changed this frame.
+fn menu_repeat_step(state: &mut AppState, dir: i32, now_us: u64) -> bool {
+    /// How long a press must be held before the list starts scrolling.
+    const DELAY_US: u64 = 320_000;
+    let interval = state.cfg.key_repeat_ms;
+    if dir == 0 || interval == 0 {
+        state.menu_repeat_dir = 0;
+        return false;
+    }
+    if state.menu_repeat_dir != dir {
+        state.menu_repeat_dir = dir;
+        state.menu_repeat_next_us = now_us.saturating_add(DELAY_US);
+        return false;
+    }
+    if now_us < state.menu_repeat_next_us {
+        return false;
+    }
+    state.menu_repeat_next_us = now_us.saturating_add(interval.saturating_mul(1000));
+    true
+}
+
+/// Whether a held key is due for another press.
+///
+/// A pad reports "held", not "pressed again", so a single key-down would move
+/// exactly one step. The frame loop re-sends the press on the edge and then
+/// every `interval_ms`; `0` disables the repeat, leaving one step per press.
+fn key_repeat_due(interval_ms: u64, now_us: u64, next_us: u64) -> bool {
+    interval_ms > 0 && now_us >= next_us
+}
+
 /// One input router: UI transitions consume the frame; held menu controls
 /// remain blocked until released, and an absent touch never releases a pad key.
 fn release_game_key(state: &mut AppState) {
@@ -904,7 +943,7 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
             state.input_blocked |= buttons;
         } else if state.menu_open {
             release_game_key(state);
-            handle_menu_input(state, buttons);
+            handle_menu_input(state, buttons, now_us);
             // Including launch/return buttons: never leak X/○ into the first
             // emulated frame even if navigation closed the menu just now.
             state.input_blocked |= buttons;
@@ -916,12 +955,16 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
             if key != state.held_key {
                 release_game_key(state);
                 state.held_key = key;
-                state.next_key_repeat_us = now_us + state.cfg.key_repeat_ms * 1000;
+                state.next_key_repeat_us =
+                    now_us.saturating_add(state.cfg.key_repeat_ms.saturating_mul(1000));
                 if let Some(k) = key { state.emu.key_down(k); state.ui.mark_pressed(k, true); }
             } else if let Some(k) = key {
-                if state.cfg.key_repeat_ms > 0 && now_us >= state.next_key_repeat_us {
+                // The pad only says "held"; walking needs another press, so the
+                // frame loop re-sends it at the configured pace.
+                if key_repeat_due(state.cfg.key_repeat_ms, now_us, state.next_key_repeat_us) {
                     state.emu.key_down(k);
-                    state.next_key_repeat_us = now_us + state.cfg.key_repeat_ms * 1000;
+                    state.next_key_repeat_us =
+                        now_us.saturating_add(state.cfg.key_repeat_ms.saturating_mul(1000));
                 }
             }
         }
@@ -1086,7 +1129,7 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
 /// (`(CONTENT_BOTTOM - CONTENT_TOP) / ROW_H` in the UI layout, 13 rows).
 const LIST_PAGE: usize = 13;
 
-fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
+fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons, now_us: u64) {
     if state.menu_page == MenuPage::Settings {
         handle_settings_input(state, buttons);
         return;
@@ -1133,6 +1176,12 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons) {
     }
     if down && prev & SCE_CTRL_DOWN == 0 {
         nav(&mut state.menu_index, 1, item_count);
+    }
+    // 152 titles are too many to walk one press at a time: holding the pad
+    // keeps scrolling after a short delay, at the same pace as in-game keys.
+    let held_dir = if up { -1 } else if down { 1 } else { 0 };
+    if menu_repeat_step(state, held_dir, now_us) {
+        nav(&mut state.menu_index, held_dir, item_count);
     }
     // Shoulders jump a whole page, like the launcher the layout follows.
     if buttons & SCE_CTRL_LTRIGGER != 0 && prev & SCE_CTRL_LTRIGGER == 0 {
@@ -2765,7 +2814,7 @@ fn apply_config(state: &mut AppState) {
     state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
     state.emu.set_timer_rate(state.cfg.timer_rate);
-    state.emu.set_key_repeat_interval(state.cfg.key_repeat_ms);
+    state.emu.set_key_repeat_interval(0); // paced by the frame loop, see below
     state.ui.skin = state.cfg.skin.palette();
     state.cfg.save();
 }
@@ -2968,7 +3017,7 @@ mod settings_tests {
         assert_eq!(rows[SET_CPU].value, "1倍");
         assert_eq!(rows[SET_MODEL].value, "自动");
         assert_eq!(rows[SET_TIMER].value, "1倍");
-        assert_eq!(rows[SET_KEY_REPEAT].value, "关");
+        assert_eq!(rows[SET_KEY_REPEAT].value, "120 毫秒");
         assert_eq!(rows[SET_CHEATS].value, "关");
         assert_eq!(rows[SET_KEYBOARD].value, "关");
     }

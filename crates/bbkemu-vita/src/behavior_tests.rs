@@ -24,6 +24,7 @@ fn app(root: &Path) -> AppState {
         prev_select: false, prev_start: false, quit_hold_since: None,
         running_game: true, frames: 0, probe: ProbeCache::default(), save_dir: root.to_owned(),
         held_key: None, input_blocked: 0, next_key_repeat_us: 0,
+        menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
         blit: BlitScratch::default(), perf: Perf::default(), clocks: (0, 0),
     }
@@ -89,7 +90,7 @@ fn square_on_the_list_opens_the_save_page_for_that_game() {
     let slot = |bytes: &[u8]| persistence::write_snapshot(&dir.0, &target, "a4980", Some(2), bytes);
 
     // Nothing written: the page opens on an empty set of slots.
-    handle_menu_input(&mut state, SCE_CTRL_SQUARE);
+    handle_menu_input(&mut state, SCE_CTRL_SQUARE, 0);
     assert_eq!(state.menu_page, MenuPage::Save, "□ must open the save page");
     assert_eq!(state.save_game.as_deref(), Some(target.as_str()));
     assert_eq!(state.save_slots, [None; SAVE_SLOTS]);
@@ -98,7 +99,7 @@ fn square_on_the_list_opens_the_save_page_for_that_game() {
     slot(b"slot two");
     state.menu_page = MenuPage::Games;
     state.prev_menu_buttons = 0;
-    handle_menu_input(&mut state, SCE_CTRL_SQUARE);
+    handle_menu_input(&mut state, SCE_CTRL_SQUARE, 0);
     assert!(state.save_slots[1].is_some(), "slot 2 was not listed");
     assert!(state.save_slots[0].is_none() && state.save_slots[2].is_none());
 }
@@ -416,4 +417,107 @@ fn host_frame_length_cannot_change_the_rendered_picture() {
             "frame {frame}: measured host frame time changed the picture"
         );
     }
+}
+
+/// Holding a direction must keep the character walking: the pad reports only
+/// "held", so the frame loop has to re-send the press at the configured pace.
+#[test]
+fn holding_a_direction_keeps_moving() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.cfg.key_repeat_ms = 120;
+    let mut now_us = 0u64;
+    let step = 16_667u64;
+
+    // Press and hold Up for 500 ms.
+    let mut presses = 0u32;
+    let mut last_next = 0u64;
+    for frame in 0..30 {
+        process_input(&mut state, SCE_CTRL_UP, None, now_us);
+        if frame > 0 && state.next_key_repeat_us != last_next {
+            presses += 1;
+        }
+        last_next = state.next_key_repeat_us;
+        now_us += step;
+    }
+    // 500 ms at 120 ms per repeat is four presses after the initial one.
+    assert_eq!(state.held_key, Some(BbkKey::Up), "the key must stay held");
+    assert!(
+        presses >= 3,
+        "held direction produced {presses} repeats in 500 ms; expected at least 3"
+    );
+
+    // Releasing the pad releases the guest key and stops the repeat.
+    process_input(&mut state, 0, None, now_us);
+    assert_eq!(state.held_key, None, "releasing the pad must release the key");
+    let next_after_release = state.next_key_repeat_us;
+    for _ in 0..10 {
+        now_us += step;
+        process_input(&mut state, 0, None, now_us);
+    }
+    assert_eq!(
+        state.next_key_repeat_us, next_after_release,
+        "a released key must not keep repeating"
+    );
+}
+
+/// With the repeat turned off a held direction is still one step per press.
+#[test]
+fn repeat_off_keeps_one_step_per_press() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.cfg.key_repeat_ms = 0;
+    let mut now_us = 0u64;
+    process_input(&mut state, SCE_CTRL_UP, None, now_us);
+    let first = state.next_key_repeat_us;
+    for _ in 0..30 {
+        now_us += 16_667;
+        process_input(&mut state, SCE_CTRL_UP, None, now_us);
+    }
+    assert_eq!(
+        state.next_key_repeat_us, first,
+        "repeat disabled must not schedule another press"
+    );
+}
+
+/// Holding up/down on the game list scrolls it, after a short hold delay.
+#[test]
+fn holding_a_direction_scrolls_the_game_list() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.cfg.key_repeat_ms = 120;
+    let entries: Vec<FileEntry> = (0..40)
+        .map(|i| FileEntry { name: format!("G{i:02}.gam"), is_dir: false, size: 1024 })
+        .collect();
+    state.file_browser = Some(FileBrowser { cwd: GAMES_DIR.to_string(), entries });
+    state.menu_open = true;
+    state.menu_index = 0;
+
+    let mut now_us = 0u64;
+    // First frame: the edge moves one row.
+    process_input(&mut state, SCE_CTRL_DOWN, None, now_us);
+    assert_eq!(state.menu_index, 1, "the press itself must move one row");
+    // Holding: nothing for the first 320 ms, then it keeps scrolling.
+    for _ in 0..18 {
+        now_us += 16_667;
+        process_input(&mut state, SCE_CTRL_DOWN, None, now_us);
+    }
+    assert_eq!(state.menu_index, 1, "the hold delay must not scroll yet");
+    for _ in 0..30 {
+        now_us += 16_667;
+        process_input(&mut state, SCE_CTRL_DOWN, None, now_us);
+    }
+    assert!(
+        state.menu_index > 3,
+        "holding down must keep scrolling, index stayed at {}",
+        state.menu_index
+    );
+}
+
+#[test]
+fn repeat_due_only_after_the_interval_and_never_when_disabled() {
+    assert!(!key_repeat_due(0, 10_000, 0), "0 must disable the repeat");
+    assert!(!key_repeat_due(120, 119_999, 120_000), "not before the interval");
+    assert!(key_repeat_due(120, 120_000, 120_000), "due on the interval");
+    assert!(key_repeat_due(120, 400_000, 120_000), "overdue still fires");
 }

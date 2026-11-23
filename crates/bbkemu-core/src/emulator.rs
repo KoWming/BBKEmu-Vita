@@ -561,7 +561,9 @@ impl Emulator {
             ram[0x2017] = code & 0x3F;
             ram[0x24E] = 0;
         }
-        self.input.key_down(key, self.frame_count * 16);
+        // Emulated milliseconds, not `frames * 16`: 16 ms per frame made the
+        // repeat floor drift slower than wall time and swallow presses.
+        self.input.key_down(key, self.frame_count * 1000 / 60);
     }
 
     /// Handle key up event
