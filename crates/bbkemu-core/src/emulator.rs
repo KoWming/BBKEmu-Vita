@@ -312,11 +312,19 @@ impl Emulator {
                 break;
             }
             cycles_run += cycles;
+            // One instruction is a handful of cycles against a 400-cycle tick,
+            // so this is a compare almost every time. It used to be `/` and
+            // `%` by a runtime divisor: Cortex-A9 has no hardware divide, so
+            // that was two library calls per emulated instruction - a cost that
+            // only shows once a game stops halting, i.e. while the player moves.
             self.timer_cycle_remainder += cycles;
-            let ticks = self.timer_cycle_remainder / timer_step;
-            if ticks > 0 {
+            if self.timer_cycle_remainder >= timer_step {
+                let mut ticks = 0u32;
+                while self.timer_cycle_remainder >= timer_step {
+                    self.timer_cycle_remainder -= timer_step;
+                    ticks += 1;
+                }
                 self.cpu.memory_mut().update_timers(ticks);
-                self.timer_cycle_remainder %= timer_step;
             }
         }
 

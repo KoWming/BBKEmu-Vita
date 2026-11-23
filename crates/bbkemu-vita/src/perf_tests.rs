@@ -156,3 +156,56 @@ fn perf_hud_reports_each_stage_and_paints_over_the_lcd() {
     let plate = fb.iter().filter(|p| **p == PERF_HUD_PLATE).count();
     assert!(plate > 5_000, "hud plate too small: {plate} px");
 }
+
+/// Idle vs. hold-to-move cost of one emulated frame.
+///
+/// A parked game sets the halt bit and `run_frame` skips it 400 cycles at a
+/// time almost for free; a moving game redraws and executes every cycle. The
+/// hardware readout dropped from 30 to 15 fps while walking, so this puts a
+/// number on how much more emulate + decode + blit costs in that state.
+///
+/// ```text
+/// BBK_GAME=七剑.gam cargo test -p bbkemu-vita --release perf_idle_vs_moving -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "host benchmark; run explicitly with --release"]
+fn perf_idle_vs_moving() {
+    use bbkemu_core::input::BbkKey;
+    let Some(mut emu) = load_real() else { return };
+    for f in 0..1200u32 {
+        if f % 120 == 60 { emu.key_down(BbkKey::Enter); }
+        if f % 120 == 64 { emu.key_up(); }
+        emu.run_frame();
+    }
+    let mut lcd = vec![0u16; 159 * 96];
+    let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let ghost = ui_text::ghost_frames(Config::default().ghosting);
+    let mut measure = |label: &str, emu: &mut Emulator, hold: Option<BbkKey>| {
+        let (mut te, mut tr) = (0f64, 0f64);
+        let mut halted = 0u32;
+        for f in 0..FRAMES {
+            if let Some(k) = hold { if f % 7 == 0 { emu.key_down(k); } }
+            let a = Instant::now();
+            emu.run_frame();
+            let b = Instant::now();
+            if emu.cpu.memory().ram[0x200] & 0x08 != 0 { halted += 1; }
+            emu.render_lcd_with_orientation(&mut lcd, ghost);
+            blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Sharp, ui::DECK.panel_backdrop);
+            let c = Instant::now();
+            te += (b - a).as_secs_f64();
+            tr += (c - b).as_secs_f64();
+        }
+        let n = FRAMES as f64;
+        println!("  {label:<6} emulate {:6.3} ms  render {:6.3} ms  halted-at-end {:3}/{}",
+            te / n * 1e3, tr / n * 1e3, halted, FRAMES);
+    };
+    println!("perf_idle_vs_moving: {}", std::env::var("BBK_GAME").unwrap_or(DEFAULT_GAME.into()));
+    measure("idle", &mut emu, None);
+    measure("right", &mut emu, Some(BbkKey::Right));
+    emu.key_up();
+    measure("idle", &mut emu, None);
+    measure("down", &mut emu, Some(BbkKey::Down));
+    emu.key_up();
+    measure("left", &mut emu, Some(BbkKey::Left));
+    emu.key_up();
+}
