@@ -13,7 +13,7 @@
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.57
+APP_VER  := 00.58
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -39,7 +39,7 @@ STUBS := -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceAudio_stub \
 # staticlib costs ~140 KiB in the ELF and nothing at runtime.
 LDFLAGS := -Wl,-q \
            -Wl,-z,common-page-size=4096 -Wl,-z,max-page-size=4096 \
-           -Wl,--section-start=.init_array=0x81100000
+           -Wl,--section-start=.init_array=0x81200000
 
 TARGET := bbkemu
 BUILD  := build

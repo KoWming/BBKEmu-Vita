@@ -209,3 +209,4 @@ fn perf_idle_vs_moving() {
     measure("left", &mut emu, Some(BbkKey::Left));
     emu.key_up();
 }
+

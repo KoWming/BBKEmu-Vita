@@ -68,6 +68,14 @@ pub struct Emulator {
     pc_trace_cap: usize,
     /// Opcode byte seen at each recorded PC, packed as `pc << 8 | opcode`.
     pc_trace_ops: VecDeque<u16>,
+    /// Test only: step through the reference `mos6502` core instead.
+    #[cfg(test)]
+    reference_cpu: Option<Box<mos6502::cpu::CPU<Memory, mos6502::instruction::Nmos6502>>>,
+    /// Test only: running hash of the registers after every instruction.
+    #[cfg(test)]
+    trace_hash: u64,
+    #[cfg(test)]
+    trace_steps: u64,
 }
 
 struct HleFarCall {
@@ -104,6 +112,12 @@ impl Emulator {
             pc_trace: VecDeque::new(),
             pc_trace_cap: 0,
             pc_trace_ops: VecDeque::new(),
+            #[cfg(test)]
+            reference_cpu: None,
+            #[cfg(test)]
+            trace_hash: 0,
+            #[cfg(test)]
+            trace_steps: 0,
         }
     }
 
@@ -141,8 +155,7 @@ impl Emulator {
         self.input.set_min_repeat_interval(repeat_interval);
         self.cpu.memory_mut().reset_game();
         self.cpu.memory_mut().init();
-        self.cpu.inner.registers = mos6502::registers::Registers::new();
-        self.cpu.inner.cycles = 0;
+        self.cpu.power_on();
         self.cpu.reset();
         self.run_os_init()?;
 
@@ -271,7 +284,7 @@ impl Emulator {
         // Run until _MTCT becomes 0xFE
         let mut max_cycles = 10_000_000; // Safety limit
         while max_cycles > 0 {
-            let cycles = self.cpu.step();
+            let cycles = self.cpu_step();
             ensure!(cycles != 0, "OS initialization encountered an unsupported instruction");
             max_cycles -= cycles as i64;
 
@@ -385,7 +398,7 @@ impl Emulator {
         if self.fast_step {
             // IRQ checks are semantics, not debug instrumentation. Sparse polls can
             // alias a CLI/SEI loop forever and silently lose enabled interrupts.
-            let cycles = self.step_cpu();
+            let cycles = self.step_cpu_fetched(opcode);
             self.handle_interrupts();
             cycles
         } else {
@@ -421,9 +434,94 @@ impl Emulator {
         }
     }
 
+    /// One CPU instruction. Tests can route it through the reference core.
+    #[inline(always)]
+    fn cpu_step(&mut self) -> u32 {
+        #[cfg(test)]
+        {
+            let cycles = match self.reference_cpu.as_mut() {
+                Some(r) => {
+                    // Same Memory, moved in and out (only Vec headers move).
+                    std::mem::swap(self.cpu.memory_mut(), &mut r.memory);
+                    r.registers.program_counter = self.cpu.pc();
+                    r.registers.accumulator = self.cpu.a();
+                    r.registers.index_x = self.cpu.x();
+                    r.registers.index_y = self.cpu.y();
+                    r.registers.stack_pointer.0 = self.cpu.sp();
+                    r.registers.status =
+                        mos6502::registers::Status::from_bits_truncate(self.cpu.status());
+                    r.cycles = self.cpu.cycles();
+                    let before = r.cycles;
+                    if let Some(d) = r.fetch_next_and_decode() {
+                        r.execute_instruction(d);
+                    }
+                    self.cpu.set_pc(r.registers.program_counter);
+                    self.cpu.set_a(r.registers.accumulator);
+                    self.cpu.set_x(r.registers.index_x);
+                    self.cpu.set_y(r.registers.index_y);
+                    self.cpu.set_sp(r.registers.stack_pointer.0);
+                    self.cpu.set_status(r.registers.status.bits());
+                    self.cpu.set_cycles(r.cycles);
+                    std::mem::swap(self.cpu.memory_mut(), &mut r.memory);
+                    (r.cycles - before) as u32
+                }
+                None => self.cpu.step(),
+            };
+            return self.trace_after(cycles);
+        }
+        #[cfg(not(test))]
+        self.cpu.step()
+    }
+
+    #[cfg(test)]
+    fn trace_after(&mut self, cycles: u32) -> u32 {
+        {
+            let regs = (self.cpu.pc() as u64) << 40
+                | (self.cpu.a() as u64) << 32
+                | (self.cpu.x() as u64) << 24
+                | (self.cpu.y() as u64) << 16
+                | (self.cpu.sp() as u64) << 8
+                | self.cpu.status() as u64;
+            self.trace_hash = (self.trace_hash ^ regs ^ (self.cpu.cycles() << 48))
+                .wrapping_mul(0x100_0000_01B3)
+                .rotate_left(29);
+            self.trace_steps += 1;
+        }
+        cycles
+    }
+
+    /// `step_cpu` reusing the opcode the BRK check already read.
+    ///
+    /// The core's own fetch is `Memory::get_byte(pc)`. That equals the plain
+    /// `read(pc)` done for the BRK check, with no side effect, when both of
+    /// these hold:
+    /// - `pc` is above the DATA1..DATA4 channel registers (0x00..=0x03),
+    ///   whose reads auto-increment;
+    /// - the picture-compat view is off. `prepare` cleared it before the
+    ///   BRK read, and `enable_source_read` may have turned it on since.
+    ///
+    /// Nothing writes memory in between. Otherwise the core fetches again.
+    #[inline(always)]
+    fn step_cpu_fetched(&mut self, opcode: u8) -> u32 {
+        crate::graphics_compat::enable_source_read(&mut self.cpu);
+        let reuse = self.cpu.pc() > crate::memory::registers::DATA4
+            && !self.cpu.memory().picture_read_enabled;
+        #[cfg(test)]
+        let cycles = if reuse && self.reference_cpu.is_none() {
+            let c = self.cpu.step_with_opcode(opcode);
+            self.trace_after(c)
+        } else {
+            self.cpu_step()
+        };
+        #[cfg(not(test))]
+        let cycles = if reuse { self.cpu.step_with_opcode(opcode) } else { self.cpu.step() };
+        self.cpu.memory_mut().picture_read_enabled = false;
+        cycles
+    }
+
     fn step_cpu(&mut self) -> u32 {
         crate::graphics_compat::enable_source_read(&mut self.cpu);
-        let cycles = self.cpu.step();
+        let cycles = self.cpu_step();
         // Never let the transient firmware view leak into IRQ entry, debug or UI.
         self.cpu.memory_mut().picture_read_enabled = false;
         cycles
@@ -821,10 +919,10 @@ impl Emulator {
         self.cpu.set_pc(state.cpu.pc);
         self.cpu.set_sp(state.cpu.sp);
         self.cpu.set_a(state.cpu.a);
-        self.cpu.inner.registers.index_x = state.cpu.x;
-        self.cpu.inner.registers.index_y = state.cpu.y;
+        self.cpu.set_x(state.cpu.x);
+        self.cpu.set_y(state.cpu.y);
         self.cpu.set_status(state.cpu.status);
-        self.cpu.inner.cycles = state.cpu.cycles;
+        self.cpu.set_cycles(state.cpu.cycles);
         self.cpu.memory_mut().bank_switch.banks.copy_from_slice(&state.bank_switch.banks);
         self.cpu.memory_mut().bank_switch.set_selected(state.bank_switch.selected);
         self.cpu.memory_mut().set_flash_state(state.flash_cmd, state.flash_cycles);
@@ -878,6 +976,10 @@ mod lcd_render_tests {
         assert_eq!(pixels[..159].iter().filter(|pixel| **pixel).count(), 7);
     }
 }
+
+#[cfg(test)]
+#[path = "lockstep_tests.rs"]
+mod lockstep_tests;
 
 #[cfg(test)]
 mod fast_step_tests {

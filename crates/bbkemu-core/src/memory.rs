@@ -1,5 +1,6 @@
 //! Memory bus with bank switching and hardware register handling
 
+#[cfg(test)]
 use mos6502::memory::Bus;
 
 /// Physical memory map constants
@@ -708,17 +709,28 @@ impl Memory {
     }
 }
 
-impl Bus for Memory {
-    #[inline]
-    fn get_byte(&mut self, address: u16) -> u8 {
+impl Memory {
+    /// A CPU bus read: `read`, plus the auto-increment of the direct-access
+    /// channel when one of DATA1..DATA4 is read.
+    #[inline(always)]
+    pub fn get_byte(&mut self, address: u16) -> u8 {
         let value = self.read(address);
-        if (registers::DATA1..=registers::DATA4).contains(&address) {
-            let channel = (address - registers::DATA1) as usize;
+        if address <= registers::DATA4 {
+            let channel = address as usize;
             if self.ram[registers::INCR as usize] & (1 << channel) != 0 {
                 self.increment_address(channel);
             }
         }
         value
+    }
+}
+
+/// The reference `mos6502` core, used by the parity tests, sees the same bus.
+#[cfg(test)]
+impl Bus for Memory {
+    #[inline]
+    fn get_byte(&mut self, address: u16) -> u8 {
+        Memory::get_byte(self, address)
     }
 
     #[inline]

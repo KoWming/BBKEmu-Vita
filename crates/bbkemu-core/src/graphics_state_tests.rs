@@ -15,7 +15,7 @@ fn drawing_machine(fast: bool) -> Emulator {
     mem.ram[0x2e3c] = 1;
     emu.cpu.set_pc(0x6a2c);
     emu.cpu.set_status(0x20);
-    emu.cpu.inner.registers.index_y = 0;
+    emu.cpu.set_y(0);
     emu.set_fast_step(fast);
     emu.start();
     emu
