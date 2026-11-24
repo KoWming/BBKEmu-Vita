@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.60";
+const BUILD_TAG: &str = "BBKEMU V0.61";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -318,6 +318,10 @@ struct Perf {
     repeats: u32,
     /// `repeats` as of the last completed window (what the HUD prints).
     last_repeats: u32,
+    /// Guest CPU cycles actually executed (not halted) in the current window.
+    awake: u64,
+    /// `awake` per frame over the last completed window.
+    last_awake: u64,
     /// Milliseconds per stage over the last complete window, in the order
     /// `emulate, decode, blit, chrome, present, wait, idle`.
     ///
@@ -368,6 +372,8 @@ impl Perf {
         self.wait = 0;
         self.idle = 0;
         self.last_repeats = self.repeats;
+        self.last_awake = self.awake / Self::WINDOW as u64;
+        self.awake = 0;
         self.repeats = 0;
     }
 
@@ -889,7 +895,9 @@ fn run_frame(state: &mut AppState) {
     // --- Emulation --------------------------------------------------------
     if state.running_game && !state.menu_open {
         diag_mark("emulate");
+        let awake0 = state.emu.cpu.cycles();
         state.emu.run_frame();
+        state.perf.awake += state.emu.cpu.cycles().wrapping_sub(awake0);
         // Exit-to-menu when the game soft-exits (BRK). Without the menu the
         // panel would freeze on the last frame and nothing on screen would say
         // the game had ended.
@@ -1599,11 +1607,21 @@ fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) -> (i32, i32) {
 }
 
 fn draw_perf_hud(state: &mut AppState) {
-    let mut lines = perf_hud_lines(&state.perf, state.fps, state.clocks);
+    let base = perf_hud_lines(&state.perf, state.fps, state.clocks);
+    // Guest-side load: emulated speed settings, cheats, and how many guest
+    // cycles really ran per frame (66_666 = the CPU never halted at 1x).
+    let mut lines: Vec<String> = base.to_vec();
+    lines.push(format!(
+        "SPD {:.2}/{:.2} CHT {} AWK {}",
+        state.emu.cpu_rate(),
+        state.emu.timer_rate(),
+        if state.emu.cheat.has_active_cheats() { 1 } else { 0 },
+        state.perf.last_awake
+    ));
     // With diagnostics on, say whether hold-to-move actually fired: "rpt" is
     // the number of extra presses sent in the last window, "int" the setting.
     if state.cfg.diagnostics {
-        let mut all: Vec<String> = lines.to_vec();
+        let mut all = lines;
         all.push(format!(
             "INP RPT {}/{} INT {}ms OUT {}%",
             state.perf.last_repeats,
