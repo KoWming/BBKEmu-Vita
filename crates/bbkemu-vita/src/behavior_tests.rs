@@ -27,7 +27,7 @@ fn app(root: &Path) -> AppState {
         menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
         blit: BlitScratch::default(), perf: Perf::default(), clocks: (0, 0),
-        overlay_rows: Vec::new(), frame_shown: Shown::default(), front_shown: Shown::default(),
+        overlay_rows: Vec::new(), save_from_game: false, frame_shown: Shown::default(), front_shown: Shown::default(),
     }
 }
 
@@ -521,4 +521,27 @@ fn repeat_due_only_after_the_interval_and_never_when_disabled() {
     assert!(!key_repeat_due(120, 119_999, 120_000), "not before the interval");
     assert!(key_repeat_due(120, 120_000, 120_000), "due on the interval");
     assert!(key_repeat_due(120, 400_000, 120_000), "overdue still fires");
+}
+
+#[test]
+fn square_in_game_opens_the_save_page_and_circle_returns_to_play() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.cfg.last_game = format!("{GAMES_DIR}/A.gam");
+    let t = 1_000_000;
+    process_input(&mut state, 0, None, t);
+    process_input(&mut state, SCE_CTRL_SQUARE, None, t + 16_000);
+    assert!(state.menu_open, "Square must pause the game on a menu page");
+    assert_eq!(state.menu_page, MenuPage::Save);
+    assert_eq!(state.save_game.as_deref(), Some(state.cfg.last_game.as_str()));
+    assert_eq!(state.held_key, None, "Square must not reach the game as a key");
+
+    process_input(&mut state, 0, None, t + 32_000);
+    process_input(&mut state, SCE_CTRL_CIRCLE, None, t + 48_000);
+    assert!(!state.menu_open, "Circle on a save page opened from play resumes the game");
+    assert_eq!(state.menu_page, MenuPage::Games);
+
+    // Still held after resuming: the blocked button must not leak in.
+    process_input(&mut state, SCE_CTRL_CIRCLE, None, t + 64_000);
+    assert_eq!(state.held_key, None);
 }

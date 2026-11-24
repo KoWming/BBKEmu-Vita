@@ -255,7 +255,7 @@ pub fn file_size(bytes: u64) -> String {
 
 /// 开机横幅：版本号 + 两个常用快捷键。
 pub fn banner(version: &str) -> String {
-    format!("{version}   按 START 打开菜单   SELECT 切换键盘")
+    format!("{version}   START 菜单   □ 存档   SELECT 键盘")
 }
 
 /// 「开 / 关」。

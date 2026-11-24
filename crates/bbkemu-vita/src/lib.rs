@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.59";
+const BUILD_TAG: &str = "BBKEMU V0.60";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -200,6 +200,9 @@ struct AppState {
     /// Screen rows drawn over the game picture this frame (banner, toast,
     /// HUD), as half-open `(top, bottom)` ranges.
     overlay_rows: Vec<(i32, i32)>,
+    /// The save page was opened with Square during play: leaving it goes
+    /// straight back to the game instead of to the game list.
+    save_from_game: bool,
     /// What the display blocks of `frame_fb` / `fb_front` currently show.
     /// Swapped together with the buffers.
     frame_shown: Shown,
@@ -484,6 +487,7 @@ fn app_new() -> Box<AppState> {
         menu_primary: String::new(),
         blit: BlitScratch::default(),
         overlay_rows: Vec::new(),
+        save_from_game: false,
         frame_shown: Shown::default(),
         front_shown: Shown::default(),
         perf: Perf::default(),
@@ -1050,10 +1054,16 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
             // Including launch/return buttons: never leak X/○ into the first
             // emulated frame even if navigation closed the menu just now.
             state.input_blocked |= buttons;
+        } else if state.running_game && edge(SCE_CTRL_SQUARE) {
+            // Square opens the save slots straight from play. It used to send
+            // the dictionary's Del key, which games rarely use; Del stays on
+            // the touch keyboard.
+            open_save_from_game(state);
+            state.input_blocked |= buttons;
         } else if state.running_game {
             if select_edge { state.keyboard_visible = !state.keyboard_visible; }
             state.input_blocked &= buttons;
-            let key = state.buttons.map_buttons(buttons & !state.input_blocked)
+            let key = state.buttons.map_buttons(buttons & !state.input_blocked & !SCE_CTRL_SQUARE)
                 .or(if state.keyboard_visible { touch } else { None });
             if key != state.held_key {
                 release_game_key(state);
@@ -1078,8 +1088,30 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
     state.prev_buttons = buttons;
 }
 
+/// Pause the running game on its save page (Square during play).
+fn open_save_from_game(state: &mut AppState) {
+    open_menu(state);
+    state.save_game = Some(state.cfg.last_game.clone());
+    refresh_save_slots(state);
+    state.menu_page = MenuPage::Save;
+    state.save_index = 0;
+    state.save_from_game = true;
+}
+
+/// Leave the save page: back to the game when it was opened from play,
+/// otherwise back to the game list.
+fn leave_save_page(state: &mut AppState) {
+    if state.save_from_game && state.running_game {
+        state.menu_open = false;
+        state.file_browser = None;
+    }
+    state.menu_page = MenuPage::Games;
+    state.save_from_game = false;
+}
+
 fn open_menu(state: &mut AppState) {
     release_game_key(state);
+    state.save_from_game = false;
     state.menu_open = true;
     state.menu_page = MenuPage::Games;
     state.prev_menu_buttons = state.prev_buttons;
@@ -2738,7 +2770,7 @@ fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
     let edge = |mask: CtrlButtons| buttons & mask != 0 && prev & mask == 0;
 
     if edge(SCE_CTRL_CIRCLE) {
-        state.menu_page = MenuPage::Games;
+        leave_save_page(state);
         return;
     }
     if edge(SCE_CTRL_UP) {
@@ -2760,7 +2792,7 @@ fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
 fn apply_save_row(state: &mut AppState, idx: usize) {
     let back = SAVE_SLOTS * 2;
     if idx == back {
-        state.menu_page = MenuPage::Games;
+        leave_save_page(state);
         return;
     }
 
