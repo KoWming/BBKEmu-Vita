@@ -1206,6 +1206,11 @@ impl Ui {
         );
     }
 
+    /// Whether `draw_message` paints anything at `now_ms`.
+    pub fn message_visible(&self, now_ms: u64) -> bool {
+        self.message.as_ref().is_some_and(|(_, at)| now_ms.saturating_sub(*at) <= 2000)
+    }
+
     /// Draw the transient status message at the top of the screen.
     pub fn draw_message(&self, fb: &mut [u32], now_ms: u64) {
         if let Some((msg, at)) = &self.message {

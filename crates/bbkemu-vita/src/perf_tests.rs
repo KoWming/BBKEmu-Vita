@@ -210,3 +210,77 @@ fn perf_idle_vs_moving() {
     emu.key_up();
 }
 
+
+/// Drive real game frames through decode, blit, bezel, a toggling HUD and
+/// the dirty-row presentation into two simulated display blocks. After every
+/// frame the block that was presented must equal the frame exactly. Returns
+/// the share of screen rows copied per frame.
+fn present_rows_run(frames: usize, filter: ScreenFilter) -> Option<f64> {
+    use bbkemu_core::input::BbkKey;
+    let mut emu = load_real()?;
+    for f in 0..1200u32 {
+        if f % 120 == 60 { emu.key_down(BbkKey::Enter); }
+        if f % 120 == 64 { emu.key_up(); }
+        emu.run_frame();
+    }
+    let cfg = Config { render: filter, ..Config::default() };
+    let ghost = ui_text::ghost_frames(cfg.ghosting);
+    let ui = Ui::new(&touch_keyboard());
+    let layout = Layout { landscape: cfg.landscape, scale: cfg.scale, render: cfg.render, skin: ui.skin };
+    let mut lcd = vec![0u16; 159 * 96];
+    let mut scratch = BlitScratch::default();
+    let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+    let mut fbs = [vec![0u32; n], vec![0u32; n]];
+    let mut dsts = [vec![0u32; n], vec![0u32; n]];
+    let mut shown = [Shown::default(), Shown::default()];
+    let dirs = [BbkKey::Right, BbkKey::Down, BbkKey::Left, BbkKey::Up];
+    let mut copied_total = 0usize;
+    for f in 0..frames {
+        if f % 7 == 0 { emu.key_down(dirs[(f / 150) % 4]); }
+        emu.run_frame();
+        emu.set_lcd_frame_dt_us(EMULATED_FRAME_US);
+        emu.render_lcd_with_orientation(&mut lcd, ghost);
+        let b = f % 2;
+        blit_lcd_into(&mut fbs[b], &lcd, cfg.landscape, cfg.scale as u8, cfg.render, ui.skin.panel_backdrop, &mut scratch);
+        let (bx, by, bw, bh) = lcd_rect(cfg.landscape, cfg.scale as u8);
+        ui.draw_bezel(&mut fbs[b], bx, by, bw, bh);
+        let mut overlay = Vec::new();
+        if (f / 90) % 2 == 1 {
+            overlay.push(draw_overlay_lines(&mut fbs[b], &["HUD".to_string(), format!("FRAME {f}")]));
+        }
+        let rows = plan_rows(&mut shown[b], Some(layout), &lcd, &overlay);
+        let copied = unsafe { copy_rows_to_scanout(&fbs[b], dsts[b].as_mut_ptr(), rows.as_deref()) };
+        assert!(dsts[b] == fbs[b], "{filter:?} frame {f}: display block differs from the frame");
+        if f >= 2 { copied_total += copied; }
+    }
+    Some(copied_total as f64 * 100.0 / ((frames - 2) * SCREEN_HEIGHT) as f64)
+}
+
+/// Presenting only the dirty rows must leave each display block exactly
+/// equal to the frame drawn for it, for both screen filters.
+#[test]
+fn dirty_row_presentation_matches_full_frames() {
+    for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
+        if present_rows_run(400, filter).is_none() {
+            return;
+        }
+    }
+}
+
+/// Share of screen rows copied per frame while walking.
+///
+/// ```text
+/// BBK_GAME=魔塔.gam cargo test -p bbkemu-vita --release perf_present_rows -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "host benchmark; run explicitly with --release"]
+fn perf_present_rows() {
+    for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
+        if let Some(share) = present_rows_run(900, filter) {
+            println!(
+                "perf_present_rows: {} {filter:?}: {share:.1}% of screen rows copied per frame",
+                std::env::var("BBK_GAME").unwrap_or(DEFAULT_GAME.into())
+            );
+        }
+    }
+}

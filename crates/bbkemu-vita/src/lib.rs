@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.58";
+const BUILD_TAG: &str = "BBKEMU V0.59";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -197,6 +197,95 @@ struct AppState {
     perf: Perf,
     /// ARM/BUS clock in MHz the kernel granted at startup (0 on host builds).
     clocks: (i32, i32),
+    /// Screen rows drawn over the game picture this frame (banner, toast,
+    /// HUD), as half-open `(top, bottom)` ranges.
+    overlay_rows: Vec<(i32, i32)>,
+    /// What the display blocks of `frame_fb` / `fb_front` currently show.
+    /// Swapped together with the buffers.
+    frame_shown: Shown,
+    front_shown: Shown,
+}
+
+/// Everything the in-game picture depends on apart from the LCD contents and
+/// the overlays. A change here repaints the whole display block.
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    landscape: bool,
+    scale: u32,
+    render: ScreenFilter,
+    skin: ui::SkinPalette,
+}
+
+/// What one display block holds, as far as presentation is concerned.
+#[derive(Default)]
+struct Shown {
+    /// `None` after a menu or keyboard frame, and before the first frame.
+    layout: Option<Layout>,
+    /// The emulated LCD (after ghosting) the block shows.
+    lcd: Vec<u16>,
+    /// Overlay rows drawn into the block.
+    overlay: Vec<(i32, i32)>,
+}
+
+/// Which screen rows must be copied so that a display block holding `shown`
+/// ends up equal to the new frame (`None` = all of them). Updates `shown` to
+/// describe the new frame.
+///
+/// A game frame depends only on the layout, the decoded LCD and the overlays.
+/// The housing and the bezel come out identical every frame. So the only rows
+/// to copy are the overlay rows (new and old) and the screen rows of LCD lines
+/// that changed. Dots seams blend each cell with the line below it, so a
+/// changed line also dirties the line above.
+fn plan_rows(
+    shown: &mut Shown,
+    layout: Option<Layout>,
+    lcd: &[u16],
+    overlay: &[(i32, i32)],
+) -> Option<Vec<bool>> {
+    let rows = match (layout, shown.layout) {
+        (Some(now), Some(prev)) if now == prev && shown.lcd.len() == lcd.len() => {
+            let mut rows = vec![false; SCREEN_HEIGHT];
+            let mut mark = |top: i32, bottom: i32| {
+                let top = top.clamp(0, SCREEN_HEIGHT as i32) as usize;
+                let bottom = bottom.clamp(0, SCREEN_HEIGHT as i32) as usize;
+                rows[top..bottom.max(top)].iter_mut().for_each(|r| *r = true);
+            };
+            for &(top, bottom) in overlay.iter().chain(shown.overlay.iter()) {
+                mark(top, bottom);
+            }
+            let (lw, lh) = lcd_dims(now.landscape);
+            let (_, oy, _, _) = lcd_rect(now.landscape, now.scale as u8);
+            let scale = (now.scale as usize).clamp(1, max_scale(now.landscape)) as i32;
+            for y in 0..lh {
+                let line = y * lw..(y + 1) * lw;
+                if lcd[line.clone()] != shown.lcd[line] {
+                    let first = y.saturating_sub(1) as i32;
+                    mark(oy + first * scale, oy + (y as i32 + 1) * scale);
+                }
+            }
+            Some(rows)
+        }
+        _ => None,
+    };
+    shown.layout = layout;
+    shown.lcd.clear();
+    if layout.is_some() {
+        shown.lcd.extend_from_slice(lcd);
+    }
+    shown.overlay.clear();
+    shown.overlay.extend_from_slice(overlay);
+    rows
+}
+
+/// Layout of the frame `render` just drew, or `None` when it was not a plain
+/// game frame (the menu and the touch keyboard repaint the whole block).
+fn frame_layout(state: &AppState) -> Option<Layout> {
+    (!state.menu_open && !state.keyboard_visible).then(|| Layout {
+        landscape: state.cfg.landscape,
+        scale: state.cfg.scale,
+        render: state.cfg.render,
+        skin: state.ui.skin,
+    })
 }
 
 /// Where one frame's microseconds went.
@@ -394,6 +483,9 @@ fn app_new() -> Box<AppState> {
         prev_touch_down: false,
         menu_primary: String::new(),
         blit: BlitScratch::default(),
+        overlay_rows: Vec::new(),
+        frame_shown: Shown::default(),
+        front_shown: Shown::default(),
         perf: Perf::default(),
         clocks: request_max_clocks(),
     });
@@ -848,7 +940,11 @@ fn run_frame(state: &mut AppState) {
     // the write target off-screen in both semantics (NEXTFRAME on hardware,
     // immediate switch on emulators).
     let fb = SceDisplayFrameBuf {
-        p_base: state.frame_fb.scanout_ptr(),
+        p_base: {
+            let layout = frame_layout(state);
+            let rows = plan_rows(&mut state.frame_shown, layout, &state.lcd_buf, &state.overlay_rows);
+            state.frame_fb.scanout_rows(rows.as_deref())
+        },
         pitch: SCREEN_WIDTH as u32,
         pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
         width: SCREEN_WIDTH as u32,
@@ -864,6 +960,7 @@ fn run_frame(state: &mut AppState) {
         state.perf.wait += (t_vblank - t_wait) as u32;
         // Only recycle the old front buffer after successful presentation.
         std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+        std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
     } else if state.frames % 60 == 0 {
         let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
     }
@@ -1363,6 +1460,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 fn render(state: &mut AppState) {
     let now_ms = now_micros() / 1000;
+    state.overlay_rows.clear();
 
     if state.menu_open {
         // The menu owns the whole screen: no LCD decode, no blit, no ghosting
@@ -1416,6 +1514,10 @@ fn render(state: &mut AppState) {
         let w = ui_helpers::text_width(&msg, 2) + 20;
         ui_helpers::fill_rect(fb, 8, 8, w, 34, 0xFF000000);
         ui_helpers::draw_text(fb, 18, 16, &msg, 0xFFFFC857, 2);
+        state.overlay_rows.push((4, 46));
+    }
+    if state.ui.message_visible(now_ms) {
+        state.overlay_rows.push((52, 100));
     }
     state.ui.draw_message(fb, now_ms);
 }
@@ -1446,7 +1548,8 @@ fn perf_hud_lines(perf: &Perf, fps: f64, clocks: (i32, i32)) -> [String; 3] {
 }
 
 /// Draw `lines` as a translucent plate in the top-left corner.
-fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) {
+/// Returns the screen rows the plate covers.
+fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) -> (i32, i32) {
     let width = lines
         .iter()
         .map(|line| ui_helpers::text_width(line, 1))
@@ -1460,6 +1563,7 @@ fn draw_overlay_lines(fb: &mut [u32], lines: &[String]) {
         ui_helpers::draw_text(fb, 12, y, line, PERF_HUD_INK, 1);
         y += 16;
     }
+    (6, 6 + height)
 }
 
 fn draw_perf_hud(state: &mut AppState) {
@@ -1469,15 +1573,20 @@ fn draw_perf_hud(state: &mut AppState) {
     if state.cfg.diagnostics {
         let mut all: Vec<String> = lines.to_vec();
         all.push(format!(
-            "INP RPT {}/{} INT {}ms",
+            "INP RPT {}/{} INT {}ms OUT {}%",
             state.perf.last_repeats,
             Perf::WINDOW,
-            state.cfg.key_repeat_ms
+            state.cfg.key_repeat_ms,
+            // Share of the screen the previous frame actually wrote to
+            // display memory; everything else was unchanged and skipped.
+            state.fb_front.last_written_rows() * 100 / SCREEN_HEIGHT
         ));
-        draw_overlay_lines(&mut state.frame_fb, &all);
+        let rows = draw_overlay_lines(&mut state.frame_fb, &all);
+        state.overlay_rows.push(rows);
         return;
     }
-    draw_overlay_lines(&mut state.frame_fb, &lines);
+    let rows = draw_overlay_lines(&mut state.frame_fb, &lines);
+    state.overlay_rows.push(rows);
 }
 
 /// Paint the menu over an opaque backdrop. Kept apart from [`render`] so the

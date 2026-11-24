@@ -86,6 +86,8 @@ pub struct FrameBuffer {
     pixels: Vec<u32>,
     #[cfg(target_os = "vita")]
     scanout: (SceUID, usize),
+    /// Screen rows the last presentation wrote to display memory.
+    last_written_rows: usize,
 }
 
 impl FrameBuffer {
@@ -104,23 +106,70 @@ impl FrameBuffer {
             pixels: vec![0; SCREEN_WIDTH * SCREEN_HEIGHT],
             #[cfg(target_os = "vita")]
             scanout,
+            last_written_rows: 0,
         })
+    }
+
+    /// Screen rows the last presentation wrote to display memory.
+    pub fn last_written_rows(&self) -> usize {
+        self.last_written_rows
     }
 
     /// Copy the completed cached frame to uncached CDRAM for display DMA.
     pub fn scanout_ptr(&mut self) -> *mut c_void {
+        self.scanout_rows(None)
+    }
+
+    /// Like `scanout_ptr`, but copy only the screen rows flagged in `rows`.
+    ///
+    /// The caller vouches that every other row of this buffer's display
+    /// block already holds exactly what `self` holds there. `None` copies
+    /// the whole frame.
+    pub fn scanout_rows(&mut self, rows: Option<&[bool]>) -> *mut c_void {
         #[cfg(target_os = "vita")]
         unsafe {
             let dst = self.scanout.1 as *mut u32;
-            copy_to_scanout(self.pixels.as_ptr(), dst, self.pixels.len());
+            self.last_written_rows = copy_rows_to_scanout(&self.pixels, dst, rows);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             dst.cast()
         }
         #[cfg(not(target_os = "vita"))]
         {
+            self.last_written_rows =
+                rows.map_or(SCREEN_HEIGHT, |r| r.iter().filter(|d| **d).count());
             self.pixels.as_mut_ptr().cast()
         }
     }
+}
+
+/// Copy the flagged rows of `src` (every row for `None`) into `dst`, joining
+/// adjacent rows into one run. Returns the number of rows copied.
+///
+/// # Safety
+/// `dst` must point at `src.len()` writable `u32`s, 16-byte aligned, and
+/// `src` must hold `SCREEN_HEIGHT` rows of `SCREEN_WIDTH` pixels.
+pub(crate) unsafe fn copy_rows_to_scanout(src: &[u32], dst: *mut u32, rows: Option<&[bool]>) -> usize {
+    debug_assert_eq!(src.len(), SCREEN_WIDTH * SCREEN_HEIGHT);
+    let Some(rows) = rows else {
+        copy_to_scanout(src.as_ptr(), dst, src.len());
+        return SCREEN_HEIGHT;
+    };
+    let mut copied = 0;
+    let mut y = 0;
+    while y < SCREEN_HEIGHT {
+        if !rows[y] {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < SCREEN_HEIGHT && rows[y] {
+            y += 1;
+        }
+        let at = start * SCREEN_WIDTH;
+        copy_to_scanout(src.as_ptr().add(at), dst.add(at), (y - start) * SCREEN_WIDTH);
+        copied += y - start;
+    }
+    copied
 }
 
 /// Move one finished frame into the display block.
@@ -763,6 +812,29 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn row_copy_writes_exactly_the_flagged_rows() {
+        let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+        let src: Vec<u32> = (0..n as u32).collect();
+        let mut dst = vec![0u32; n];
+        let mut rows = vec![false; SCREEN_HEIGHT];
+        for y in [0, 1, 2, 100, 543] {
+            rows[y] = true;
+        }
+        let copied = unsafe { copy_rows_to_scanout(&src, dst.as_mut_ptr(), Some(&rows)) };
+        assert_eq!(copied, 5);
+        for y in 0..SCREEN_HEIGHT {
+            let row = y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH;
+            if rows[y] {
+                assert_eq!(dst[row.clone()], src[row], "row {y} must be copied");
+            } else {
+                assert!(dst[row].iter().all(|p| *p == 0), "row {y} must be left alone");
+            }
+        }
+        assert_eq!(unsafe { copy_rows_to_scanout(&src, dst.as_mut_ptr(), None) }, SCREEN_HEIGHT);
+        assert_eq!(dst, src);
     }
 
     #[test]

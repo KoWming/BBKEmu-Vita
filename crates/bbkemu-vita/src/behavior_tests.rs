@@ -27,6 +27,7 @@ fn app(root: &Path) -> AppState {
         menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
         blit: BlitScratch::default(), perf: Perf::default(), clocks: (0, 0),
+        overlay_rows: Vec::new(), frame_shown: Shown::default(), front_shown: Shown::default(),
     }
 }
 
