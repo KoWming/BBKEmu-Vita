@@ -859,6 +859,11 @@ impl Emulator {
     }
 
     /// Get frame count
+    /// Physical flash writes so far; the frontend diffs it per frame.
+    pub fn flash_write_count(&self) -> u64 {
+        self.cpu.memory().flash_writes
+    }
+
     pub fn frame_count(&self) -> u64 {
         self.frame_count
     }

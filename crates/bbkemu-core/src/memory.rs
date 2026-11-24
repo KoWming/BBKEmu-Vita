@@ -161,6 +161,13 @@ pub struct Memory {
     /// Flash command state
     flash_cmd: FlashCmd,
     flash_cycles: u8,
+    /// Physical flash writes since power-on (command cycles included).
+    ///
+    /// A game that saves to SRAM issues a handful per save; a mis-parsed command
+    /// sequence can turn into a block erase (128 KiB of `fill`) per frame, which
+    /// is invisible in the CPU cycle count but expensive on a real CPU. The HUD
+    /// shows the per-frame delta so that case is measurable on hardware.
+    pub(crate) flash_writes: u64,
     /// Timer counters
     timer_counters: [u32; 5],
     /// Pending, signature-verified game/firmware bitmap compatibility call.
@@ -185,6 +192,7 @@ impl Memory {
             bank_switch: BankSwitch::new(),
             flash_cmd: FlashCmd::Normal,
             flash_cycles: 0,
+            flash_writes: 0,
             timer_counters: [0; 5],
             picture_read: None,
             picture_read_enabled: false,
@@ -498,6 +506,7 @@ impl Memory {
 
     /// Write to flash with AMD command sequence
     fn write_flash(&mut self, addr: u32, val: u8) {
+        self.flash_writes = self.flash_writes.wrapping_add(1);
         match self.flash_cycles {
             0 => {
                 // 1st Bus Write Cycle

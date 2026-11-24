@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.61";
+const BUILD_TAG: &str = "BBKEMU V0.62";
 /// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
 const AUDIO_BLOCK_FRAMES: usize = 64;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
@@ -322,6 +322,10 @@ struct Perf {
     awake: u64,
     /// `awake` per frame over the last completed window.
     last_awake: u64,
+    /// Physical flash writes in the current window (an erase is 128 KiB).
+    flash_writes: u64,
+    /// `flash_writes` per frame over the last completed window.
+    last_flash_writes: u64,
     /// Milliseconds per stage over the last complete window, in the order
     /// `emulate, decode, blit, chrome, present, wait, idle`.
     ///
@@ -374,6 +378,8 @@ impl Perf {
         self.last_repeats = self.repeats;
         self.last_awake = self.awake / Self::WINDOW as u64;
         self.awake = 0;
+        self.last_flash_writes = self.flash_writes / Self::WINDOW as u64;
+        self.flash_writes = 0;
         self.repeats = 0;
     }
 
@@ -896,8 +902,10 @@ fn run_frame(state: &mut AppState) {
     if state.running_game && !state.menu_open {
         diag_mark("emulate");
         let awake0 = state.emu.cpu.cycles();
+        let flash0 = state.emu.flash_write_count();
         state.emu.run_frame();
         state.perf.awake += state.emu.cpu.cycles().wrapping_sub(awake0);
+        state.perf.flash_writes += state.emu.flash_write_count().wrapping_sub(flash0);
         // Exit-to-menu when the game soft-exits (BRK). Without the menu the
         // panel would freeze on the last frame and nothing on screen would say
         // the game had ended.
@@ -1612,11 +1620,12 @@ fn draw_perf_hud(state: &mut AppState) {
     // cycles really ran per frame (66_666 = the CPU never halted at 1x).
     let mut lines: Vec<String> = base.to_vec();
     lines.push(format!(
-        "SPD {:.2}/{:.2} CHT {} AWK {}",
+        "SPD {:.2}/{:.2} CHT {} AWK {} FLW {}",
         state.emu.cpu_rate(),
         state.emu.timer_rate(),
         if state.emu.cheat.has_active_cheats() { 1 } else { 0 },
-        state.perf.last_awake
+        state.perf.last_awake,
+        state.perf.last_flash_writes
     ));
     // With diagnostics on, say whether hold-to-move actually fired: "rpt" is
     // the number of extra presses sent in the last window, "int" the setting.
