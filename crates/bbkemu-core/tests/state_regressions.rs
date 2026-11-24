@@ -18,7 +18,7 @@ fn snapshot_restores_execution_not_just_pc_and_ram() {
         let mut original = Emulator::new(&MODEL_4980);
         original.set_fast_step(fast);
         original.cpu.memory_mut().init();
-        original.cpu.memory_mut().bank_switch.set(5, 0x240);
+        original.cpu.memory_mut().set_bank(5, 0x240);
         original.cpu.memory_mut().bank_switch.set_selected(9);
         // CLC; ADC #3; INX; INY; STA $0600; STX $0601; STY $0602; JMP $5500
         original.cpu.memory_mut().flash[0x40500..0x40512].copy_from_slice(&[
@@ -130,7 +130,7 @@ fn reloading_game_resets_stale_machine_state_but_preserves_sram() {
     dirty.cpu.memory_mut().flash[4] = 0x5A;
     dirty.cpu.memory_mut().ram.fill(0xA5);
     dirty.cpu.memory_mut().flash[0x8000..].fill(0x99);
-    dirty.cpu.memory_mut().bank_switch.set(15, 0x999);
+    dirty.cpu.memory_mut().set_bank(15, 0x999);
     dirty.cpu.set_a(0x42);
     dirty.cpu.set_sp(0x30);
     dirty.load_gam(&synthetic_game()).unwrap();

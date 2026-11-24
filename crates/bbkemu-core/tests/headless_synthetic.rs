@@ -26,7 +26,7 @@ fn setup_idle_emu(fast: bool) -> Emulator {
     // flash[0x20D500 - 0x200000] = flash[0xD500]).
     let page = &mut emu.cpu.memory_mut().flash[0xD500..][..3];
     page.copy_from_slice(&[0x4C, 0x00, 0x55]);
-    emu.cpu.memory_mut().bank_switch.set(0x5, 0x20D);
+    emu.cpu.memory_mut().set_bank(0x5, 0x20D);
     // Stack + status: enable IRQs (clear I), standard SP.
     emu.cpu.set_sp(0xFD);
     emu.cpu.set_status(0x34 & !0x04); // set via helper below

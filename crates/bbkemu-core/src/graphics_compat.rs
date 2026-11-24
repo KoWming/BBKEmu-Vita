@@ -196,7 +196,7 @@ pub(crate) mod tests {
     pub(crate) fn fixture() -> CpuWrapper {
         let mut cpu = CpuWrapper::new(Memory::new());
         cpu.memory_mut().init();
-        cpu.memory_mut().bank_switch.set(5, 0x225);
+        cpu.memory_mut().set_bank(5, 0x225);
         for &(offset, bytes) in ENGINE_MARKERS {
             let start = (0x25314i32 + offset) as usize;
             cpu.memory_mut().flash[start..start + bytes.len()].copy_from_slice(bytes);
@@ -213,7 +213,7 @@ pub(crate) mod tests {
     }
     pub(crate) fn install_picture_rom(cpu: &mut CpuWrapper, entry: u32) {
         let mut rom = vec![0; 0x200000];
-        cpu.memory_mut().bank_switch.set(13, 0xe88);
+        cpu.memory_mut().set_bank(13, 0xe88);
         rom[0x882f6..0x882f6 + CALL_GATE_CODE.len()].copy_from_slice(CALL_GATE_CODE);
         rom[0x88572..0x88572 + CALL_GATE_TAIL.len()].copy_from_slice(CALL_GATE_TAIL);
         let offset = (entry - 0xe00000) as usize;
@@ -223,7 +223,7 @@ pub(crate) mod tests {
         cpu.memory_mut().load_rom_e(&rom);
     }
     pub(crate) fn enter_picture(cpu: &mut CpuWrapper, entry: u32) {
-        cpu.memory_mut().bank_switch.set(6, entry >> 12);
+        cpu.memory_mut().set_bank(6, entry >> 12);
         cpu.set_pc(0x6000 | (entry as u16 & 0xfff));
         cpu.set_sp(0xdb);
         prepare(cpu);
@@ -242,7 +242,7 @@ pub(crate) mod tests {
             let mut cpu = fixture(); cpu.memory_mut().ram[0x1700 + index] = value;
             prepare(&mut cpu); assert!(cpu.memory().picture_read.is_none());
         }
-        let mut cpu = fixture(); cpu.memory_mut().bank_switch.set(3,0x220);
+        let mut cpu = fixture(); cpu.memory_mut().set_bank(3,0x220);
         prepare(&mut cpu); assert!(cpu.memory().picture_read.is_none());
     }
 
@@ -284,7 +284,7 @@ pub(crate) mod tests {
             }
             cpu.set_pc(0x6000 | ((entry + 0x2b8) as u16 & 0xfff)); // destination STA, never a source read
             enable_source_read(&mut cpu); assert_eq!(cpu.memory().read(0x2e3c),1);
-            cpu.memory_mut().bank_switch.set(6,0x225); enable_source_read(&mut cpu);
+            cpu.memory_mut().set_bank(6,0x225); enable_source_read(&mut cpu);
             assert!(!cpu.memory().picture_read_enabled);
             cpu.set_pc(0x5363); cpu.set_sp(0xe0); prepare(&mut cpu);
             assert!(cpu.memory().picture_read.is_none());
@@ -294,7 +294,7 @@ pub(crate) mod tests {
     #[test]
     fn irq_cannot_steal_initial_picture_entry_and_reset_clears_pending() {
         let mut cpu = fixture(); prepare(&mut cpu);
-        cpu.memory_mut().bank_switch.set(6,0xe95);
+        cpu.memory_mut().set_bank(6,0xe95);
         cpu.set_pc(0x67e2); cpu.set_sp(0xd8); // IRQ nesting before outer entry
         prepare(&mut cpu);
         assert_eq!(cpu.memory().picture_read.unwrap().rom_entry,0);

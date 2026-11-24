@@ -186,16 +186,16 @@ impl Emulator {
         self.cpu.memory_mut().flash[flash_base + 16..flash_base + 32].copy_from_slice(&gam_hdr);
 
         // Setup bank mappings
-        self.cpu.memory_mut().bank_switch.set(0x5, 0x20D);
-        self.cpu.memory_mut().bank_switch.set(0x6, 0x20E);
-        self.cpu.memory_mut().bank_switch.set(0x7, 0x20F);
-        self.cpu.memory_mut().bank_switch.set(0x8, 0x210);
+        self.cpu.memory_mut().set_bank(0x5, 0x20D);
+        self.cpu.memory_mut().set_bank(0x6, 0x20E);
+        self.cpu.memory_mut().set_bank(0x7, 0x20F);
+        self.cpu.memory_mut().set_bank(0x8, 0x210);
 
         let data_bank = 0x20D + (gam.data_offset >> 12);
-        self.cpu.memory_mut().bank_switch.set(0x9, data_bank);
-        self.cpu.memory_mut().bank_switch.set(0xA, data_bank + 1);
-        self.cpu.memory_mut().bank_switch.set(0xB, data_bank + 2);
-        self.cpu.memory_mut().bank_switch.set(0xC, data_bank + 3);
+        self.cpu.memory_mut().set_bank(0x9, data_bank);
+        self.cpu.memory_mut().set_bank(0xA, data_bank + 1);
+        self.cpu.memory_mut().set_bank(0xB, data_bank + 2);
+        self.cpu.memory_mut().set_bank(0xC, data_bank + 3);
 
         // The upstream code poked an 8-byte "save area" signature at
         // `flash_base + save_base + 0xF8` (0xF0F8 for A4980, 0x100F8 for
@@ -367,7 +367,7 @@ impl Emulator {
         if pc == HLE_FAR_RETURN {
             if let Some(call) = self.hle_far_calls.pop() {
                 for (index, bank) in call.banks.into_iter().enumerate() {
-                    self.cpu.memory_mut().bank_switch.set(5 + index as u8, bank);
+                    self.cpu.memory_mut().set_bank(5 + index as u8, bank);
                 }
                 self.cpu.set_pc(call.return_pc);
                 return 1;
@@ -930,6 +930,9 @@ impl Emulator {
         self.cpu.set_cycles(state.cpu.cycles);
         self.cpu.memory_mut().bank_switch.banks.copy_from_slice(&state.bank_switch.banks);
         self.cpu.memory_mut().bank_switch.set_selected(state.bank_switch.selected);
+        // The inline read table caches the mapped windows, so it has to be
+        // rebuilt before the restored banks are used.
+        self.cpu.memory_mut().refresh_pages();
         self.cpu.memory_mut().set_flash_state(state.flash_cmd, state.flash_cycles);
         self.cpu.memory_mut().set_timer_counters(state.runtime.timer_counters);
         self.cpu.memory_mut().picture_read = state.runtime.picture_read;

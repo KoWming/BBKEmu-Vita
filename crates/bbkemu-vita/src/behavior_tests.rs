@@ -6,7 +6,7 @@ use persistence::tests::TempDir;
 fn app(root: &Path) -> AppState {
     let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
     emu.set_fast_step(true);
-    emu.cpu.memory_mut().bank_switch.set(5, 0x20D);
+    emu.cpu.memory_mut().set_bank(5, 0x20D);
     emu.cpu.memory_mut().flash[0xD500..0xD503].copy_from_slice(&[0x4C, 0x00, 0x55]);
     emu.cpu.set_pc(0x5500);
     emu.start();

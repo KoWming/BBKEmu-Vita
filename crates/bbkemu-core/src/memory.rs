@@ -157,6 +157,10 @@ pub struct Memory {
     /// OS ROM (2 MiB, optional - loaded from E.BIN, not needed for HLE)
     pub rom_e: Option<Vec<u8>>,
     /// Bank switch controller
+    ///
+    /// The inline read path caches one base pointer per bank, so a caller that
+    /// writes [`BankSwitch::banks`] directly must call [`Memory::refresh_pages`]
+    /// (or use [`Memory::set_bank`], which does it) before the CPU runs again.
     pub bank_switch: BankSwitch,
     /// Flash command state
     flash_cmd: FlashCmd,
@@ -174,6 +178,18 @@ pub struct Memory {
     pub(crate) picture_read: Option<crate::save::PictureReadState>,
     /// Transient read view: enabled for a single firmware source instruction only.
     pub(crate) picture_read_enabled: bool,
+    /// First byte of each 4 KiB bank's mapped window, for the inline read path.
+    ///
+    /// A bank whose bytes are not one contiguous, live allocation from its base
+    /// (the flash save window that wraps at the end of the chip, a ROM that was
+    /// never loaded, banked I/O) is marked in `slow_banks` instead and always
+    /// takes [`Memory::read_slow`]. Rebuilt by [`Memory::refresh_pages`]
+    /// wherever a mapping can change.
+    page_base: [usize; 16],
+    /// Bit `i` set: bank `i` must use the slow path for reads.
+    slow_banks: u16,
+    /// Bit `i` set: bank `i` is RAM that may be stored to with a plain write.
+    writable_banks: u16,
 }
 
 impl Default for Memory {
@@ -184,7 +200,7 @@ impl Default for Memory {
 
 impl Memory {
     pub fn new() -> Self {
-        Self {
+        let mut memory = Self {
             ram: vec![0; RAM_SIZE],
             flash: vec![0xFF; FLASH_SIZE],
             rom_8: None,
@@ -196,7 +212,12 @@ impl Memory {
             timer_counters: [0; 5],
             picture_read: None,
             picture_read_enabled: false,
-        }
+            page_base: [0; 16],
+            slow_banks: u16::MAX,
+            writable_banks: 0,
+        };
+        memory.refresh_pages();
+        memory
     }
 
     /// Reset a game session while retaining firmware and the persisted SRAM window.
@@ -209,6 +230,7 @@ impl Memory {
         self.timer_counters = [0; 5];
         self.picture_read = None;
         self.picture_read_enabled = false;
+        self.refresh_pages();
     }
 
     pub(crate) fn timer_counters(&self) -> [u32; 5] {
@@ -227,6 +249,7 @@ impl Memory {
         for bank in 1..=4 {
             self.bank_switch.set(bank, bank as u32);
         }
+        self.refresh_pages();
     }
 
     /// Load font ROM (8.BIN) - optional
@@ -235,6 +258,7 @@ impl Memory {
         let len = data.len().min(ROM8_SIZE);
         rom[..len].copy_from_slice(&data[..len]);
         self.rom_8 = Some(rom);
+        self.refresh_pages();
     }
 
     /// Load OS ROM (E.BIN) - optional for HLE mode
@@ -243,6 +267,7 @@ impl Memory {
         let len = data.len().min(ROME_SIZE);
         rom[..len].copy_from_slice(&data[..len]);
         self.rom_e = Some(rom);
+        self.refresh_pages();
     }
 
     /// Get mutable references to RAM and Flash for cheat engine
@@ -250,9 +275,39 @@ impl Memory {
         (&mut self.ram, &mut self.flash)
     }
 
-    /// Read a byte from memory
-    #[inline]
+    /// Read a byte from memory.
+    ///
+    /// A 6502 instruction touches memory three to five times, so this is the
+    /// hottest function in the emulator. On the Vita the out-of-line call and
+    /// its register-save prologue cost more than the lookup itself (~20 cycles
+    /// per access on a Cortex-A9), so the read is one table lookup plus a load
+    /// for every ordinary bank, and only the side-effecting corners call out to
+    /// [`Memory::read_slow`].
+    #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
+        if addr < 0x1000 {
+            // Pages 1-2 and 4-15 are plain RAM; page 3 is OS ROM when installed.
+            if addr >= 0x0100 && (addr & 0xFF00) != 0x0300 {
+                return self.ram[addr as usize];
+            }
+            return self.read_slow(addr);
+        }
+        let bank = (addr >> 12) as usize;
+        // The picture-read view rewrites a handful of firmware source loads and
+        // has to see the bytes before they are fetched.
+        if (self.slow_banks & (1 << bank)) != 0 || self.picture_read_enabled {
+            return self.read_slow(addr);
+        }
+        // SAFETY: `refresh_pages` only stores a base for a bank whose whole
+        // 4 KiB window sits inside one live allocation, and flags every other
+        // bank slow; the offset is masked into that window.
+        unsafe { *((self.page_base[bank] as *const u8).add((addr & 0x0FFF) as usize)) }
+    }
+
+    /// Cold half of [`Memory::read`]: page 0 registers, ROM without a cartridge
+    /// image, flash command/CFI modes and the picture-read view.
+    #[inline(never)]
+    fn read_slow(&self, addr: u16) -> u8 {
         match addr {
             // Page 0 - hardware registers
             0x0000..=0x00FF => self.read_page0(addr),
@@ -269,9 +324,36 @@ impl Memory {
         }
     }
 
-    /// Write a byte to memory
-    #[inline]
+    /// Write a byte to memory.
+    ///
+    /// Same split as [`Memory::read`]: plain RAM stores inline, everything that
+    /// has side effects (page 0 registers, the 0x2028 idle countdown, flash
+    /// command sequences) goes through [`Memory::write_slow`].
+    #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        if addr < 0x1000 {
+            if addr >= 0x0100 && (addr & 0xFF00) != 0x0300 && addr != registers::PB {
+                self.ram[addr as usize] = val;
+                return;
+            }
+            return self.write_slow(addr, val);
+        }
+        let bank = (addr >> 12) as usize;
+        // Only plain RAM banks are stored to inline; flash takes a command
+        // sequence, ROM ignores writes, and the idle countdown at 0x2028 is
+        // kept off zero by `write_physical`.
+        if (self.writable_banks & (1 << bank)) != 0 && !self.picture_read_enabled {
+            // SAFETY: as in `read`; `writable_banks` excludes any window that
+            // holds a guarded address.
+            unsafe { *((self.page_base[bank] as *mut u8).add((addr & 0x0FFF) as usize)) = val };
+            return;
+        }
+        self.write_slow(addr, val);
+    }
+
+    /// Cold half of [`Memory::write`].
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u16, val: u8) {
         match addr {
             0x0000..=0x00FF => self.write_page0(addr, val),
             0x0100..=0x02FF | 0x0400..=0x0FFF => {
@@ -341,6 +423,9 @@ impl Memory {
             registers::BK_SEL => {
                 self.bank_switch.set_selected(val);
             }
+            // The three bank registers below are refreshed together at the end
+            // of the match, so a low/high pair written back to back rebuilds the
+            // page table once instead of twice.
             // Bank switch address low
             registers::BK_ADRL => {
                 self.bank_switch.write_adrl(val);
@@ -354,6 +439,81 @@ impl Memory {
                 self.ram[addr as usize] = val;
             }
         }
+
+        // A bank register write repoints whole 4 KiB windows at once, so the
+        // inline read table has to follow it. Refreshing here (rather than in
+        // each arm) also covers a low/high address pair written back to back.
+        if matches!(
+            addr,
+            registers::BK_SEL | registers::BK_ADRL | registers::BK_ADRH
+        ) {
+            self.refresh_pages();
+        }
+    }
+
+    /// Rebuild [`Memory::page_base`] and the two bitmasks after a mapping change.
+    ///
+    /// Every bank is either one contiguous 4 KiB window inside a live
+    /// allocation - then a plain base pointer serves reads (and, for RAM away
+    /// from the guarded 0x2028 address, writes) - or it is pinned to the slow
+    /// path: the flash save window wraps from the end of the chip back to its
+    /// start, ROM windows may have no image at all, and anything else banked is
+    /// not memory.
+    pub fn refresh_pages(&mut self) {
+        let ram = self.ram.as_ptr() as usize;
+        let flash = self.flash.as_ptr() as usize;
+        let rom_8 = self.rom_8.as_ref().map(|rom| rom.as_ptr() as usize);
+        let rom_e = self.rom_e.as_ref().map(|rom| rom.as_ptr() as usize);
+        let save_window = 0x200000 + (FLASH_SIZE as u32 - 0x8000);
+        let mut slow = 0u16;
+        let mut writable = 0u16;
+
+        for bank in 0..16 {
+            let phys = self.bank_switch.banks[bank] << 12;
+            let base = if phys < RAM_SIZE as u32 {
+                // RAM; 0x2000 holds the guarded idle countdown at 0x2028.
+                if phys != 0x2000 {
+                    writable |= 1 << bank;
+                }
+                ram + phys as usize
+            } else if (0x200000..0x400000).contains(&phys) {
+                if phys >= save_window {
+                    slow |= 1 << bank;
+                    0
+                } else {
+                    flash + (phys - 0x200000) as usize
+                }
+            } else if (0x800000..0xA00000).contains(&phys) {
+                match rom_8 {
+                    Some(base) => base + (phys - 0x800000) as usize,
+                    None => {
+                        slow |= 1 << bank;
+                        0
+                    }
+                }
+            } else if (0xE00000..0x1000000).contains(&phys) {
+                match rom_e {
+                    Some(base) => base + (phys - 0xE00000) as usize,
+                    None => {
+                        slow |= 1 << bank;
+                        0
+                    }
+                }
+            } else {
+                slow |= 1 << bank;
+                0
+            };
+            self.page_base[bank] = base;
+        }
+
+        self.slow_banks = slow;
+        self.writable_banks = writable & !slow;
+    }
+
+    /// Point one 4 KiB bank at `physical` and rebuild the inline read table.
+    pub fn set_bank(&mut self, bank: u8, physical: u32) {
+        self.bank_switch.set(bank, physical);
+        self.refresh_pages();
     }
 
     /// Direct memory read via address registers
@@ -724,13 +884,20 @@ impl Memory {
     #[inline(always)]
     pub fn get_byte(&mut self, address: u16) -> u8 {
         let value = self.read(address);
+        // Only the four DMA windows auto-increment their address register.
         if address <= registers::DATA4 {
-            let channel = address as usize;
-            if self.ram[registers::INCR as usize] & (1 << channel) != 0 {
-                self.increment_address(channel);
-            }
+            self.after_direct_read(address);
         }
         value
+    }
+
+    /// Auto-increment a DMA address register after a window read.
+    #[inline(never)]
+    fn after_direct_read(&mut self, address: u16) {
+        let channel = address as usize;
+        if self.ram[registers::INCR as usize] & (1 << channel) != 0 {
+            self.increment_address(channel);
+        }
     }
 }
 
@@ -812,6 +979,38 @@ mod tests {
         // interrupted by the handheld trying to switch itself off.
         memory.write(0x2028, 0);
         assert_eq!(memory.ram[0x2028], 0xFF);
+    }
+
+    /// The inline read table must never disagree with the banked translate for
+    /// any address, including after a bank register write and after loading a ROM.
+    #[test]
+    fn page_table_matches_physical_mapping_for_every_bank() {
+        let mut mem = Memory::new();
+        mem.init();
+        mem.ram[0x1234] = 0x5A;
+        mem.flash[0x800] = 0xA5;
+        mem.load_rom_8(&[0x11; 16]);
+        mem.load_rom_e(&[0x22; 16]);
+
+        // Bank 5 pointed at the flash window, bank 6 at RAM, bank 7 at the font
+        // ROM, bank 8 at the OS ROM and bank 9 at the wrapping save window.
+        mem.set_bank(5, 0x200000);
+        mem.set_bank(6, 0x1);
+        mem.set_bank(7, 0x800000);
+        mem.set_bank(8, 0xE00000);
+        mem.set_bank(9, 0x200000 + (0x200000 - 0x8000) / 0x1000);
+
+        for bank in 0..16u32 {
+            for offset in [0u32, 0x800, 0xFFF] {
+                let addr = (bank * 0x1000 + offset) as u16;
+                if addr < 0x1000 || (0x0300..=0x03FF).contains(&addr) {
+                    continue;
+                }
+                let fast = mem.read(addr);
+                let slow = mem.read_slow(addr);
+                assert_eq!(fast, slow, "bank {bank} offset {offset:#x}");
+            }
+        }
     }
 
     #[test]
