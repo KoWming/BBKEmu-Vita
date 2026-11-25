@@ -178,18 +178,15 @@ pub struct Memory {
     pub(crate) picture_read: Option<crate::save::PictureReadState>,
     /// Transient read view: enabled for a single firmware source instruction only.
     pub(crate) picture_read_enabled: bool,
-    /// First byte of each 4 KiB bank's mapped window, for the inline read path.
-    ///
-    /// A bank whose bytes are not one contiguous, live allocation from its base
-    /// (the flash save window that wraps at the end of the chip, a ROM that was
-    /// never loaded, banked I/O) is marked in `slow_banks` instead and always
-    /// takes [`Memory::read_slow`]. Rebuilt by [`Memory::refresh_pages`]
-    /// wherever a mapping can change.
-    page_base: [usize; 16],
-    /// Bit `i` set: bank `i` must use the slow path for reads.
-    slow_banks: u16,
-    /// Bit `i` set: bank `i` is RAM that may be stored to with a plain write.
-    writable_banks: u16,
+    /// Cached pointer to `self.ram.as_ptr()` for zero-bounds-check ZP/stack/bank2 paths.
+    ram_ptr: usize,
+    /// Direct 256-byte page read pointers (`0` = fall back to page-0/slow path).
+    read_pages: [usize; 256],
+    /// Direct 256-byte page write pointers (`0` = fall back to page-0/bank2/slow path).
+    write_pages: [usize; 256],
+    /// Set by guest writes to `SYSCON` (halt bit) or `IER`/`TIER` so a fast CPU
+    /// batch exits immediately after the instruction to re-evaluate halt/IRQ state.
+    pub(crate) batch_break: bool,
 }
 
 impl Default for Memory {
@@ -212,9 +209,10 @@ impl Memory {
             timer_counters: [0; 5],
             picture_read: None,
             picture_read_enabled: false,
-            page_base: [0; 16],
-            slow_banks: u16::MAX,
-            writable_banks: 0,
+            ram_ptr: 0,
+            read_pages: [0; 256],
+            write_pages: [0; 256],
+            batch_break: false,
         };
         memory.refresh_pages();
         memory
@@ -230,6 +228,7 @@ impl Memory {
         self.timer_counters = [0; 5];
         self.picture_read = None;
         self.picture_read_enabled = false;
+        self.batch_break = false;
         self.refresh_pages();
     }
 
@@ -275,33 +274,21 @@ impl Memory {
         (&mut self.ram, &mut self.flash)
     }
 
-    /// Read a byte from memory.
-    ///
-    /// A 6502 instruction touches memory three to five times, so this is the
-    /// hottest function in the emulator. On the Vita the out-of-line call and
-    /// its register-save prologue cost more than the lookup itself (~20 cycles
-    /// per access on a Cortex-A9), so the read is one table lookup plus a load
-    /// for every ordinary bank, and only the side-effecting corners call out to
-    /// [`Memory::read_slow`].
-    #[inline(always)]
+    /// Read a byte from memory (side-effect-free; does not advance DATA1..4).
+    #[inline]
     pub fn read(&self, addr: u16) -> u8 {
-        if addr < 0x1000 {
-            // Pages 1-2 and 4-15 are plain RAM; page 3 is OS ROM when installed.
-            if addr >= 0x0100 && (addr & 0xFF00) != 0x0300 {
-                return self.ram[addr as usize];
-            }
-            return self.read_slow(addr);
+        // SAFETY: `addr >> 8` is always in `0..256`; any non-zero entry in
+        // `read_pages` points to a live 256-byte window inside `ram`, `flash`,
+        // `rom_8` or `rom_e`, and excludes page 0 I/O, flash CFI/save windows,
+        // and any active `picture_read` source range.
+        let base = unsafe { *self.read_pages.get_unchecked((addr >> 8) as usize) };
+        if base != 0 {
+            return unsafe { *(base as *const u8).add((addr & 0xFF) as usize) };
         }
-        let bank = (addr >> 12) as usize;
-        // The picture-read view rewrites a handful of firmware source loads and
-        // has to see the bytes before they are fetched.
-        if (self.slow_banks & (1 << bank)) != 0 || self.picture_read_enabled {
-            return self.read_slow(addr);
+        if addr >= 0x000F && addr < 0x0100 {
+            return unsafe { *(self.ram_ptr as *const u8).add(addr as usize) };
         }
-        // SAFETY: `refresh_pages` only stores a base for a bank whose whole
-        // 4 KiB window sits inside one live allocation, and flags every other
-        // bank slow; the offset is masked into that window.
-        unsafe { *((self.page_base[bank] as *const u8).add((addr & 0x0FFF) as usize)) }
+        self.read_slow(addr)
     }
 
     /// Cold half of [`Memory::read`]: page 0 registers, ROM without a cartridge
@@ -326,26 +313,27 @@ impl Memory {
 
     /// Write a byte to memory.
     ///
-    /// Same split as [`Memory::read`]: plain RAM stores inline, everything that
-    /// has side effects (page 0 registers, the 0x2028 idle countdown, flash
-    /// command sequences) goes through [`Memory::write_slow`].
-    #[inline(always)]
+    /// Kept out-of-line so the 256-arm 6502 interpreter stays compact inside
+    /// Cortex-A9's 32 KiB L1 I-cache while still serving direct RAM pages,
+    /// zero-page RAM (0x0F..=0xFF), and OS work RAM (0x2000..=0x20FF, guarded
+    /// at 0x2028) without calling `write_slow`.
+    #[inline(never)]
     pub fn write(&mut self, addr: u16, val: u8) {
-        if addr < 0x1000 {
-            if addr >= 0x0100 && (addr & 0xFF00) != 0x0300 && addr != registers::PB {
-                self.ram[addr as usize] = val;
+        let base = unsafe { *self.write_pages.get_unchecked((addr >> 8) as usize) };
+        if base != 0 {
+            unsafe { *(base as *mut u8).add((addr & 0xFF) as usize) = val };
+            return;
+        }
+        if addr < 0x0100 {
+            if addr >= 0x000F {
+                unsafe { *(self.ram_ptr as *mut u8).add(addr as usize) = val };
                 return;
             }
-            return self.write_slow(addr, val);
-        }
-        let bank = (addr >> 12) as usize;
-        // Only plain RAM banks are stored to inline; flash takes a command
-        // sequence, ROM ignores writes, and the idle countdown at 0x2028 is
-        // kept off zero by `write_physical`.
-        if (self.writable_banks & (1 << bank)) != 0 && !self.picture_read_enabled {
-            // SAFETY: as in `read`; `writable_banks` excludes any window that
-            // holds a guarded address.
-            unsafe { *((self.page_base[bank] as *mut u8).add((addr & 0x0FFF) as usize)) = val };
+        } else if (addr & 0xFF00) == 0x2000 && self.bank_switch.banks[2] == 2 {
+            // OS bitmap/work RAM lives in 0x2000..=0x20FF (e.g. $20CF..$20E6);
+            // only 0x2028 needs the non-zero idle-countdown guard.
+            let v = if addr == 0x2028 && val == 0 { 0xFF } else { val };
+            unsafe { *(self.ram_ptr as *mut u8).add(addr as usize) = v };
             return;
         }
         self.write_slow(addr, val);
@@ -375,6 +363,11 @@ impl Memory {
         // Disable audio channels when writing to PB register
         if addr == registers::PB {
             self.ram[addr as usize] = 0;
+        } else if (addr == registers::SYSCON && (val & 0x08) != 0)
+            || addr == registers::IER
+            || addr == registers::TIER
+        {
+            self.batch_break = true;
         }
     }
 
@@ -440,80 +433,131 @@ impl Memory {
             }
         }
 
-        // A bank register write repoints whole 4 KiB windows at once, so the
-        // inline read table has to follow it. Refreshing here (rather than in
-        // each arm) also covers a low/high address pair written back to back.
-        if matches!(
-            addr,
-            registers::BK_SEL | registers::BK_ADRL | registers::BK_ADRH
-        ) {
-            self.refresh_pages();
+        // A bank address write repoints one 4 KiB window (16 x 256 B pages).
+        // `BK_SEL` only selects which bank register receives the next address
+        // write and does not alter any active mapping.
+        if matches!(addr, registers::BK_ADRL | registers::BK_ADRH) {
+            let sel = self.bank_switch.selected() as usize;
+            self.refresh_bank(sel);
         }
     }
 
-    /// Rebuild [`Memory::page_base`] and the two bitmasks after a mapping change.
+    /// Rebuild [`Memory::read_pages`] and [`Memory::write_pages`] for every bank.
     ///
-    /// Every bank is either one contiguous 4 KiB window inside a live
-    /// allocation - then a plain base pointer serves reads (and, for RAM away
-    /// from the guarded 0x2028 address, writes) - or it is pinned to the slow
-    /// path: the flash save window wraps from the end of the chip back to its
-    /// start, ROM windows may have no image at all, and anything else banked is
-    /// not memory.
+    /// Each entry maps one 256-byte virtual page to its backing host address,
+    /// or `0` when the page must take the page-0/guarded/slow path (page 0 I/O,
+    /// page 2 `PB`/`SYSCON`, page 3 ROM overlay writes, the `0x2000..=0x20FF`
+    /// window containing guarded `0x2028`, flash save/CFI windows, unmapped
+    /// ROM, or pages overlapping an active `picture_read` source).
     pub fn refresh_pages(&mut self) {
         let ram = self.ram.as_ptr() as usize;
-        let flash = self.flash.as_ptr() as usize;
-        let rom_8 = self.rom_8.as_ref().map(|rom| rom.as_ptr() as usize);
-        let rom_e = self.rom_e.as_ref().map(|rom| rom.as_ptr() as usize);
-        let save_window = 0x200000 + (FLASH_SIZE as u32 - 0x8000);
-        let mut slow = 0u16;
-        let mut writable = 0u16;
+        self.ram_ptr = ram;
 
-        for bank in 0..16 {
-            let phys = self.bank_switch.banks[bank] << 12;
-            let base = if phys < RAM_SIZE as u32 {
-                // RAM; 0x2000 holds the guarded idle countdown at 0x2028.
-                if phys != 0x2000 {
-                    writable |= 1 << bank;
-                }
-                ram + phys as usize
-            } else if (0x200000..0x400000).contains(&phys) {
-                if phys >= save_window {
-                    slow |= 1 << bank;
-                    0
-                } else {
-                    flash + (phys - 0x200000) as usize
-                }
-            } else if (0x800000..0xA00000).contains(&phys) {
-                match rom_8 {
-                    Some(base) => base + (phys - 0x800000) as usize,
-                    None => {
-                        slow |= 1 << bank;
-                        0
-                    }
-                }
-            } else if (0xE00000..0x1000000).contains(&phys) {
-                match rom_e {
-                    Some(base) => base + (phys - 0xE00000) as usize,
-                    None => {
-                        slow |= 1 << bank;
-                        0
-                    }
-                }
-            } else {
-                slow |= 1 << bank;
-                0
-            };
-            self.page_base[bank] = base;
+        // Bank 0 (0x0000..=0x0FFF): fixed layout, never bank-switched.
+        self.read_pages[0] = 0;
+        self.write_pages[0] = 0;
+        self.read_pages[1] = ram + 0x0100;
+        self.write_pages[1] = ram + 0x0100;
+        self.read_pages[2] = ram + 0x0200;
+        self.write_pages[2] = 0; // PB (0x21B), SYSCON (0x200), IER/TIER (0x23A/0x23B)
+        if let Some(ref rom_e) = self.rom_e {
+            self.read_pages[3] = rom_e.as_ptr() as usize + 0x1FFF00;
+            self.write_pages[3] = 0;
+        } else {
+            self.read_pages[3] = ram + 0x0300;
+            self.write_pages[3] = ram + 0x0300;
+        }
+        for page in 4..16 {
+            let base = ram + (page << 8);
+            self.read_pages[page] = base;
+            self.write_pages[page] = base;
         }
 
-        self.slow_banks = slow;
-        self.writable_banks = writable & !slow;
+        for bank in 1..16 {
+            self.refresh_bank(bank);
+        }
     }
 
-    /// Point one 4 KiB bank at `physical` and rebuild the inline read table.
+    /// Rebuild the 16 page-table entries belonging to a single 4 KiB bank (1..16).
+    #[inline]
+    fn refresh_bank(&mut self, bank: usize) {
+        if bank == 0 || bank >= 16 {
+            return;
+        }
+        let ram = self.ram.as_ptr() as usize;
+        let flash = self.flash.as_ptr() as usize;
+        let save_window = 0x200000 + (FLASH_SIZE as u32 - 0x8000);
+        let flash_direct = matches!(self.flash_cmd, FlashCmd::Normal | FlashCmd::ByteProgram);
+        let phys = self.bank_switch.banks[bank] << 12;
+        let p0 = bank << 4;
+
+        if phys < RAM_SIZE as u32 {
+            let base = ram + phys as usize;
+            for i in 0..16 {
+                let p = base + (i << 8);
+                self.read_pages[p0 + i] = p;
+                self.write_pages[p0 + i] = p;
+            }
+            if phys == 0x2000 {
+                // Only page 0x2000..=0x20FF holds guarded 0x2028; pages
+                // 0x2100..=0x2FFF remain direct-writable, and 0x2000..=0x20FF
+                // is still fast-handled inline inside `Memory::write`.
+                self.write_pages[p0] = 0;
+            } else if phys == 0x0000 {
+                // Safety: if low RAM is ever mapped above bank 0, keep writes
+                // to page 2 (SYSCON/IER/TIER) going through `write_physical`.
+                self.write_pages[p0 + 2] = 0;
+            }
+            if let Some(view) = self.picture_read {
+                let src_start = view.source as u32;
+                let src_end = src_start + 1920;
+                for i in 0..16 {
+                    let page_phys = phys + ((i as u32) << 8);
+                    if page_phys + 256 > src_start && page_phys < src_end {
+                        self.read_pages[p0 + i] = 0;
+                    }
+                }
+            }
+        } else if (0x200000..0x400000).contains(&phys) {
+            self.write_pages[p0..p0 + 16].fill(0);
+            if flash_direct && phys < save_window {
+                let base = flash + (phys - 0x200000) as usize;
+                for i in 0..16 {
+                    self.read_pages[p0 + i] = base + (i << 8);
+                }
+            } else {
+                self.read_pages[p0..p0 + 16].fill(0);
+            }
+        } else if (0x800000..0xA00000).contains(&phys) {
+            self.write_pages[p0..p0 + 16].fill(0);
+            if let Some(ref rom) = self.rom_8 {
+                let base = rom.as_ptr() as usize + (phys - 0x800000) as usize;
+                for i in 0..16 {
+                    self.read_pages[p0 + i] = base + (i << 8);
+                }
+            } else {
+                self.read_pages[p0..p0 + 16].fill(0);
+            }
+        } else if (0xE00000..0x1000000).contains(&phys) {
+            self.write_pages[p0..p0 + 16].fill(0);
+            if let Some(ref rom) = self.rom_e {
+                let base = rom.as_ptr() as usize + (phys - 0xE00000) as usize;
+                for i in 0..16 {
+                    self.read_pages[p0 + i] = base + (i << 8);
+                }
+            } else {
+                self.read_pages[p0..p0 + 16].fill(0);
+            }
+        } else {
+            self.read_pages[p0..p0 + 16].fill(0);
+            self.write_pages[p0..p0 + 16].fill(0);
+        }
+    }
+
+    /// Point one 4 KiB bank at `physical` and update its 16 page-table entries.
     pub fn set_bank(&mut self, bank: u8, physical: u32) {
         self.bank_switch.set(bank, physical);
-        self.refresh_pages();
+        self.refresh_bank(bank as usize);
     }
 
     /// Direct memory read via address registers
@@ -624,6 +668,12 @@ impl Memory {
                 val
             };
             self.ram[addr as usize] = val;
+            if (addr == registers::SYSCON as u32 && (val & 0x08) != 0)
+                || addr == registers::IER as u32
+                || addr == registers::TIER as u32
+            {
+                self.batch_break = true;
+            }
         } else if (0x200000..0x400000).contains(&addr) {
             // Flash
             self.write_flash(addr - 0x200000, val);
@@ -667,6 +717,7 @@ impl Memory {
     /// Write to flash with AMD command sequence
     fn write_flash(&mut self, addr: u32, val: u8) {
         self.flash_writes = self.flash_writes.wrapping_add(1);
+        let was_info = matches!(self.flash_cmd, FlashCmd::SoftwareId | FlashCmd::CfiQuery);
         match self.flash_cycles {
             0 => {
                 // 1st Bus Write Cycle
@@ -761,6 +812,10 @@ impl Memory {
             _ => {
                 self.flash_cycles = 0;
             }
+        }
+        let is_info = matches!(self.flash_cmd, FlashCmd::SoftwareId | FlashCmd::CfiQuery);
+        if was_info != is_info {
+            self.refresh_pages();
         }
     }
 
@@ -865,6 +920,7 @@ impl Memory {
             _ => FlashCmd::Normal,
         };
         self.flash_cycles = cycles;
+        self.refresh_pages();
     }
 
     /// Get RAM slice for save states
@@ -879,16 +935,110 @@ impl Memory {
 }
 
 impl Memory {
-    /// A CPU bus read: `read`, plus the auto-increment of the direct-access
-    /// channel when one of DATA1..DATA4 is read.
-    #[inline(always)]
+    /// A CPU bus read: 256-byte page-table hit, zero-page RAM fast-path, or
+    /// cold slow path (which handles `DATA1..DATA4` auto-increment).
+    ///
+    /// Kept `#[inline(never)]` so the 6502 interpreter stays well inside
+    /// Cortex-A9's 32 KiB L1 instruction cache.
+    #[inline(never)]
     pub fn get_byte(&mut self, address: u16) -> u8 {
-        let value = self.read(address);
-        // Only the four DMA windows auto-increment their address register.
+        let base = unsafe { *self.read_pages.get_unchecked((address >> 8) as usize) };
+        if base != 0 {
+            return unsafe { *(base as *const u8).add((address & 0xFF) as usize) };
+        }
+        if address >= 0x000F && address < 0x0100 {
+            return unsafe { *(self.ram_ptr as *const u8).add(address as usize) };
+        }
+        self.get_byte_slow(address)
+    }
+
+    /// Cold path for CPU bus reads: page 0 I/O registers (`DATA1..4` with
+    /// auto-increment, `BK_*`), flash CFI/save windows, unmapped ROM, and
+    /// active `picture_read` source pages.
+    #[inline(never)]
+    fn get_byte_slow(&mut self, address: u16) -> u8 {
+        let value = self.read_slow(address);
         if address <= registers::DATA4 {
             self.after_direct_read(address);
         }
         value
+    }
+
+    /// Fast inline opcode fetch for `pc > DATA4` inside the batch CPU loop.
+    #[inline(always)]
+    pub(crate) fn fetch_opcode_fast(&mut self, pc: u16) -> u8 {
+        let base = unsafe { *self.read_pages.get_unchecked((pc >> 8) as usize) };
+        if base != 0 {
+            unsafe { *(base as *const u8).add((pc & 0xFF) as usize) }
+        } else {
+            self.get_byte(pc)
+        }
+    }
+
+    /// Fetch a 16-bit immediate/address operand at `pc` in one page-table
+    /// lookup whenever `pc` and `pc + 1` stay inside the same mapped page.
+    #[inline(never)]
+    pub(crate) fn fetch16_fast(&mut self, pc: u16) -> u16 {
+        let off = (pc & 0xFF) as usize;
+        if off != 0xFF {
+            let base = unsafe { *self.read_pages.get_unchecked((pc >> 8) as usize) };
+            if base != 0 {
+                unsafe {
+                    let p = (base as *const u8).add(off);
+                    return u16::from_le_bytes([*p, *p.add(1)]);
+                }
+            }
+        }
+        let lo = self.get_byte(pc);
+        let hi = self.get_byte(pc.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
+    }
+
+    /// Fast zero-page byte read (`0x0F..=0xFF` is plain RAM; `0x00..=0x0E` is I/O).
+    #[inline(always)]
+    pub(crate) fn zp_read(&mut self, addr: u8) -> u8 {
+        if addr >= 0x0F {
+            unsafe { *(self.ram_ptr as *const u8).add(addr as usize) }
+        } else {
+            self.get_byte_slow(addr as u16)
+        }
+    }
+
+    /// Fast zero-page byte write (`0x0F..=0xFF` is plain RAM; `0x00..=0x0E` is I/O).
+    #[inline(always)]
+    pub(crate) fn zp_write(&mut self, addr: u8, val: u8) {
+        if addr >= 0x0F {
+            unsafe { *(self.ram_ptr as *mut u8).add(addr as usize) = val };
+        } else {
+            self.write_slow(addr as u16, val);
+        }
+    }
+
+    /// Fast zero-page 16-bit pointer read with 8-bit wrap (`($FF)` wraps to `$00`).
+    #[inline(always)]
+    pub(crate) fn zp_read16(&mut self, addr: u8) -> u16 {
+        if addr >= 0x0F && addr < 0xFF {
+            unsafe {
+                let p = (self.ram_ptr as *const u8).add(addr as usize);
+                u16::from_le_bytes([*p, *p.add(1)])
+            }
+        } else {
+            let lo = self.get_byte_slow(addr as u16);
+            let hi = self.get_byte_slow(addr.wrapping_add(1) as u16);
+            u16::from_le_bytes([lo, hi])
+        }
+    }
+
+    /// Direct page-1 stack read with no bounds check (`0x0100 | sp` < `RAM_SIZE`).
+    #[inline(always)]
+    pub(crate) fn stack_read_fast(&self, sp: u8) -> u8 {
+        unsafe { *(self.ram_ptr as *const u8).add(0x0100 | sp as usize) }
+    }
+
+    /// Direct page-1 stack write with no bounds check (`0x0100 | sp` < `RAM_SIZE`).
+    #[inline(always)]
+    pub(crate) fn stack_write_fast(&mut self, sp: u8, val: u8) {
+        unsafe { *(self.ram_ptr as *mut u8).add(0x0100 | sp as usize) = val };
     }
 
     /// Auto-increment a DMA address register after a window read.

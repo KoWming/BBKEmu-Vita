@@ -267,6 +267,186 @@ fn dirty_row_presentation_matches_full_frames() {
     }
 }
 
+#[test]
+fn fast_avg3_and_half_rgb_match_reference() {
+    for a in (0u32..=255).step_by(7) {
+        for b in (0u32..=255).step_by(13) {
+            for c in (0u32..=255).step_by(17) {
+                let pa = 0xFF00_0000 | (c << 16) | (b << 8) | a;
+                let pb = 0xFF00_0000 | (a << 16) | (c << 8) | b;
+                let pc = 0xFF00_0000 | (b << 16) | (a << 8) | c;
+                let got = avg3(pa, pb, pc);
+                let expected_ch = ((a + b + c) / 3) & 0xFF;
+                let expected = 0xFF00_0000 | (expected_ch << 16) | (expected_ch << 8) | expected_ch;
+                assert_eq!(got, expected, "avg3 mismatch for ({a}, {b}, {c})");
+                let h = half_rgb(pa);
+                let exp_h = 0xFF00_0000 | ((c * 4 / 8) << 16) | ((b * 4 / 8) << 8) | (a * 4 / 8);
+                assert_eq!(h, exp_h, "half_rgb mismatch for ({a}, {b}, {c})");
+            }
+        }
+    }
+    // Exhaustively check every single 3-channel sum 0..=765.
+    for s in 0u32..=765 {
+        let a = s.min(255);
+        let b = s.saturating_sub(255).min(255);
+        let c = s.saturating_sub(510).min(255);
+        let got = avg3(0xFF00_0000 | a, 0xFF00_0000 | b, 0xFF00_0000 | c) & 0xFF;
+        assert_eq!(got, s / 3, "sum {s}");
+    }
+}
+
+/// Verify that incremental dirty-row `blit_blocks_dirty` + `copy_spans_to_scanout`
+/// + cached HUD produces pixel-for-pixel identical output to a full redraw on
+/// both double buffers, including when the HUD overlaps the LCD (scale=5),
+/// when the HUD updates/toggles/shrinks, and across Sharp & Dots filters.
+#[test]
+fn incremental_render_and_column_spans_match_full_redraw() {
+    let dir = std::env::temp_dir().join(format!(
+        "bbkemu-inc-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    for (scale, filter) in [
+        (3u32, ScreenFilter::Sharp),
+        (5u32, ScreenFilter::Sharp),
+        (3u32, ScreenFilter::Dots),
+        (5u32, ScreenFilter::Dots),
+    ] {
+        let mut state = behavior_tests::app(&dir);
+        state.menu_open = false;
+        state.keyboard_visible = false;
+        state.cfg.landscape = true;
+        state.cfg.scale = scale;
+        state.cfg.render = filter;
+        state.cfg.ghosting = 0;
+        state.cfg.diagnostics = false;
+        state.perf.auto = false;
+        state.ui.skin = state.cfg.skin.palette();
+
+        let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+        let mut cdram = [vec![0u32; n], vec![0u32; n]];
+        let mut ref_fb = vec![0u32; n];
+        let mut ref_scratch = BlitScratch::default();
+
+        // Advance host clock past the 6s boot banner by mutating RAM LCD bytes directly.
+        // We exercise `render_and_plan` via a deterministic synthetic sequence:
+        // f=0..1: full redraw (both buffers warm)
+        // f=2..3: unchanged LCD (0 pixels copied!)
+        // f=4..7: partial LCD top/middle/bottom row writes
+        // f=8..11: HUD turns ON (overlaps LCD at scale=5!)
+        // f=12..15: HUD window_gen bumps with shrinking width (AWK 66667 -> AWK 0)
+        // f=16..19: LCD changes right underneath HUD + elsewhere
+        // f=20..23: HUD turns OFF cleanly restoring backdrop/bezel/LCD
+        // f=24..25: menu opens then closes -> full redraw recovery
+        let mut zero_copy_frames = 0usize;
+        let mut incremental_frames = 0usize;
+        for f in 0..28usize {
+            // f=0..1: boot banner visible (now_ms=1000) -> full redraw
+            // f=2..3: boot banner vanished (now_ms=10_000) -> full redraw clears banner on both buffers
+            // f=4..5: unchanged LCD -> incremental, 0 pixels copied!
+            // f=6..8: partial LCD top/middle/bottom row writes -> incremental partial spans
+            // f=9: unchanged LCD -> incremental, 0 pixels copied!
+            // f=10..13: HUD turns ON (overlaps LCD at scale=5!)
+            // f=14..17: HUD window_gen bumps with shrinking width (AWK 66667 -> AWK 0)
+            // f=18..21: LCD changes right underneath HUD + elsewhere
+            // f=22..25: HUD turns OFF cleanly restoring backdrop/bezel/LCD
+            // f=26..27: menu opens then closes -> full redraw recovery
+            let now_ms = if f < 2 { 1_000 } else { 10_000 };
+            let ram = &mut state.emu.cpu.memory_mut().ram;
+            match f {
+                6 => {
+                    ram[0x0400 + 20 * 20] ^= 0xAA;
+                }
+                7 => {
+                    ram[0x0400 + 21 * 20 + 5] ^= 0x55;
+                }
+                8 => {
+                    ram[0x0400 + 50 * 20 + 10] ^= 0xFF;
+                }
+                10 => {
+                    state.cfg.diagnostics = true;
+                    state.perf.last_awake = 66_667;
+                    state.perf.window_gen = state.perf.window_gen.wrapping_add(1);
+                }
+                14 => {
+                    state.perf.last_awake = 0;
+                    state.perf.window_gen = state.perf.window_gen.wrapping_add(1);
+                }
+                18 => {
+                    // Row 2 of LCD sits under the HUD at scale=5!
+                    ram[0x0400 + 2 * 20 + 2] ^= 0xF0;
+                    ram[0x0400 + 40 * 20 + 8] ^= 0x0F;
+                }
+                22 => {
+                    state.cfg.diagnostics = false;
+                }
+                26 => {
+                    state.menu_open = true;
+                }
+                27 => {
+                    state.menu_open = false;
+                }
+                _ => {}
+            }
+
+            let b = f % 2;
+            let spans = render_and_plan_at(&mut state, now_ms);
+            let (_rows, pixels) = unsafe {
+                copy_spans_to_scanout(&state.frame_fb, cdram[b].as_mut_ptr(), spans.as_ref())
+            };
+            if spans.is_some() {
+                incremental_frames += 1;
+                if pixels == 0 {
+                    zero_copy_frames += 1;
+                }
+            }
+
+            // Build independent full-redraw reference for game frames!
+            if !state.menu_open {
+                blit_lcd_into(
+                    &mut ref_fb,
+                    &state.lcd_buf,
+                    state.cfg.landscape,
+                    state.cfg.scale as u8,
+                    state.cfg.render,
+                    state.ui.skin.panel_backdrop,
+                    &mut ref_scratch,
+                );
+                let (bx, by, bw, bh) = lcd_rect(state.cfg.landscape, state.cfg.scale as u8);
+                state.ui.draw_bezel(&mut ref_fb, bx, by, bw, bh);
+                if now_ms < 6000 {
+                    let msg = ui_text::banner(BUILD_TAG);
+                    let w = ui_helpers::text_width(&msg, 2) + 20;
+                    ui_helpers::fill_rect(&mut ref_fb, 8, 8, w, 34, 0xFF000000);
+                    ui_helpers::draw_text(&mut ref_fb, 18, 16, &msg, 0xFFFFC857, 2);
+                }
+                if state.perf.auto || state.cfg.diagnostics {
+                    draw_overlay_lines(&mut ref_fb, &state.hud_cache.lines);
+                }
+                assert!(
+                    cdram[b] == ref_fb,
+                    "scale={scale} filter={filter:?} frame={f}: incremental scanout differs from full redraw"
+                );
+            }
+            std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+            std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
+        }
+        assert!(
+            incremental_frames >= 16,
+            "scale={scale} filter={filter:?}: expected incremental path on most frames, got {incremental_frames}"
+        );
+        assert!(
+            zero_copy_frames >= 4,
+            "scale={scale} filter={filter:?}: expected unchanged frames to copy 0 px, got {zero_copy_frames}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Share of screen rows copied per frame while walking.
 ///
 /// ```text

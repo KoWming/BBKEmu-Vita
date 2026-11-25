@@ -77,6 +77,10 @@ pub struct SceGxmTexture {
     pub control3: u32,
 }
 
+/// Half-open, 4-pixel-aligned column range `[x0, x1)` to copy on each screen
+/// row (`x0 >= x1` means the row is completely unchanged and skipped).
+pub(crate) type RowSpans = [(u16, u16); SCREEN_HEIGHT];
+
 /// CPU rendering stays in cached memory. Vita scanout uses a separately owned
 /// CDRAM block (256 KiB allocation granularity), not an unaligned heap pointer.
 /// Call `scanout_ptr` only on the back buffer, after drawing; keep it alive and
@@ -88,6 +92,8 @@ pub struct FrameBuffer {
     scanout: (SceUID, usize),
     /// Screen rows the last presentation wrote to display memory.
     last_written_rows: usize,
+    /// Pixels the last presentation wrote to display memory.
+    last_written_pixels: usize,
 }
 
 impl FrameBuffer {
@@ -107,12 +113,18 @@ impl FrameBuffer {
             #[cfg(target_os = "vita")]
             scanout,
             last_written_rows: 0,
+            last_written_pixels: 0,
         })
     }
 
     /// Screen rows the last presentation wrote to display memory.
     pub fn last_written_rows(&self) -> usize {
         self.last_written_rows
+    }
+
+    /// Pixels the last presentation wrote to display memory.
+    pub fn last_written_pixels(&self) -> usize {
+        self.last_written_pixels
     }
 
     /// Copy the completed cached frame to uncached CDRAM for display DMA.
@@ -130,6 +142,7 @@ impl FrameBuffer {
         unsafe {
             let dst = self.scanout.1 as *mut u32;
             self.last_written_rows = copy_rows_to_scanout(&self.pixels, dst, rows);
+            self.last_written_pixels = self.last_written_rows * SCREEN_WIDTH;
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             dst.cast()
         }
@@ -137,9 +150,98 @@ impl FrameBuffer {
         {
             self.last_written_rows =
                 rows.map_or(SCREEN_HEIGHT, |r| r.iter().filter(|d| **d).count());
+            self.last_written_pixels = self.last_written_rows * SCREEN_WIDTH;
             self.pixels.as_mut_ptr().cast()
         }
     }
+
+    /// Copy only the dirty `(x0, x1)` column span on each row into CDRAM.
+    ///
+    /// `None` copies the entire frame. Adjacent full-width rows are coalesced
+    /// into one contiguous burst; partial rows skip the untouched static
+    /// housing on the left and right of the LCD or HUD.
+    pub(crate) fn scanout_spans(&mut self, spans: Option<&RowSpans>) -> *mut c_void {
+        #[cfg(target_os = "vita")]
+        unsafe {
+            let dst = self.scanout.1 as *mut u32;
+            let (rows, pixels) = copy_spans_to_scanout(&self.pixels, dst, spans);
+            self.last_written_rows = rows;
+            self.last_written_pixels = pixels;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            dst.cast()
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            let (rows, pixels) = match spans {
+                None => (SCREEN_HEIGHT, SCREEN_WIDTH * SCREEN_HEIGHT),
+                Some(sp) => {
+                    let mut r = 0usize;
+                    let mut p = 0usize;
+                    for &(x0, x1) in sp.iter() {
+                        if x0 < x1 {
+                            r += 1;
+                            p += (x1 - x0) as usize;
+                        }
+                    }
+                    (r, p)
+                }
+            };
+            self.last_written_rows = rows;
+            self.last_written_pixels = pixels;
+            self.pixels.as_mut_ptr().cast()
+        }
+    }
+}
+
+/// Copy only the `(x0, x1)` 4-pixel-aligned column span of each row of `src`
+/// into `dst` (or the whole frame when `spans` is `None`).
+///
+/// Returns `(rows_touched, pixels_copied)`.
+///
+/// # Safety
+/// `dst` must point at `src.len()` writable `u32`s, 16-byte aligned, and every
+/// active `(x0, x1)` in `spans` must be 4-pixel aligned with `x0 < x1 <= SCREEN_WIDTH`.
+pub(crate) unsafe fn copy_spans_to_scanout(
+    src: &[u32],
+    dst: *mut u32,
+    spans: Option<&RowSpans>,
+) -> (usize, usize) {
+    debug_assert_eq!(src.len(), SCREEN_WIDTH * SCREEN_HEIGHT);
+    let Some(spans) = spans else {
+        copy_to_scanout(src.as_ptr(), dst, src.len());
+        return (SCREEN_HEIGHT, src.len());
+    };
+    let mut rows = 0usize;
+    let mut pixels = 0usize;
+    let mut y = 0usize;
+    while y < SCREEN_HEIGHT {
+        let (x0, x1) = spans[y];
+        if x0 >= x1 {
+            y += 1;
+            continue;
+        }
+        if x0 == 0 && x1 as usize == SCREEN_WIDTH {
+            let start = y;
+            while y < SCREEN_HEIGHT && spans[y] == (0, SCREEN_WIDTH as u16) {
+                y += 1;
+            }
+            let count = (y - start) * SCREEN_WIDTH;
+            let at = start * SCREEN_WIDTH;
+            copy_to_scanout(src.as_ptr().add(at), dst.add(at), count);
+            rows += y - start;
+            pixels += count;
+        } else {
+            let x0 = (x0 as usize) & !3;
+            let x1 = ((x1 as usize) + 3).min(SCREEN_WIDTH) & !3;
+            let len = x1 - x0;
+            let at = y * SCREEN_WIDTH + x0;
+            copy_to_scanout(src.as_ptr().add(at), dst.add(at), len);
+            rows += 1;
+            pixels += len;
+            y += 1;
+        }
+    }
+    (rows, pixels)
 }
 
 /// Copy the flagged rows of `src` (every row for `None`) into `dst`, joining
@@ -172,13 +274,11 @@ pub(crate) unsafe fn copy_rows_to_scanout(src: &[u32], dst: *mut u32, rows: Opti
     copied
 }
 
-/// Move one finished frame into the display block.
+/// Move one finished span into the uncached CDRAM display block.
 ///
-/// The scanout block lives in CDRAM: non-cacheable, so every store is its own
-/// bus transaction and a word-at-a-time copy of 2 MB dominates the frame on
-/// hardware. The buffer is 256 KiB aligned and a row is 3840 bytes (a multiple
-/// of 16), so the whole frame moves in 16-byte stores instead - a quarter of
-/// the transactions, and each one fills a complete 128-bit line pair.
+/// Unrolls four 16-byte NEON-sized bursts (64 bytes per iteration) so CDRAM
+/// write-combining runs at full burst speed with minimal loop overhead, then
+/// drains any trailing 16-byte chunks.
 ///
 /// # Safety
 /// `src` must point at `words` readable `u32`s; `dst` at `words` writable
@@ -187,6 +287,17 @@ pub(crate) unsafe fn copy_rows_to_scanout(src: &[u32], dst: *mut u32, rows: Opti
 unsafe fn copy_to_scanout(src: *const u32, dst: *mut u32, words: usize) {
     debug_assert_eq!(words % 4, 0, "scanout copy needs whole 16-byte chunks");
     let mut i = 0;
+    while i + 16 <= words {
+        let q0 = std::ptr::read(src.add(i).cast::<[u32; 4]>());
+        let q1 = std::ptr::read(src.add(i + 4).cast::<[u32; 4]>());
+        let q2 = std::ptr::read(src.add(i + 8).cast::<[u32; 4]>());
+        let q3 = std::ptr::read(src.add(i + 12).cast::<[u32; 4]>());
+        std::ptr::write(dst.add(i).cast::<[u32; 4]>(), q0);
+        std::ptr::write(dst.add(i + 4).cast::<[u32; 4]>(), q1);
+        std::ptr::write(dst.add(i + 8).cast::<[u32; 4]>(), q2);
+        std::ptr::write(dst.add(i + 12).cast::<[u32; 4]>(), q3);
+        i += 16;
+    }
     while i + 4 <= words {
         let quad = std::ptr::read(src.add(i).cast::<[u32; 4]>());
         std::ptr::write(dst.add(i).cast::<[u32; 4]>(), quad);

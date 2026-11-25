@@ -316,9 +316,54 @@ impl Emulator {
         // Timer ticks every 400 CPU cycles at normal speed
         let timer_step = (400.0 / self.timer_rate) as u32;
 
+        let base_batch = self.fast_step && self.pc_trace_cap == 0;
+        #[cfg(test)]
+        let base_batch = base_batch && self.reference_cpu.is_none();
+
         while cycles_run < cycles_per_frame && self.running {
             let halted = self.cpu.memory().ram[0x200] & 0x08 != 0;
-            let cycles = if halted { 400 } else { self.step() };
+            let cycles = if halted {
+                400
+            } else if base_batch
+                && self.hle_far_calls.is_empty()
+                && self.cpu.memory().picture_read.is_none()
+            {
+                let rem_frame = cycles_per_frame - cycles_run;
+                let rem_timer = timer_step.saturating_sub(self.timer_cycle_remainder).max(1);
+                let budget = rem_frame.min(rem_timer);
+                let mem = self.cpu.memory();
+                let check_irq = ((mem.ram[0x04] & mem.ram[0x23A] & 0x83)
+                    | (mem.ram[0x05] & mem.ram[0x23B] & 0xEF))
+                    != 0;
+                #[cfg(test)]
+                let (done, stop) = self.cpu.run_fast_batch(
+                    budget,
+                    check_irq,
+                    &mut self.trace_hash,
+                    &mut self.trace_steps,
+                );
+                #[cfg(not(test))]
+                let (done, stop) = self.cpu.run_fast_batch(budget, check_irq);
+                match stop {
+                    crate::cpu::BatchStop::Budget => done,
+                    crate::cpu::BatchStop::IrqReady | crate::cpu::BatchStop::Break => {
+                        self.handle_interrupts();
+                        done
+                    }
+                    crate::cpu::BatchStop::Brk
+                    | crate::cpu::BatchStop::CallGate
+                    | crate::cpu::BatchStop::LowPc
+                    | crate::cpu::BatchStop::InvalidOp => {
+                        if done > 0 {
+                            done
+                        } else {
+                            self.step()
+                        }
+                    }
+                }
+            } else {
+                self.step()
+            };
             if cycles == 0 {
                 log::error!("CPU made no progress at 0x{:04X}; stopping", self.cpu.pc());
                 self.running = false;
@@ -501,7 +546,7 @@ impl Emulator {
     ///   BRK read, and `enable_source_read` may have turned it on since.
     ///
     /// Nothing writes memory in between. Otherwise the core fetches again.
-    #[inline(always)]
+    #[inline]
     fn step_cpu_fetched(&mut self, opcode: u8) -> u32 {
         crate::graphics_compat::enable_source_read(&mut self.cpu);
         let reuse = self.cpu.pc() > crate::memory::registers::DATA4
@@ -514,7 +559,15 @@ impl Emulator {
             self.cpu_step()
         };
         #[cfg(not(test))]
-        let cycles = if reuse { self.cpu.step_with_opcode(opcode) } else { self.cpu.step() };
+        let cycles = {
+            let op = if reuse {
+                opcode
+            } else {
+                let pc = self.cpu.pc();
+                self.cpu.memory_mut().get_byte(pc)
+            };
+            self.cpu.step_with_opcode(op)
+        };
         self.cpu.memory_mut().picture_read_enabled = false;
         cycles
     }
@@ -930,13 +983,12 @@ impl Emulator {
         self.cpu.set_cycles(state.cpu.cycles);
         self.cpu.memory_mut().bank_switch.banks.copy_from_slice(&state.bank_switch.banks);
         self.cpu.memory_mut().bank_switch.set_selected(state.bank_switch.selected);
-        // The inline read table caches the mapped windows, so it has to be
-        // rebuilt before the restored banks are used.
-        self.cpu.memory_mut().refresh_pages();
         self.cpu.memory_mut().set_flash_state(state.flash_cmd, state.flash_cycles);
         self.cpu.memory_mut().set_timer_counters(state.runtime.timer_counters);
         self.cpu.memory_mut().picture_read = state.runtime.picture_read;
         self.cpu.memory_mut().picture_read_enabled = false;
+        // Rebuild the 256-page table after banks, flash mode, and picture_read are restored.
+        self.cpu.memory_mut().refresh_pages();
         self.running = state.runtime.running;
         self.frame_count = state.runtime.frame_count;
         self.timer_cycle_remainder = state.runtime.timer_cycle_remainder;

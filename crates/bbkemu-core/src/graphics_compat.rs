@@ -16,7 +16,7 @@ const WIDTH: usize = 159;
 const HEIGHT: usize = 96;
 const ROW_BYTES: usize = 20;
 const HORIZONTAL_BYTES: usize = ROW_BYTES * HEIGHT;
-const CALL_GATE: u16 = 0xd2f6;
+pub(crate) const CALL_GATE: u16 = 0xd2f6;
 const PICTURE_API: u16 = 0xe78e;
 // The verified far-call protocol gives the target entry its gate SP minus three.
 const CALL_GATE_CODE: &[u8] = &[
@@ -76,6 +76,7 @@ pub(crate) fn prepare(cpu: &mut CpuWrapper) {
         if pc == view.return_pc && sp == view.return_sp
             && mem.bank_switch.translate(pc) == view.return_physical {
             mem.picture_read = None;
+            mem.refresh_pages();
         } else {
             let physical_pc = mem.bank_switch.translate(pc);
             // This recognized far-call dispatcher enters its target with three
@@ -117,6 +118,7 @@ pub(crate) fn prepare(cpu: &mut CpuWrapper) {
         source, return_pc, return_sp: sp.wrapping_add(2),
         return_physical: mem.bank_switch.translate(return_pc), rom_entry: 0, rom_sp: 0,
     });
+    mem.refresh_pages();
 }
 
 /// Validate restored pending calls against their saved executable, even while

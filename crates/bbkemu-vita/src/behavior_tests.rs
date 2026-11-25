@@ -3,7 +3,7 @@
 use super::*;
 use persistence::tests::TempDir;
 
-fn app(root: &Path) -> AppState {
+pub(super) fn app(root: &Path) -> AppState {
     let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
     emu.set_fast_step(true);
     emu.cpu.memory_mut().set_bank(5, 0x20D);
@@ -27,7 +27,7 @@ fn app(root: &Path) -> AppState {
         menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
         blit: BlitScratch::default(), perf: Perf::default(), clocks: (0, 0),
-        overlay_rows: Vec::new(), save_from_game: false, frame_shown: Shown::default(), front_shown: Shown::default(),
+        overlay_rows: Vec::new(), save_from_game: false, frame_shown: Shown::default(), front_shown: Shown::default(), hud_cache: HudCache::default(),
     }
 }
 
@@ -443,9 +443,9 @@ fn holding_a_direction_keeps_moving() {
     }
     // 500 ms at 120 ms per repeat is four presses after the initial one.
     assert_eq!(state.held_key, Some(BbkKey::Up), "the key must stay held");
-    assert!(
-        presses >= 3,
-        "held direction produced {presses} repeats in 500 ms; expected at least 3"
+    assert_eq!(
+        presses, 4,
+        "phase-locked 120 ms repeat should fire 4 times in 500 ms, got {presses}"
     );
 
     // Releasing the pad releases the guest key and stops the repeat.

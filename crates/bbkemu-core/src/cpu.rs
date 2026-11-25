@@ -21,19 +21,39 @@ pub const FLAG_N: u8 = 0x80;
 
 /// Memory as seen by the CPU.
 ///
-/// `stack_read`/`stack_write` are only ever called with addresses in
-/// 0x0100..=0x01FF. An implementation may short-cut them only if that is
-/// indistinguishable from `bus_read`/`bus_write` there.
+/// `stack_read`/`stack_write` are only ever called for page 1 (`0x0100 | sp`);
+/// `zp_read`/`zp_write`/`zp_read16` are only ever called for page 0 (`0x00..=0xFF`).
+/// An implementation may short-cut them only if indistinguishable from `bus_read`/`bus_write`.
 pub trait CpuBus {
     fn bus_read(&mut self, addr: u16) -> u8;
     fn bus_write(&mut self, addr: u16, val: u8);
     #[inline(always)]
-    fn stack_read(&mut self, addr: u16) -> u8 {
-        self.bus_read(addr)
+    fn bus_read16_fetch(&mut self, pc: u16) -> u16 {
+        let lo = self.bus_read(pc);
+        let hi = self.bus_read(pc.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
     }
     #[inline(always)]
-    fn stack_write(&mut self, addr: u16, val: u8) {
-        self.bus_write(addr, val)
+    fn zp_read(&mut self, addr: u8) -> u8 {
+        self.bus_read(addr as u16)
+    }
+    #[inline(always)]
+    fn zp_write(&mut self, addr: u8, val: u8) {
+        self.bus_write(addr as u16, val)
+    }
+    #[inline(always)]
+    fn zp_read16(&mut self, addr: u8) -> u16 {
+        let lo = self.zp_read(addr);
+        let hi = self.zp_read(addr.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
+    }
+    #[inline(always)]
+    fn stack_read(&mut self, sp: u8) -> u8 {
+        self.bus_read(0x0100 | sp as u16)
+    }
+    #[inline(always)]
+    fn stack_write(&mut self, sp: u8, val: u8) {
+        self.bus_write(0x0100 | sp as u16, val)
     }
 }
 
@@ -46,16 +66,51 @@ impl CpuBus for Memory {
     fn bus_write(&mut self, addr: u16, val: u8) {
         self.write(addr, val)
     }
+    #[inline(always)]
+    fn bus_read16_fetch(&mut self, pc: u16) -> u16 {
+        self.fetch16_fast(pc)
+    }
+    #[inline(always)]
+    fn zp_read(&mut self, addr: u8) -> u8 {
+        Memory::zp_read(self, addr)
+    }
+    #[inline(always)]
+    fn zp_write(&mut self, addr: u8, val: u8) {
+        Memory::zp_write(self, addr, val)
+    }
+    #[inline(always)]
+    fn zp_read16(&mut self, addr: u8) -> u16 {
+        Memory::zp_read16(self, addr)
+    }
     // Page 1 is plain RAM for both reads and writes in `Memory::read`/`write`
     // (no register, ROM overlay, picture view or write filter lives there).
     #[inline(always)]
-    fn stack_read(&mut self, addr: u16) -> u8 {
-        self.ram[addr as usize]
+    fn stack_read(&mut self, sp: u8) -> u8 {
+        self.stack_read_fast(sp)
     }
     #[inline(always)]
-    fn stack_write(&mut self, addr: u16, val: u8) {
-        self.ram[addr as usize] = val;
+    fn stack_write(&mut self, sp: u8, val: u8) {
+        self.stack_write_fast(sp, val);
     }
+}
+
+/// Reason why [`Cpu::run_fast_batch`] returned to [`crate::Emulator::run_frame`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchStop {
+    /// Reached or exceeded the cycle budget for this chunk.
+    Budget,
+    /// Next instruction is `BRK` (0x00); `pc` has not been advanced.
+    Brk,
+    /// Reached `graphics_compat::CALL_GATE` (0xD2F6); hand off to `step()`.
+    CallGate,
+    /// `pc <= DATA4` (0x00..=0x03); hand off to `step()` for exact auto-increment semantics.
+    LowPc,
+    /// Guest wrote `SYSCON` halt bit or modified `IER`/`TIER`; re-check IRQ/halt immediately.
+    Break,
+    /// Pending unmasked IRQ became serviceable (`I` flag clear) after an instruction.
+    IrqReady,
+    /// Undecoded illegal opcode returned 0 cycles; `pc` was restored.
+    InvalidOp,
 }
 
 /// NMOS 6502 core over a bus `M`.
@@ -123,7 +178,7 @@ impl<M: CpuBus> Cpu<M> {
     ///
     /// The six opcodes mos6502 cannot decode (0x93 0x9B 0x9C 0x9E 0x9F 0xAB)
     /// leave the CPU untouched apart from the opcode fetch and return 0.
-    #[inline]
+    #[inline(never)]
     pub fn step(&mut self) -> u32 {
         let op = self.mem.bus_read(self.pc);
         self.exec(op)
@@ -133,7 +188,7 @@ impl<M: CpuBus> Cpu<M> {
     ///
     /// `op` must be what `bus_read(pc)` would return, and skipping that read
     /// must have no visible effect.
-    #[inline]
+    #[inline(never)]
     pub fn step_with_opcode(&mut self, op: u8) -> u32 {
         self.exec(op)
     }
@@ -149,6 +204,16 @@ impl<M: CpuBus> Cpu<M> {
     }
 
     #[inline(always)]
+    fn zrd(&mut self, addr: u8) -> u8 {
+        self.mem.zp_read(addr)
+    }
+
+    #[inline(always)]
+    fn zwr(&mut self, addr: u8, val: u8) {
+        self.mem.zp_write(addr, val)
+    }
+
+    #[inline(always)]
     fn fetch(&mut self) -> u8 {
         let v = self.mem.bus_read(self.pc);
         self.pc = self.pc.wrapping_add(1);
@@ -157,38 +222,38 @@ impl<M: CpuBus> Cpu<M> {
 
     #[inline(always)]
     fn fetch16(&mut self) -> u16 {
-        let lo = self.fetch();
-        let hi = self.fetch();
-        u16::from_le_bytes([lo, hi])
+        let v = self.mem.bus_read16_fetch(self.pc);
+        self.pc = self.pc.wrapping_add(2);
+        v
     }
 
     #[inline(always)]
     fn push(&mut self, val: u8) {
-        self.mem.stack_write(0x0100 | self.sp as u16, val);
+        self.mem.stack_write(self.sp, val);
         self.sp = self.sp.wrapping_sub(1);
     }
 
     #[inline(always)]
     fn pull(&mut self) -> u8 {
         self.sp = self.sp.wrapping_add(1);
-        self.mem.stack_read(0x0100 | self.sp as u16)
+        self.mem.stack_read(self.sp)
     }
 
     // ---- addressing (reads happen in mos6502's order: operands, then pointer) ----
 
     #[inline(always)]
-    fn zp(&mut self) -> u16 {
-        self.fetch() as u16
+    fn zp(&mut self) -> u8 {
+        self.fetch()
     }
 
     #[inline(always)]
-    fn zpx(&mut self) -> u16 {
-        self.fetch().wrapping_add(self.x) as u16
+    fn zpx(&mut self) -> u8 {
+        self.fetch().wrapping_add(self.x)
     }
 
     #[inline(always)]
-    fn zpy(&mut self) -> u16 {
-        self.fetch().wrapping_add(self.y) as u16
+    fn zpy(&mut self) -> u8 {
+        self.fetch().wrapping_add(self.y)
     }
 
     #[inline(always)]
@@ -210,17 +275,13 @@ impl<M: CpuBus> Cpu<M> {
     #[inline(always)]
     fn izx(&mut self) -> u16 {
         let ptr = self.fetch().wrapping_add(self.x);
-        let lo = self.rd(ptr as u16);
-        let hi = self.rd(ptr.wrapping_add(1) as u16);
-        u16::from_le_bytes([lo, hi])
+        self.mem.zp_read16(ptr)
     }
 
     #[inline(always)]
     fn izy(&mut self, ex: &mut u32) -> u16 {
         let ptr = self.fetch();
-        let lo = self.rd(ptr as u16);
-        let hi = self.rd(ptr.wrapping_add(1) as u16);
-        let base = u16::from_le_bytes([lo, hi]);
+        let base = self.mem.zp_read16(ptr);
         let addr = base.wrapping_add(self.y as u16);
         *ex += ((base ^ addr) > 0xFF) as u32;
         addr
@@ -460,9 +521,9 @@ impl<M: CpuBus> Cpu<M> {
             0x02 => {  2 } // JAM imp
             0x03 => { let a = self.izx(); let v = self.rd(a); let r = self.slo(v); self.wr(a, r); 8 } // SLO izx
             0x04 => { let _ = self.zp(); 3 } // NOPZ zp
-            0x05 => { let a = self.zp(); let v = self.rd(a); self.ora(v); 3 } // ORA zp
-            0x06 => { let a = self.zp(); let v = self.rd(a); let r = self.asl(v); self.wr(a, r); 5 } // ASL zp
-            0x07 => { let a = self.zp(); let v = self.rd(a); let r = self.slo(v); self.wr(a, r); 5 } // SLO zp
+            0x05 => { let a = self.zp(); let v = self.zrd(a); self.ora(v); 3 } // ORA zp
+            0x06 => { let a = self.zp(); let v = self.zrd(a); let r = self.asl(v); self.zwr(a, r); 5 } // ASL zp
+            0x07 => { let a = self.zp(); let v = self.zrd(a); let r = self.slo(v); self.zwr(a, r); 5 } // SLO zp
             0x08 => { self.push(self.p | 0x30); 3 } // PHP imp
             0x09 => { let v = self.fetch(); self.ora(v); 2 } // ORA imm
             0x0A => { let v = self.a; self.a = self.asl(v); 2 } // ASL acc
@@ -476,9 +537,9 @@ impl<M: CpuBus> Cpu<M> {
             0x12 => {  2 } // JAM imp
             0x13 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.slo(v); self.wr(a, r); 8 } // SLO izy
             0x14 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0x15 => { let a = self.zpx(); let v = self.rd(a); self.ora(v); 4 } // ORA zpx
-            0x16 => { let a = self.zpx(); let v = self.rd(a); let r = self.asl(v); self.wr(a, r); 6 } // ASL zpx
-            0x17 => { let a = self.zpx(); let v = self.rd(a); let r = self.slo(v); self.wr(a, r); 6 } // SLO zpx
+            0x15 => { let a = self.zpx(); let v = self.zrd(a); self.ora(v); 4 } // ORA zpx
+            0x16 => { let a = self.zpx(); let v = self.zrd(a); let r = self.asl(v); self.zwr(a, r); 6 } // ASL zpx
+            0x17 => { let a = self.zpx(); let v = self.zrd(a); let r = self.slo(v); self.zwr(a, r); 6 } // SLO zpx
             0x18 => { self.p &= !FLAG_C; 2 } // CLC imp
             0x19 => { let a = self.absy(&mut ex); let v = self.rd(a); self.ora(v); 4 } // ORA absy
             0x1A => {  2 } // NOP imp
@@ -491,10 +552,10 @@ impl<M: CpuBus> Cpu<M> {
             0x21 => { let a = self.izx(); let v = self.rd(a); self.and(v); 6 } // AND izx
             0x22 => {  2 } // JAM imp
             0x23 => { let a = self.izx(); let v = self.rd(a); let r = self.rla(v); self.wr(a, r); 8 } // RLA izx
-            0x24 => { let a = self.zp(); let v = self.rd(a); self.bit(v); 3 } // BIT zp
-            0x25 => { let a = self.zp(); let v = self.rd(a); self.and(v); 3 } // AND zp
-            0x26 => { let a = self.zp(); let v = self.rd(a); let r = self.rol(v); self.wr(a, r); 5 } // ROL zp
-            0x27 => { let a = self.zp(); let v = self.rd(a); let r = self.rla(v); self.wr(a, r); 5 } // RLA zp
+            0x24 => { let a = self.zp(); let v = self.zrd(a); self.bit(v); 3 } // BIT zp
+            0x25 => { let a = self.zp(); let v = self.zrd(a); self.and(v); 3 } // AND zp
+            0x26 => { let a = self.zp(); let v = self.zrd(a); let r = self.rol(v); self.zwr(a, r); 5 } // ROL zp
+            0x27 => { let a = self.zp(); let v = self.zrd(a); let r = self.rla(v); self.zwr(a, r); 5 } // RLA zp
             0x28 => { self.p = self.pull(); 4 } // PLP imp
             0x29 => { let v = self.fetch(); self.and(v); 2 } // AND imm
             0x2A => { let v = self.a; self.a = self.rol(v); 2 } // ROL acc
@@ -508,9 +569,9 @@ impl<M: CpuBus> Cpu<M> {
             0x32 => {  2 } // JAM imp
             0x33 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.rla(v); self.wr(a, r); 8 } // RLA izy
             0x34 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0x35 => { let a = self.zpx(); let v = self.rd(a); self.and(v); 4 } // AND zpx
-            0x36 => { let a = self.zpx(); let v = self.rd(a); let r = self.rol(v); self.wr(a, r); 6 } // ROL zpx
-            0x37 => { let a = self.zpx(); let v = self.rd(a); let r = self.rla(v); self.wr(a, r); 6 } // RLA zpx
+            0x35 => { let a = self.zpx(); let v = self.zrd(a); self.and(v); 4 } // AND zpx
+            0x36 => { let a = self.zpx(); let v = self.zrd(a); let r = self.rol(v); self.zwr(a, r); 6 } // ROL zpx
+            0x37 => { let a = self.zpx(); let v = self.zrd(a); let r = self.rla(v); self.zwr(a, r); 6 } // RLA zpx
             0x38 => { self.p |= FLAG_C; 2 } // SEC imp
             0x39 => { let a = self.absy(&mut ex); let v = self.rd(a); self.and(v); 4 } // AND absy
             0x3A => {  2 } // NOP imp
@@ -524,9 +585,9 @@ impl<M: CpuBus> Cpu<M> {
             0x42 => {  2 } // JAM imp
             0x43 => { let a = self.izx(); let v = self.rd(a); let r = self.sre(v); self.wr(a, r); 8 } // SRE izx
             0x44 => { let _ = self.zp(); 3 } // NOPZ zp
-            0x45 => { let a = self.zp(); let v = self.rd(a); self.eor(v); 3 } // EOR zp
-            0x46 => { let a = self.zp(); let v = self.rd(a); let r = self.lsr(v); self.wr(a, r); 5 } // LSR zp
-            0x47 => { let a = self.zp(); let v = self.rd(a); let r = self.sre(v); self.wr(a, r); 5 } // SRE zp
+            0x45 => { let a = self.zp(); let v = self.zrd(a); self.eor(v); 3 } // EOR zp
+            0x46 => { let a = self.zp(); let v = self.zrd(a); let r = self.lsr(v); self.zwr(a, r); 5 } // LSR zp
+            0x47 => { let a = self.zp(); let v = self.zrd(a); let r = self.sre(v); self.zwr(a, r); 5 } // SRE zp
             0x48 => { self.push(self.a); 3 } // PHA imp
             0x49 => { let v = self.fetch(); self.eor(v); 2 } // EOR imm
             0x4A => { let v = self.a; self.a = self.lsr(v); 2 } // LSR acc
@@ -540,9 +601,9 @@ impl<M: CpuBus> Cpu<M> {
             0x52 => {  2 } // JAM imp
             0x53 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.sre(v); self.wr(a, r); 8 } // SRE izy
             0x54 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0x55 => { let a = self.zpx(); let v = self.rd(a); self.eor(v); 4 } // EOR zpx
-            0x56 => { let a = self.zpx(); let v = self.rd(a); let r = self.lsr(v); self.wr(a, r); 6 } // LSR zpx
-            0x57 => { let a = self.zpx(); let v = self.rd(a); let r = self.sre(v); self.wr(a, r); 6 } // SRE zpx
+            0x55 => { let a = self.zpx(); let v = self.zrd(a); self.eor(v); 4 } // EOR zpx
+            0x56 => { let a = self.zpx(); let v = self.zrd(a); let r = self.lsr(v); self.zwr(a, r); 6 } // LSR zpx
+            0x57 => { let a = self.zpx(); let v = self.zrd(a); let r = self.sre(v); self.zwr(a, r); 6 } // SRE zpx
             0x58 => { self.p &= !FLAG_I; 2 } // CLI imp
             0x59 => { let a = self.absy(&mut ex); let v = self.rd(a); self.eor(v); 4 } // EOR absy
             0x5A => {  2 } // NOP imp
@@ -556,9 +617,9 @@ impl<M: CpuBus> Cpu<M> {
             0x62 => {  2 } // JAM imp
             0x63 => { let a = self.izx(); let v = self.rd(a); let r = self.rra(v); self.wr(a, r); 8 } // RRA izx
             0x64 => { let _ = self.zp(); 3 } // NOPZ zp
-            0x65 => { let a = self.zp(); let v = self.rd(a); self.adc(v); 3 } // ADC zp
-            0x66 => { let a = self.zp(); let v = self.rd(a); let r = self.ror(v); self.wr(a, r); 5 } // ROR zp
-            0x67 => { let a = self.zp(); let v = self.rd(a); let r = self.rra(v); self.wr(a, r); 5 } // RRA zp
+            0x65 => { let a = self.zp(); let v = self.zrd(a); self.adc(v); 3 } // ADC zp
+            0x66 => { let a = self.zp(); let v = self.zrd(a); let r = self.ror(v); self.zwr(a, r); 5 } // ROR zp
+            0x67 => { let a = self.zp(); let v = self.zrd(a); let r = self.rra(v); self.zwr(a, r); 5 } // RRA zp
             0x68 => { self.a = self.pull(); self.nz(self.a); 4 } // PLA imp
             0x69 => { let v = self.fetch(); self.adc(v); 2 } // ADC imm
             0x6A => { let v = self.a; self.a = self.ror(v); 2 } // ROR acc
@@ -572,9 +633,9 @@ impl<M: CpuBus> Cpu<M> {
             0x72 => {  2 } // JAM imp
             0x73 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.rra(v); self.wr(a, r); 8 } // RRA izy
             0x74 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0x75 => { let a = self.zpx(); let v = self.rd(a); self.adc(v); 4 } // ADC zpx
-            0x76 => { let a = self.zpx(); let v = self.rd(a); let r = self.ror(v); self.wr(a, r); 6 } // ROR zpx
-            0x77 => { let a = self.zpx(); let v = self.rd(a); let r = self.rra(v); self.wr(a, r); 6 } // RRA zpx
+            0x75 => { let a = self.zpx(); let v = self.zrd(a); self.adc(v); 4 } // ADC zpx
+            0x76 => { let a = self.zpx(); let v = self.zrd(a); let r = self.ror(v); self.zwr(a, r); 6 } // ROR zpx
+            0x77 => { let a = self.zpx(); let v = self.zrd(a); let r = self.rra(v); self.zwr(a, r); 6 } // RRA zpx
             0x78 => { self.p |= FLAG_I; 2 } // SEI imp
             0x79 => { let a = self.absy(&mut ex); let v = self.rd(a); self.adc(v); 4 } // ADC absy
             0x7A => {  2 } // NOP imp
@@ -587,10 +648,10 @@ impl<M: CpuBus> Cpu<M> {
             0x81 => { let a = self.izx(); let v = self.a; self.wr(a, v); 6 } // STA izx
             0x82 => { self.fetch(); 2 } // NOPI imm
             0x83 => { let a = self.izx(); let v = self.a & self.x; self.wr(a, v); 6 } // SAX izx
-            0x84 => { let a = self.zp(); let v = self.y; self.wr(a, v); 3 } // STY zp
-            0x85 => { let a = self.zp(); let v = self.a; self.wr(a, v); 3 } // STA zp
-            0x86 => { let a = self.zp(); let v = self.x; self.wr(a, v); 3 } // STX zp
-            0x87 => { let a = self.zp(); let v = self.a & self.x; self.wr(a, v); 3 } // SAX zp
+            0x84 => { let a = self.zp(); let v = self.y; self.zwr(a, v); 3 } // STY zp
+            0x85 => { let a = self.zp(); let v = self.a; self.zwr(a, v); 3 } // STA zp
+            0x86 => { let a = self.zp(); let v = self.x; self.zwr(a, v); 3 } // STX zp
+            0x87 => { let a = self.zp(); let v = self.a & self.x; self.zwr(a, v); 3 } // SAX zp
             0x88 => { self.y = self.y.wrapping_sub(1); self.nz(self.y); 2 } // DEY imp
             0x89 => { self.fetch(); 2 } // NOPI imm
             0x8A => { self.a = self.x; self.nz(self.a); 2 } // TXA imp
@@ -602,10 +663,10 @@ impl<M: CpuBus> Cpu<M> {
             0x90 => { self.branch(self.p & FLAG_C == 0, &mut ex); 2 } // BCC rel
             0x91 => { let a = self.izy(&mut 0); let v = self.a; self.wr(a, v); 6 } // STA izy
             0x92 => {  2 } // JAM imp
-            0x94 => { let a = self.zpx(); let v = self.y; self.wr(a, v); 4 } // STY zpx
-            0x95 => { let a = self.zpx(); let v = self.a; self.wr(a, v); 4 } // STA zpx
-            0x96 => { let a = self.zpy(); let v = self.x; self.wr(a, v); 4 } // STX zpy
-            0x97 => { let a = self.zpy(); let v = self.a & self.x; self.wr(a, v); 4 } // SAX zpy
+            0x94 => { let a = self.zpx(); let v = self.y; self.zwr(a, v); 4 } // STY zpx
+            0x95 => { let a = self.zpx(); let v = self.a; self.zwr(a, v); 4 } // STA zpx
+            0x96 => { let a = self.zpy(); let v = self.x; self.zwr(a, v); 4 } // STX zpy
+            0x97 => { let a = self.zpy(); let v = self.a & self.x; self.zwr(a, v); 4 } // SAX zpy
             0x98 => { self.a = self.y; self.nz(self.a); 2 } // TYA imp
             0x99 => { let a = self.absy(&mut 0); let v = self.a; self.wr(a, v); 5 } // STA absy
             0x9A => { self.sp = self.x; 2 } // TXS imp
@@ -614,10 +675,10 @@ impl<M: CpuBus> Cpu<M> {
             0xA1 => { let a = self.izx(); let v = self.rd(a); self.lda(v); 6 } // LDA izx
             0xA2 => { let v = self.fetch(); self.ldx(v); 2 } // LDX imm
             0xA3 => { let a = self.izx(); let v = self.rd(a); self.lax(v); 6 } // LAX izx
-            0xA4 => { let a = self.zp(); let v = self.rd(a); self.ldy(v); 3 } // LDY zp
-            0xA5 => { let a = self.zp(); let v = self.rd(a); self.lda(v); 3 } // LDA zp
-            0xA6 => { let a = self.zp(); let v = self.rd(a); self.ldx(v); 3 } // LDX zp
-            0xA7 => { let a = self.zp(); let v = self.rd(a); self.lax(v); 3 } // LAX zp
+            0xA4 => { let a = self.zp(); let v = self.zrd(a); self.ldy(v); 3 } // LDY zp
+            0xA5 => { let a = self.zp(); let v = self.zrd(a); self.lda(v); 3 } // LDA zp
+            0xA6 => { let a = self.zp(); let v = self.zrd(a); self.ldx(v); 3 } // LDX zp
+            0xA7 => { let a = self.zp(); let v = self.zrd(a); self.lax(v); 3 } // LAX zp
             0xA8 => { self.y = self.a; self.nz(self.y); 2 } // TAY imp
             0xA9 => { let v = self.fetch(); self.lda(v); 2 } // LDA imm
             0xAA => { self.x = self.a; self.nz(self.x); 2 } // TAX imp
@@ -629,10 +690,10 @@ impl<M: CpuBus> Cpu<M> {
             0xB1 => { let a = self.izy(&mut ex); let v = self.rd(a); self.lda(v); 5 } // LDA izy
             0xB2 => {  2 } // JAM imp
             0xB3 => { let a = self.izy(&mut ex); let v = self.rd(a); self.lax(v); 5 } // LAX izy
-            0xB4 => { let a = self.zpx(); let v = self.rd(a); self.ldy(v); 4 } // LDY zpx
-            0xB5 => { let a = self.zpx(); let v = self.rd(a); self.lda(v); 4 } // LDA zpx
-            0xB6 => { let a = self.zpy(); let v = self.rd(a); self.ldx(v); 4 } // LDX zpy
-            0xB7 => { let a = self.zpy(); let v = self.rd(a); self.lax(v); 4 } // LAX zpy
+            0xB4 => { let a = self.zpx(); let v = self.zrd(a); self.ldy(v); 4 } // LDY zpx
+            0xB5 => { let a = self.zpx(); let v = self.zrd(a); self.lda(v); 4 } // LDA zpx
+            0xB6 => { let a = self.zpy(); let v = self.zrd(a); self.ldx(v); 4 } // LDX zpy
+            0xB7 => { let a = self.zpy(); let v = self.zrd(a); self.lax(v); 4 } // LAX zpy
             0xB8 => { self.p &= !FLAG_V; 2 } // CLV imp
             0xB9 => { let a = self.absy(&mut ex); let v = self.rd(a); self.lda(v); 4 } // LDA absy
             0xBA => { self.x = self.sp; self.nz(self.x); 2 } // TSX imp
@@ -645,10 +706,10 @@ impl<M: CpuBus> Cpu<M> {
             0xC1 => { let a = self.izx(); let v = self.rd(a); self.cmp(v); 6 } // CMP izx
             0xC2 => { self.fetch(); 2 } // NOPI imm
             0xC3 => { let a = self.izx(); let v = self.rd(a); let r = self.dcp(v); self.wr(a, r); 8 } // DCP izx
-            0xC4 => { let a = self.zp(); let v = self.rd(a); self.cpy(v); 3 } // CPY zp
-            0xC5 => { let a = self.zp(); let v = self.rd(a); self.cmp(v); 3 } // CMP zp
-            0xC6 => { let a = self.zp(); let v = self.rd(a); let r = self.dec(v); self.wr(a, r); 5 } // DEC zp
-            0xC7 => { let a = self.zp(); let v = self.rd(a); let r = self.dcp(v); self.wr(a, r); 5 } // DCP zp
+            0xC4 => { let a = self.zp(); let v = self.zrd(a); self.cpy(v); 3 } // CPY zp
+            0xC5 => { let a = self.zp(); let v = self.zrd(a); self.cmp(v); 3 } // CMP zp
+            0xC6 => { let a = self.zp(); let v = self.zrd(a); let r = self.dec(v); self.zwr(a, r); 5 } // DEC zp
+            0xC7 => { let a = self.zp(); let v = self.zrd(a); let r = self.dcp(v); self.zwr(a, r); 5 } // DCP zp
             0xC8 => { self.y = self.y.wrapping_add(1); self.nz(self.y); 2 } // INY imp
             0xC9 => { let v = self.fetch(); self.cmp(v); 2 } // CMP imm
             0xCA => { self.x = self.x.wrapping_sub(1); self.nz(self.x); 2 } // DEX imp
@@ -662,9 +723,9 @@ impl<M: CpuBus> Cpu<M> {
             0xD2 => {  2 } // JAM imp
             0xD3 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.dcp(v); self.wr(a, r); 8 } // DCP izy
             0xD4 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0xD5 => { let a = self.zpx(); let v = self.rd(a); self.cmp(v); 4 } // CMP zpx
-            0xD6 => { let a = self.zpx(); let v = self.rd(a); let r = self.dec(v); self.wr(a, r); 6 } // DEC zpx
-            0xD7 => { let a = self.zpx(); let v = self.rd(a); let r = self.dcp(v); self.wr(a, r); 6 } // DCP zpx
+            0xD5 => { let a = self.zpx(); let v = self.zrd(a); self.cmp(v); 4 } // CMP zpx
+            0xD6 => { let a = self.zpx(); let v = self.zrd(a); let r = self.dec(v); self.zwr(a, r); 6 } // DEC zpx
+            0xD7 => { let a = self.zpx(); let v = self.zrd(a); let r = self.dcp(v); self.zwr(a, r); 6 } // DCP zpx
             0xD8 => { self.p &= !FLAG_D; 2 } // CLD imp
             0xD9 => { let a = self.absy(&mut ex); let v = self.rd(a); self.cmp(v); 4 } // CMP absy
             0xDA => {  2 } // NOP imp
@@ -677,10 +738,10 @@ impl<M: CpuBus> Cpu<M> {
             0xE1 => { let a = self.izx(); let v = self.rd(a); self.sbc(v); 6 } // SBC izx
             0xE2 => { self.fetch(); 2 } // NOPI imm
             0xE3 => { let a = self.izx(); let v = self.rd(a); let r = self.isc(v); self.wr(a, r); 8 } // ISC izx
-            0xE4 => { let a = self.zp(); let v = self.rd(a); self.cpx(v); 3 } // CPX zp
-            0xE5 => { let a = self.zp(); let v = self.rd(a); self.sbc(v); 3 } // SBC zp
-            0xE6 => { let a = self.zp(); let v = self.rd(a); let r = self.inc(v); self.wr(a, r); 5 } // INC zp
-            0xE7 => { let a = self.zp(); let v = self.rd(a); let r = self.isc(v); self.wr(a, r); 5 } // ISC zp
+            0xE4 => { let a = self.zp(); let v = self.zrd(a); self.cpx(v); 3 } // CPX zp
+            0xE5 => { let a = self.zp(); let v = self.zrd(a); self.sbc(v); 3 } // SBC zp
+            0xE6 => { let a = self.zp(); let v = self.zrd(a); let r = self.inc(v); self.zwr(a, r); 5 } // INC zp
+            0xE7 => { let a = self.zp(); let v = self.zrd(a); let r = self.isc(v); self.zwr(a, r); 5 } // ISC zp
             0xE8 => { self.x = self.x.wrapping_add(1); self.nz(self.x); 2 } // INX imp
             0xE9 => { let v = self.fetch(); self.sbc(v); 2 } // SBC imm
             0xEA => {  2 } // NOP imp
@@ -694,9 +755,9 @@ impl<M: CpuBus> Cpu<M> {
             0xF2 => {  2 } // JAM imp
             0xF3 => { let a = self.izy(&mut ex); let v = self.rd(a); let r = self.isc(v); self.wr(a, r); 8 } // ISC izy
             0xF4 => { let _ = self.zpx(); 4 } // NOPZX zpx
-            0xF5 => { let a = self.zpx(); let v = self.rd(a); self.sbc(v); 4 } // SBC zpx
-            0xF6 => { let a = self.zpx(); let v = self.rd(a); let r = self.inc(v); self.wr(a, r); 6 } // INC zpx
-            0xF7 => { let a = self.zpx(); let v = self.rd(a); let r = self.isc(v); self.wr(a, r); 6 } // ISC zpx
+            0xF5 => { let a = self.zpx(); let v = self.zrd(a); self.sbc(v); 4 } // SBC zpx
+            0xF6 => { let a = self.zpx(); let v = self.zrd(a); let r = self.inc(v); self.zwr(a, r); 6 } // INC zpx
+            0xF7 => { let a = self.zpx(); let v = self.zrd(a); let r = self.isc(v); self.zwr(a, r); 6 } // ISC zpx
             0xF8 => { self.p |= FLAG_D; 2 } // SED imp
             0xF9 => { let a = self.absy(&mut ex); let v = self.rd(a); self.sbc(v); 4 } // SBC absy
             0xFA => {  2 } // NOP imp
@@ -712,6 +773,66 @@ impl<M: CpuBus> Cpu<M> {
         let total = base + ex;
         self.cycles = self.cycles.wrapping_add(total as u64);
         total
+    }
+}
+
+impl Cpu<Memory> {
+    /// Execute instructions tightly until `budget` cycles elapse or a boundary
+    /// event requires returning to [`crate::Emulator::run_frame`].
+    ///
+    /// Preconditions enforced by the caller:
+    /// - `fast_step == true`, `pc_trace_cap == 0`, `hle_far_calls.is_empty()`
+    /// - `mem.picture_read.is_none()` and `mem.picture_read_enabled == false`
+    /// - CPU is not currently halted (`ram[0x200] & 0x08 == 0`)
+    /// - `check_irq == ((ram[0x04] & ram[0x23A] & 0x83) | (ram[0x05] & ram[0x23B] & 0xEF)) != 0`
+    #[inline(never)]
+    pub(crate) fn run_fast_batch(
+        &mut self,
+        budget: u32,
+        check_irq: bool,
+        #[cfg(test)] trace_hash: &mut u64,
+        #[cfg(test)] trace_steps: &mut u64,
+    ) -> (u32, BatchStop) {
+        let mut done = 0u32;
+        self.mem.batch_break = false;
+        while done < budget {
+            let pc = self.pc;
+            if pc == crate::graphics_compat::CALL_GATE {
+                return (done, BatchStop::CallGate);
+            }
+            if pc <= crate::memory::registers::DATA4 {
+                return (done, BatchStop::LowPc);
+            }
+            let op = self.mem.fetch_opcode_fast(pc);
+            if op == 0x00 {
+                return (done, BatchStop::Brk);
+            }
+            let c = self.exec(op);
+            if c == 0 {
+                return (done, BatchStop::InvalidOp);
+            }
+            #[cfg(test)]
+            {
+                let regs = (self.pc as u64) << 40
+                    | (self.a as u64) << 32
+                    | (self.x as u64) << 24
+                    | (self.y as u64) << 16
+                    | (self.sp as u64) << 8
+                    | self.p as u64;
+                *trace_hash = (*trace_hash ^ regs ^ (self.cycles << 48))
+                    .wrapping_mul(0x100_0000_01B3)
+                    .rotate_left(29);
+                *trace_steps += 1;
+            }
+            done += c;
+            if check_irq && (self.p & FLAG_I) == 0 {
+                return (done, BatchStop::IrqReady);
+            }
+            if self.mem.batch_break {
+                return (done, BatchStop::Break);
+            }
+        }
+        (done, BatchStop::Budget)
     }
 }
 
