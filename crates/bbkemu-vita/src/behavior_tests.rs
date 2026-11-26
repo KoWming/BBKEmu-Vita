@@ -15,6 +15,7 @@ pub(super) fn app(root: &Path) -> AppState {
         emu, cfg: Config { last_game: "A.gam".into(), ..Config::default() },
         ui: Ui::new(&keys), buttons: ButtonMap::default(),
         frame_fb: FrameBuffer::new().unwrap(), fb_front: FrameBuffer::new().unwrap(),
+        gpu: None,
         audio_ring: Arc::new(Pcm16Ring::new(4096)),
         audio_stop: Arc::new(AtomicBool::new(false)), audio_paused: Arc::new(AtomicBool::new(true)), audio_thread: None,
         audio_scratch: Box::new([0i16; 735 * 2]),

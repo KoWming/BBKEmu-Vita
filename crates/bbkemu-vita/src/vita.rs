@@ -32,7 +32,10 @@ pub const SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8: c_uint = 0x00000000;
 pub const SCE_DISPLAY_SETBUF_NEXTFRAME: c_uint = 1;
 pub const SCE_DISPLAY_PRIMARY: c_int = 0;
 
+pub const SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB: c_uint = 0x0500_1000;
+pub const SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR: c_uint = 0x0C00_0000;
 pub const SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR: c_uint = 0x9800_0000;
+pub const SCE_GXM_TEXTURE_FILTER_POINT: c_uint = 0;
 pub const SCE_GXM_TEXTURE_FILTER_LINEAR: c_uint = 1;
 pub const SCE_GXM_ADDRESS_SPACE_SIZE: usize = 0x1000000;
 
@@ -115,6 +118,18 @@ impl FrameBuffer {
             last_written_rows: 0,
             last_written_pixels: 0,
         })
+    }
+
+    /// Allocate a CPU-only staging buffer without claiming a 2 MiB CDRAM
+    /// scanout block (used when the sceGxm / vita2d GPU backend owns display).
+    pub fn new_staging() -> Self {
+        Self {
+            pixels: vec![0; SCREEN_WIDTH * SCREEN_HEIGHT],
+            #[cfg(target_os = "vita")]
+            scanout: (-1, 0),
+            last_written_rows: 0,
+            last_written_pixels: 0,
+        }
     }
 
     /// Screen rows the last presentation wrote to display memory.
@@ -316,8 +331,639 @@ impl std::ops::DerefMut for FrameBuffer {
 
 #[cfg(target_os = "vita")]
 impl Drop for FrameBuffer {
-    fn drop(&mut self) { kernel_free_mem_block(self.scanout.0); }
+    fn drop(&mut self) {
+        if self.scanout.0 >= 0 {
+            kernel_free_mem_block(self.scanout.0);
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Hardware GPU display compositor (libvita2d / sceGxm triple buffering)
+// ---------------------------------------------------------------------------
+
+pub const GPU_HUD_TEX_W: usize = 400;
+pub const GPU_HUD_TEX_H: usize = 128;
+pub const GPU_BANNER_TEX_W: usize = SCREEN_WIDTH;
+pub const GPU_BANNER_TEX_H: usize = 56;
+
+#[cfg(target_os = "vita")]
+mod gpu_impl {
+    use super::*;
+
+    const SLOTS: usize = 3;
+    const LCD_TEX_DIM: u32 = 160; // covers both 159x96 landscape and 96x159 portrait
+
+    #[repr(C)]
+    struct Vita2dTexture {
+        _priv: [u8; 0],
+    }
+
+    extern "C" {
+        fn vita2d_init_advanced(temp_pool_size: c_uint) -> c_int;
+        fn vita2d_fini() -> c_int;
+        fn vita2d_wait_rendering_done();
+        fn vita2d_set_vblank_wait(enable: c_int);
+        fn vita2d_set_clear_color(color: c_uint);
+        fn vita2d_start_drawing();
+        fn vita2d_clear_screen();
+        fn vita2d_end_drawing();
+        fn vita2d_swap_buffers();
+        fn vita2d_draw_rectangle(x: f32, y: f32, w: f32, h: f32, color: c_uint);
+        fn vita2d_create_empty_texture_format(
+            w: c_uint,
+            h: c_uint,
+            format: c_uint,
+        ) -> *mut Vita2dTexture;
+        fn vita2d_free_texture(texture: *mut Vita2dTexture);
+        fn vita2d_texture_get_datap(texture: *const Vita2dTexture) -> *mut c_void;
+        fn vita2d_texture_get_stride(texture: *const Vita2dTexture) -> c_uint;
+        fn vita2d_texture_set_filters(
+            texture: *mut Vita2dTexture,
+            min_filter: c_uint,
+            mag_filter: c_uint,
+        );
+        fn vita2d_draw_texture(texture: *const Vita2dTexture, x: f32, y: f32);
+        fn vita2d_draw_texture_part(
+            texture: *const Vita2dTexture,
+            x: f32,
+            y: f32,
+            tex_x: f32,
+            tex_y: f32,
+            tex_w: f32,
+            tex_h: f32,
+        );
+        fn vita2d_draw_texture_part_scale(
+            texture: *const Vita2dTexture,
+            x: f32,
+            y: f32,
+            tex_x: f32,
+            tex_y: f32,
+            tex_w: f32,
+            tex_h: f32,
+            x_scale: f32,
+            y_scale: f32,
+        );
+    }
+
+    struct GpuTex {
+        raw: *mut Vita2dTexture,
+        data: *mut u8,
+        stride_bytes: usize,
+    }
+
+    impl GpuTex {
+        fn new(w: u32, h: u32, format: c_uint) -> Option<Self> {
+            unsafe {
+                let raw = vita2d_create_empty_texture_format(w, h, format);
+                if raw.is_null() {
+                    return None;
+                }
+                vita2d_texture_set_filters(
+                    raw,
+                    SCE_GXM_TEXTURE_FILTER_POINT,
+                    SCE_GXM_TEXTURE_FILTER_POINT,
+                );
+                let data = vita2d_texture_get_datap(raw) as *mut u8;
+                let stride_bytes = vita2d_texture_get_stride(raw) as usize;
+                if data.is_null() || stride_bytes == 0 {
+                    vita2d_free_texture(raw);
+                    return None;
+                }
+                Some(Self { raw, data, stride_bytes })
+            }
+        }
+    }
+
+    impl Drop for GpuTex {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { vita2d_free_texture(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct DotsTextures {
+        bw: usize,
+        bh: usize,
+        tex: [GpuTex; SLOTS],
+        slot_lcd: [Vec<u16>; SLOTS],
+        last_lcd: Vec<u16>,
+        slot: usize,
+    }
+
+    /// Triple-buffered sceGxm hardware compositor backed by `libvita2d`.
+    ///
+    /// Keeps 3 ring-buffered texture slots for every dynamic surface so the
+    /// CPU never overwrites texture memory while SGX543MP4 is still rasterizing
+    /// an earlier queued frame (zero stalls, zero mid-frame tearing).
+    pub struct GpuDisplay {
+        lcd_tex: [GpuTex; SLOTS],
+        lcd_slot: usize,
+        lcd_last: Vec<u16>,
+        lcd_last_dims: (usize, usize),
+
+        dots: Option<DotsTextures>,
+
+        hud_tex: [GpuTex; SLOTS],
+        hud_slot: usize,
+        hud_gen: Option<u64>,
+        hud_rect: (usize, usize, usize, usize),
+
+        banner_tex: [GpuTex; SLOTS],
+        banner_slot: usize,
+        banner_uploaded: bool,
+        banner_rect: (usize, usize, usize, usize),
+
+        ui_tex: [GpuTex; SLOTS],
+        ui_slot: usize,
+    }
+
+    impl GpuDisplay {
+        fn alloc_triplet(w: u32, h: u32, format: c_uint) -> Option<[GpuTex; SLOTS]> {
+            Some([
+                GpuTex::new(w, h, format)?,
+                GpuTex::new(w, h, format)?,
+                GpuTex::new(w, h, format)?,
+            ])
+        }
+
+        pub fn new() -> Option<Self> {
+            // vita2d_init_advanced returns 1 on success, 0 on failure.
+            let ok = unsafe { vita2d_init_advanced(256 * 1024) };
+            if ok == 0 {
+                return None;
+            }
+            unsafe { vita2d_set_vblank_wait(1) };
+
+            let lcd_tex = match Self::alloc_triplet(
+                LCD_TEX_DIM,
+                LCD_TEX_DIM,
+                SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB,
+            ) {
+                Some(t) => t,
+                None => {
+                    unsafe { vita2d_fini() };
+                    return None;
+                }
+            };
+            let hud_tex = match Self::alloc_triplet(
+                GPU_HUD_TEX_W as u32,
+                GPU_HUD_TEX_H as u32,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+            ) {
+                Some(t) => t,
+                None => {
+                    drop(lcd_tex);
+                    unsafe { vita2d_fini() };
+                    return None;
+                }
+            };
+            let banner_tex = match Self::alloc_triplet(
+                GPU_BANNER_TEX_W as u32,
+                GPU_BANNER_TEX_H as u32,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+            ) {
+                Some(t) => t,
+                None => {
+                    drop(hud_tex);
+                    drop(lcd_tex);
+                    unsafe { vita2d_fini() };
+                    return None;
+                }
+            };
+            let ui_tex = match Self::alloc_triplet(
+                SCREEN_WIDTH as u32,
+                SCREEN_HEIGHT as u32,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+            ) {
+                Some(t) => t,
+                None => {
+                    drop(banner_tex);
+                    drop(hud_tex);
+                    drop(lcd_tex);
+                    unsafe { vita2d_fini() };
+                    return None;
+                }
+            };
+
+            Some(Self {
+                lcd_tex,
+                lcd_slot: 0,
+                lcd_last: Vec::new(),
+                lcd_last_dims: (0, 0),
+                dots: None,
+                hud_tex,
+                hud_slot: 0,
+                hud_gen: None,
+                hud_rect: (0, 0, 0, 0),
+                banner_tex,
+                banner_slot: 0,
+                banner_uploaded: false,
+                banner_rect: (0, 0, 0, 0),
+                ui_tex,
+                ui_slot: 0,
+            })
+        }
+
+        /// Upload the 159x96 (or 96x159) RGB565 LCD directly (~30.5 KiB) when
+        /// changed, returning the number of pixels uploaded (0 when unchanged).
+        pub fn upload_lcd_rgb565(&mut self, lcd: &[u16], lw: usize, lh: usize) -> usize {
+            if self.lcd_last_dims == (lw, lh) && self.lcd_last.as_slice() == lcd {
+                return 0;
+            }
+            self.lcd_slot = (self.lcd_slot + 1) % SLOTS;
+            let tex = &self.lcd_tex[self.lcd_slot];
+            let stride_px = tex.stride_bytes / 2;
+            let dst = tex.data as *mut u16;
+            unsafe {
+                for y in 0..lh {
+                    std::ptr::copy_nonoverlapping(
+                        lcd.as_ptr().add(y * lw),
+                        dst.add(y * stride_px),
+                        lw,
+                    );
+                }
+            }
+            self.lcd_last.clear();
+            self.lcd_last.extend_from_slice(lcd);
+            self.lcd_last_dims = (lw, lh);
+            lw * lh
+        }
+
+        /// Upload only the dirty rows of the pre-blitted `Dots` rectangle from
+        /// `fb` into the ring-buffered `dots` texture. Returns pixels uploaded
+        /// (or `None` if GPU texture allocation failed).
+        pub fn upload_dots_dirty(
+            &mut self,
+            fb: &[u32],
+            ox: usize,
+            oy: usize,
+            bw: usize,
+            bh: usize,
+            lcd: &[u16],
+            lw: usize,
+            lh: usize,
+            scale: usize,
+        ) -> Option<usize> {
+            let need_alloc = self.dots.as_ref().is_none_or(|d| d.bw != bw || d.bh != bh);
+            if need_alloc {
+                // Wait before freeing old dots textures if dimensions changed.
+                if self.dots.is_some() {
+                    self.wait_idle();
+                    self.dots = None;
+                }
+                let tex = Self::alloc_triplet(
+                    bw as u32,
+                    bh as u32,
+                    SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                )?;
+                self.dots = Some(DotsTextures {
+                    bw,
+                    bh,
+                    tex,
+                    slot_lcd: [Vec::new(), Vec::new(), Vec::new()],
+                    last_lcd: Vec::new(),
+                    slot: 0,
+                });
+            }
+            let dots = self.dots.as_mut()?;
+            if dots.last_lcd.as_slice() == lcd {
+                return Some(0);
+            }
+            dots.slot = (dots.slot + 1) % SLOTS;
+            let slot = dots.slot;
+            let tex = &dots.tex[slot];
+            let dst_stride = tex.stride_bytes / 4;
+            let dst = tex.data as *mut u32;
+            let full = dots.slot_lcd[slot].len() != lcd.len();
+            let mut dirty_lcd = [false; 160];
+            if full {
+                for flag in &mut dirty_lcd[..lh] {
+                    *flag = true;
+                }
+            } else {
+                for y in 0..lh {
+                    let line = y * lw..(y + 1) * lw;
+                    if lcd[line.clone()] != dots.slot_lcd[slot][line] {
+                        dirty_lcd[y] = true;
+                        if y > 0 {
+                            dirty_lcd[y - 1] = true;
+                        }
+                    }
+                }
+            }
+            let mut pixels = 0usize;
+            for y in 0..lh {
+                if !dirty_lcd[y] {
+                    continue;
+                }
+                let sy0 = y * scale;
+                for dy in 0..scale {
+                    let sy = sy0 + dy;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            fb.as_ptr().add((oy + sy) * SCREEN_WIDTH + ox),
+                            dst.add(sy * dst_stride),
+                            bw,
+                        );
+                    }
+                }
+                pixels += bw * scale;
+            }
+            dots.slot_lcd[slot].clear();
+            dots.slot_lcd[slot].extend_from_slice(lcd);
+            dots.last_lcd.clear();
+            dots.last_lcd.extend_from_slice(lcd);
+            Some(pixels)
+        }
+
+        /// Whether the cached HUD texture needs to be re-rasterized and uploaded.
+        pub fn hud_needs_upload(&self, gen: u64, rect: (usize, usize, usize, usize)) -> bool {
+            let cw = rect.2.min(GPU_HUD_TEX_W).min(SCREEN_WIDTH.saturating_sub(rect.0));
+            let ch = rect.3.min(GPU_HUD_TEX_H).min(SCREEN_HEIGHT.saturating_sub(rect.1));
+            self.hud_gen != Some(gen) || self.hud_rect != (rect.0, rect.1, cw, ch)
+        }
+
+        /// Whether the static boot banner has already been uploaded to GPU memory.
+        pub fn banner_uploaded(&self) -> bool {
+            self.banner_uploaded
+        }
+
+        /// Upload the cached diagnostics HUD plate from `fb` once per window tick.
+        pub fn upload_hud_rect(
+            &mut self,
+            fb: &[u32],
+            x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+            gen: u64,
+        ) -> usize {
+            let cw = w.min(GPU_HUD_TEX_W).min(SCREEN_WIDTH.saturating_sub(x));
+            let ch = h.min(GPU_HUD_TEX_H).min(SCREEN_HEIGHT.saturating_sub(y));
+            if self.hud_gen == Some(gen) && self.hud_rect == (x, y, cw, ch) {
+                return 0;
+            }
+            self.hud_slot = (self.hud_slot + 1) % SLOTS;
+            let tex = &self.hud_tex[self.hud_slot];
+            let dst_stride = tex.stride_bytes / 4;
+            let dst = tex.data as *mut u32;
+            unsafe {
+                for row in 0..ch {
+                    std::ptr::copy_nonoverlapping(
+                        fb.as_ptr().add((y + row) * SCREEN_WIDTH + x),
+                        dst.add(row * dst_stride),
+                        cw,
+                    );
+                }
+            }
+            self.hud_gen = Some(gen);
+            self.hud_rect = (x, y, cw, ch);
+            cw * ch
+        }
+
+        /// Upload the boot banner strip once and reuse it for its 6-second lifetime.
+        pub fn upload_banner_rect(
+            &mut self,
+            fb: &[u32],
+            x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+        ) -> usize {
+            let cw = w.min(GPU_BANNER_TEX_W).min(SCREEN_WIDTH.saturating_sub(x));
+            let ch = h.min(GPU_BANNER_TEX_H).min(SCREEN_HEIGHT.saturating_sub(y));
+            if self.banner_uploaded && self.banner_rect == (x, y, cw, ch) {
+                return 0;
+            }
+            self.banner_slot = (self.banner_slot + 1) % SLOTS;
+            let tex = &self.banner_tex[self.banner_slot];
+            let dst_stride = tex.stride_bytes / 4;
+            let dst = tex.data as *mut u32;
+            unsafe {
+                for row in 0..ch {
+                    std::ptr::copy_nonoverlapping(
+                        fb.as_ptr().add((y + row) * SCREEN_WIDTH + x),
+                        dst.add(row * dst_stride),
+                        cw,
+                    );
+                }
+            }
+            self.banner_uploaded = true;
+            self.banner_rect = (x, y, cw, ch);
+            cw * ch
+        }
+
+        /// Upload a full 960x544 software-composited frame (menu / keyboard / toast).
+        pub fn upload_ui_full(&mut self, fb: &[u32]) -> usize {
+            self.ui_slot = (self.ui_slot + 1) % SLOTS;
+            let tex = &self.ui_tex[self.ui_slot];
+            let dst_stride = tex.stride_bytes / 4;
+            let dst = tex.data as *mut u32;
+            unsafe {
+                if dst_stride == SCREEN_WIDTH {
+                    copy_to_scanout(fb.as_ptr(), dst, SCREEN_WIDTH * SCREEN_HEIGHT);
+                } else {
+                    for row in 0..SCREEN_HEIGHT {
+                        copy_to_scanout(
+                            fb.as_ptr().add(row * SCREEN_WIDTH),
+                            dst.add(row * dst_stride),
+                            SCREEN_WIDTH,
+                        );
+                    }
+                }
+            }
+            SCREEN_WIDTH * SCREEN_HEIGHT
+        }
+
+        /// Composite one gameplay frame on the SGX543MP4 GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_game_scene(
+            &self,
+            backdrop: u32,
+            bezel_line: u32,
+            ox: i32,
+            oy: i32,
+            lw: usize,
+            lh: usize,
+            scale: usize,
+            use_dots: bool,
+            show_banner: bool,
+            show_hud: bool,
+        ) {
+            let bw = (lw * scale) as f32;
+            let bh = (lh * scale) as f32;
+            let fx = ox as f32;
+            let fy = oy as f32;
+            unsafe {
+                vita2d_set_clear_color(backdrop);
+                vita2d_start_drawing();
+                vita2d_clear_screen();
+
+                // Pixel-exact bezel matching `Ui::draw_bezel`:
+                // 3 px outer frame in `skin.line`, 2 px gap, 1 px black lip.
+                vita2d_draw_rectangle(fx - 6.0, fy - 6.0, bw + 12.0, 3.0, bezel_line);
+                vita2d_draw_rectangle(fx - 6.0, fy + bh + 3.0, bw + 12.0, 3.0, bezel_line);
+                vita2d_draw_rectangle(fx - 6.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
+                vita2d_draw_rectangle(fx + bw + 3.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
+
+                let black = 0xFF00_0000u32;
+                vita2d_draw_rectangle(fx - 1.0, fy - 1.0, bw + 2.0, 1.0, black);
+                vita2d_draw_rectangle(fx - 1.0, fy + bh, bw + 2.0, 1.0, black);
+                vita2d_draw_rectangle(fx - 1.0, fy, 1.0, bh, black);
+                vita2d_draw_rectangle(fx + bw, fy, 1.0, bh, black);
+
+                if use_dots {
+                    if let Some(ref dots) = self.dots {
+                        vita2d_draw_texture(dots.tex[dots.slot].raw, fx, fy);
+                    }
+                } else {
+                    vita2d_draw_texture_part_scale(
+                        self.lcd_tex[self.lcd_slot].raw,
+                        fx,
+                        fy,
+                        0.0,
+                        0.0,
+                        lw as f32,
+                        lh as f32,
+                        scale as f32,
+                        scale as f32,
+                    );
+                }
+
+                if show_banner && self.banner_uploaded {
+                    let (bx, by, w, h) = self.banner_rect;
+                    vita2d_draw_texture_part(
+                        self.banner_tex[self.banner_slot].raw,
+                        bx as f32,
+                        by as f32,
+                        0.0,
+                        0.0,
+                        w as f32,
+                        h as f32,
+                    );
+                }
+                if show_hud && self.hud_gen.is_some() {
+                    let (hx, hy, w, h) = self.hud_rect;
+                    vita2d_draw_texture_part(
+                        self.hud_tex[self.hud_slot].raw,
+                        hx as f32,
+                        hy as f32,
+                        0.0,
+                        0.0,
+                        w as f32,
+                        h as f32,
+                    );
+                }
+                vita2d_end_drawing();
+            }
+        }
+
+        /// Present the full-screen software UI texture (menu / keyboard / toast).
+        pub fn draw_ui_scene(&self) {
+            unsafe {
+                vita2d_set_clear_color(0xFF00_0000);
+                vita2d_start_drawing();
+                vita2d_draw_texture(self.ui_tex[self.ui_slot].raw, 0.0, 0.0);
+                vita2d_end_drawing();
+            }
+        }
+
+        /// Enqueue the completed scene into GXM's triple-buffered display queue.
+        pub fn swap_buffers(&self) {
+            unsafe { vita2d_swap_buffers() };
+        }
+
+        /// Wait for SGX543MP4 to finish all in-flight rendering (suspend / exit).
+        pub fn wait_idle(&self) {
+            unsafe { vita2d_wait_rendering_done() };
+        }
+    }
+
+    impl Drop for GpuDisplay {
+        fn drop(&mut self) {
+            unsafe {
+                vita2d_wait_rendering_done();
+                vita2d_set_clear_color(0xFF00_0000);
+                vita2d_start_drawing();
+                vita2d_clear_screen();
+                vita2d_end_drawing();
+                vita2d_swap_buffers();
+                vita2d_wait_rendering_done();
+            }
+            // Free owned textures before shutting down GXM.
+            self.dots = None;
+            // Dropping `self`'s remaining fields happens right after `drop`,
+            // so release texture handles explicitly before `vita2d_fini()`.
+            for tex in self
+                .lcd_tex
+                .iter_mut()
+                .chain(self.hud_tex.iter_mut())
+                .chain(self.banner_tex.iter_mut())
+                .chain(self.ui_tex.iter_mut())
+            {
+                if !tex.raw.is_null() {
+                    unsafe { vita2d_free_texture(tex.raw) };
+                    tex.raw = std::ptr::null_mut();
+                }
+            }
+            unsafe { vita2d_fini() };
+        }
+    }
+}
+
+#[cfg(not(target_os = "vita"))]
+mod gpu_impl {
+    /// Host stub — keeps host builds and unit tests on the CPU `FrameBuffer`
+    /// path so every pixel-level UI/layout/incremental test runs directly.
+    pub struct GpuDisplay;
+
+    impl GpuDisplay {
+        pub fn new() -> Option<Self> { None }
+        pub fn upload_lcd_rgb565(&mut self, _lcd: &[u16], _lw: usize, _lh: usize) -> usize { 0 }
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_dots_dirty(
+            &mut self,
+            _fb: &[u32],
+            _ox: usize,
+            _oy: usize,
+            _bw: usize,
+            _bh: usize,
+            _lcd: &[u16],
+            _lw: usize,
+            _lh: usize,
+            _scale: usize,
+        ) -> Option<usize> {
+            None
+        }
+        pub fn hud_needs_upload(&self, _gen: u64, _rect: (usize, usize, usize, usize)) -> bool { false }
+        pub fn banner_uploaded(&self) -> bool { true }
+        pub fn upload_hud_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize, _gen: u64) -> usize { 0 }
+        pub fn upload_banner_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize) -> usize { 0 }
+        pub fn upload_ui_full(&mut self, _fb: &[u32]) -> usize { 0 }
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_game_scene(
+            &self,
+            _backdrop: u32,
+            _bezel_line: u32,
+            _ox: i32,
+            _oy: i32,
+            _lw: usize,
+            _lh: usize,
+            _scale: usize,
+            _use_dots: bool,
+            _show_banner: bool,
+            _show_hud: bool,
+        ) {}
+        pub fn draw_ui_scene(&self) {}
+        pub fn swap_buffers(&self) {}
+        pub fn wait_idle(&self) {}
+    }
+}
+
+pub use gpu_impl::GpuDisplay;
 
 // ---------------------------------------------------------------------------
 // Controls

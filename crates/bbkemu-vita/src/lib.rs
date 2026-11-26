@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.65";
+const BUILD_TAG: &str = "BBKEMU V0.70";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -133,10 +133,11 @@ struct AppState {
     buttons: ButtonMap,
     /// Buffer being drawn into this frame.
     frame_fb: FrameBuffer,
-    /// Buffer currently on screen. Presenting the buffer we are about to
-    /// overwrite makes the display hardware scan out a half-drawn image, which
-    /// shows up as flicker on every screen change.
+    /// Buffer currently on screen (CPU display fallback) or clean HUD/banner
+    /// scratch canvas when the sceGxm GPU compositor is active.
     fb_front: FrameBuffer,
+    /// Triple-buffered sceGxm hardware compositor (`Some` on Vita hardware).
+    gpu: Option<GpuDisplay>,
     audio_ring: Arc<Pcm16Ring>,
     audio_stop: Arc<AtomicBool>,
     audio_paused: Arc<AtomicBool>,
@@ -506,8 +507,12 @@ fn app_new() -> Option<Box<AppState>> {
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
     load_firmware(&mut emu, model);
 
-    let frame_fb = FrameBuffer::new().ok()?;
-    let fb_front = FrameBuffer::new().ok()?;
+    let gpu = GpuDisplay::new();
+    let (frame_fb, fb_front) = if gpu.is_some() {
+        (FrameBuffer::new_staging(), FrameBuffer::new_staging())
+    } else {
+        (FrameBuffer::new().ok()?, FrameBuffer::new().ok()?)
+    };
 
     let audio_ring = Arc::new(Pcm16Ring::new(4096));
     let audio_stop = Arc::new(AtomicBool::new(false));
@@ -534,6 +539,7 @@ fn app_new() -> Option<Box<AppState>> {
         buttons: ButtonMap::default(),
         frame_fb,
         fb_front,
+        gpu,
         audio_ring,
         audio_stop,
         audio_paused,
@@ -989,6 +995,9 @@ fn run_frame(state: &mut AppState) {
     if power_suspended {
         state.audio_paused.store(true, Ordering::Release);
         state.audio_ring.clear();
+        if let Some(ref gpu) = state.gpu {
+            gpu.wait_idle();
+        }
         let _ = save_progress(state);
     }
     if power_resumed || clock_jumped {
@@ -1071,44 +1080,48 @@ fn run_frame(state: &mut AppState) {
     let t_render = now_micros();
     state.perf.audio += (t_render - t_audio) as u32;
 
-    // --- Render -----------------------------------------------------------
-    diag_mark("render");
-    let spans = render_and_plan(state);
-    let t_present = now_micros();
+    // --- Render + Present -------------------------------------------------
     let _ = t_render;
-    diag_mark("present");
+    if let Some(mut gpu) = state.gpu.take() {
+        render_and_present_gpu(state, &mut gpu, now_us / 1000);
+        state.gpu = Some(gpu);
+    } else {
+        diag_mark("render");
+        let spans = render_and_plan(state);
+        let t_present = now_micros();
+        diag_mark("present");
 
-    // --- Present + pacing --------------------------------------------------
-    // Order matters. sceDisplaySetFrameBuf(NEXTFRAME) installs the buffer at
-    // the *next* vblank, so the sequence has to be
-    //     paint -> hand over -> wait for the hand-over -> flip
-    // Waiting before handing over (what this used to do) makes the display
-    // latch the buffer one vblank late, which leaves the painter drawing into
-    // the buffer that is currently being scanned out: the LCD then shimmers
-    // exactly as reported. Painting, presenting and only then flipping keeps
-    // the write target off-screen in both semantics (NEXTFRAME on hardware,
-    // immediate switch on emulators).
-    let fb = SceDisplayFrameBuf {
-        p_base: state.frame_fb.scanout_spans(spans.as_ref()),
-        pitch: SCREEN_WIDTH as u32,
-        pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
-        width: SCREEN_WIDTH as u32,
-        height: SCREEN_HEIGHT as u32,
-        ..Default::default()
-    };
-    state.perf.written_px += state.frame_fb.last_written_pixels() as u64;
-    let display_result = display_set_frame_buf(&fb);
-    let t_wait = now_micros();
-    state.perf.present += (t_wait - t_present) as u32;
-    if display_result >= 0 {
-        display_wait_vblank_start();
-        let t_vblank = now_micros();
-        state.perf.wait += (t_vblank - t_wait) as u32;
-        // Only recycle the old front buffer after successful presentation.
-        std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
-        std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
-    } else if state.frames % 60 == 0 {
-        let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
+        // Order matters. sceDisplaySetFrameBuf(NEXTFRAME) installs the buffer at
+        // the *next* vblank, so the sequence has to be
+        //     paint -> hand over -> wait for the hand-over -> flip
+        // Waiting before handing over (what this used to do) makes the display
+        // latch the buffer one vblank late, which leaves the painter drawing into
+        // the buffer that is currently being scanned out: the LCD then shimmers
+        // exactly as reported. Painting, presenting and only then flipping keeps
+        // the write target off-screen in both semantics (NEXTFRAME on hardware,
+        // immediate switch on emulators).
+        let fb = SceDisplayFrameBuf {
+            p_base: state.frame_fb.scanout_spans(spans.as_ref()),
+            pitch: SCREEN_WIDTH as u32,
+            pixelformat: SCE_DISPLAY_PIXEL_FORMAT_A8B8G8R8,
+            width: SCREEN_WIDTH as u32,
+            height: SCREEN_HEIGHT as u32,
+            ..Default::default()
+        };
+        state.perf.written_px += state.frame_fb.last_written_pixels() as u64;
+        let display_result = display_set_frame_buf(&fb);
+        let t_wait = now_micros();
+        state.perf.present += (t_wait - t_present) as u32;
+        if display_result >= 0 {
+            display_wait_vblank_start();
+            let t_vblank = now_micros();
+            state.perf.wait += (t_vblank - t_wait) as u32;
+            // Only recycle the old front buffer after successful presentation.
+            std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+            std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
+        } else if state.frames % 60 == 0 {
+            let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
+        }
     }
 
     // Frame limiter. On hardware `sceDisplayWaitVblankStart` already paces the
@@ -1660,6 +1673,185 @@ fn truncate_chars(s: &str, max: usize) -> String {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+
+/// Render and present one frame through the triple-buffered sceGxm GPU path.
+///
+/// Steady-state gameplay uploads only the raw 159x96 RGB565 LCD (~30.5 KiB, or
+/// 0 bytes when unchanged) and lets SGX543MP4 draw the backdrop, bezel, scaled
+/// LCD quad, and cached HUD/banner overlays. Menus, touch keyboard, and toasts
+/// reuse the software compositor and upload one fullscreen ABGR texture so every
+/// UI widget stays pixel-identical without duplicating UI rasterization.
+fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u64) {
+    diag_mark("render");
+    if state.menu_open || state.keyboard_visible || state.ui.message_visible(now_ms) {
+        let _ = render_and_plan_at(state, now_ms);
+        // Invalidate Dots staging cache because software UI painted `frame_fb`.
+        state.frame_shown.layout = None;
+        state.frame_shown.lcd.clear();
+        let t_present = now_micros();
+        diag_mark("present");
+        let uploaded = gpu.upload_ui_full(&state.frame_fb);
+        gpu.draw_ui_scene();
+        let t_wait = now_micros();
+        state.perf.written_px += uploaded as u64;
+        state.perf.present += (t_wait - t_present) as u32;
+        gpu.swap_buffers();
+        let t_vblank = now_micros();
+        state.perf.wait += (t_vblank - t_wait) as u32;
+        return;
+    }
+
+    let hud_on = state.perf.auto || state.cfg.diagnostics;
+    if hud_on {
+        ensure_hud_cache(state);
+    }
+
+    state.emu.set_lcd_frame_dt_us(EMULATED_FRAME_US);
+    let ghost = ui_text::ghost_frames(state.cfg.ghosting);
+    let t0 = now_micros();
+    state.emu.render_lcd_with_orientation(&mut state.lcd_buf, ghost);
+    let t1 = now_micros();
+    state.perf.decode += (t1 - t0) as u32;
+
+    let landscape = state.cfg.landscape;
+    let (lw, lh) = lcd_dims(landscape);
+    let scale = (state.cfg.scale as usize).clamp(1, max_scale(landscape));
+    let (ox_i, oy_i, _, _) = lcd_rect(landscape, scale as u8);
+    let ox = ox_i as usize;
+    let oy = oy_i as usize;
+    let seams = matches!(state.cfg.render, ScreenFilter::Dots) && scale >= 3;
+    let show_banner = now_ms < 6000;
+
+    let mut use_dots = false;
+    let mut uploaded_px = 0usize;
+
+    let t_blt = now_micros();
+    if seams {
+        let layout = frame_layout(state);
+        if state.frame_shown.layout == layout && state.frame_shown.lcd.len() == state.lcd_buf.len() {
+            let mut dirty_lcd = [false; 160];
+            let mut any_dirty = false;
+            for y in 0..lh {
+                let line = y * lw..(y + 1) * lw;
+                if state.lcd_buf[line.clone()] != state.frame_shown.lcd[line] {
+                    dirty_lcd[y] = true;
+                    if y > 0 {
+                        dirty_lcd[y - 1] = true;
+                    }
+                    any_dirty = true;
+                }
+            }
+            if any_dirty {
+                blit_blocks_dirty(
+                    &mut state.frame_fb,
+                    &state.lcd_buf,
+                    lw,
+                    lh,
+                    ox,
+                    oy,
+                    scale,
+                    true,
+                    Some(&dirty_lcd[..lh]),
+                    &mut state.blit,
+                );
+                for y in 0..lh {
+                    if dirty_lcd[y] {
+                        let line = y * lw..(y + 1) * lw;
+                        state.frame_shown.lcd[line.clone()].copy_from_slice(&state.lcd_buf[line]);
+                    }
+                }
+            }
+        } else {
+            blit_blocks_dirty(
+                &mut state.frame_fb,
+                &state.lcd_buf,
+                lw,
+                lh,
+                ox,
+                oy,
+                scale,
+                true,
+                None,
+                &mut state.blit,
+            );
+            state.frame_shown.layout = layout;
+            state.frame_shown.lcd.clear();
+            state.frame_shown.lcd.extend_from_slice(&state.lcd_buf);
+        }
+    }
+    let t_chr = now_micros();
+    state.perf.blit += (t_chr - t_blt) as u32;
+
+    if show_banner && !gpu.banner_uploaded() {
+        let msg = ui_text::banner(BUILD_TAG);
+        let w = (ui_helpers::text_width(&msg, 2) + 20).max(0) as usize;
+        ui_helpers::fill_rect(&mut state.fb_front, 8, 8, w as i32, 34, 0xFF000000);
+        ui_helpers::draw_text(&mut state.fb_front, 18, 16, &msg, 0xFFFFC857, 2);
+        uploaded_px += gpu.upload_banner_rect(&state.fb_front, 8, 8, w, 34);
+    }
+    if hud_on {
+        let (hx0, hy0, hx1, hy1) = state.hud_cache.rect;
+        let rect = (
+            hx0.max(0) as usize,
+            hy0.max(0) as usize,
+            (hx1 - hx0).max(0) as usize,
+            (hy1 - hy0).max(0) as usize,
+        );
+        if gpu.hud_needs_upload(state.hud_cache.gen, rect) {
+            let _ = draw_overlay_lines(&mut state.fb_front, &state.hud_cache.lines);
+            uploaded_px += gpu.upload_hud_rect(
+                &state.fb_front,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                state.hud_cache.gen,
+            );
+        }
+    }
+    let t_present = now_micros();
+    state.perf.chrome += (t_present - t_chr) as u32;
+
+    diag_mark("present");
+    if seams {
+        if let Some(px) = gpu.upload_dots_dirty(
+            &state.frame_fb,
+            ox,
+            oy,
+            lw * scale,
+            lh * scale,
+            &state.lcd_buf,
+            lw,
+            lh,
+            scale,
+        ) {
+            uploaded_px += px;
+            use_dots = true;
+        }
+    }
+    if !use_dots {
+        uploaded_px += gpu.upload_lcd_rgb565(&state.lcd_buf, lw, lh);
+    }
+
+    gpu.draw_game_scene(
+        state.ui.skin.panel_backdrop,
+        state.ui.skin.line,
+        ox_i,
+        oy_i,
+        lw,
+        lh,
+        scale,
+        use_dots,
+        show_banner,
+        hud_on,
+    );
+    let t_wait = now_micros();
+    state.perf.written_px += uploaded_px as u64;
+    state.perf.present += (t_wait - t_present) as u32;
+    gpu.swap_buffers();
+    let t_vblank = now_micros();
+    state.perf.wait += (t_vblank - t_wait) as u32;
+}
 
 /// Render the current frame into `state.frame_fb` and return the dirty CDRAM
 /// column spans to copy (`None` = full screen), updating `state.frame_shown`.
