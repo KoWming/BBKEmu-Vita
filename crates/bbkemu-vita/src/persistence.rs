@@ -53,30 +53,118 @@ fn snapshot_path(root: &Path, game: &str, model: &str, slot: Option<u8>) -> Path
 const SRAM_LIMIT: u64 = 64 * 1024;
 const SNAPSHOT_LIMIT: u64 = 4 * 1024 * 1024;
 
-fn read_owned(path: PathBuf, game: &str, limit: u64) -> Option<Vec<u8>> {
-    let file = fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > limit { return None; }
-    let (owner, payload) = decode_save(&bytes)?;
-    (owner == game && !payload.is_empty()).then(|| payload.to_vec())
+/// Companion temp/backup paths that preserve the full filename so `.sram`,
+/// `.state` and `.state1..3` never share a `.tmp` or `.bak` sibling.
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
-fn write_owned(path: PathBuf, game: &str, payload: &[u8]) -> io::Result<()> {
+fn tmp_path(path: &Path) -> PathBuf {
+    sibling_path(path, ".tmp")
+}
+
+fn bak_path(path: &Path) -> PathBuf {
+    sibling_path(path, ".bak")
+}
+
+enum ReadStatus {
+    /// Valid envelope matching `game` with a non-empty payload.
+    Payload(Vec<u8>),
+    /// Valid envelope matching `game` with an empty payload (intentional
+    /// invalidation, e.g. after BRK) — must not fall back to `.bak`.
+    Tombstone,
+    /// File missing, oversized, unreadable, or corrupt/wrong owner.
+    MissingOrCorrupt,
+}
+
+fn try_read_owned(path: &Path, game: &str, limit: u64) -> ReadStatus {
+    let Ok(file) = fs::File::open(path) else {
+        return ReadStatus::MissingOrCorrupt;
+    };
+    let mut bytes = Vec::new();
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() {
+        return ReadStatus::MissingOrCorrupt;
+    }
+    if bytes.len() as u64 > limit {
+        return ReadStatus::MissingOrCorrupt;
+    }
+    let Some((owner, payload)) = decode_save(&bytes) else {
+        return ReadStatus::MissingOrCorrupt;
+    };
+    if owner != game {
+        return ReadStatus::MissingOrCorrupt;
+    }
+    if payload.is_empty() {
+        ReadStatus::Tombstone
+    } else {
+        ReadStatus::Payload(payload.to_vec())
+    }
+}
+
+fn read_owned(path: PathBuf, game: &str, limit: u64) -> Option<Vec<u8>> {
+    match try_read_owned(&path, game, limit) {
+        ReadStatus::Payload(data) => Some(data),
+        ReadStatus::Tombstone => None,
+        ReadStatus::MissingOrCorrupt => {
+            // Vita newlib's `_rename_r` removes the target before calling
+            // `sceIoRename`, so a crash or power loss mid-replace can leave
+            // only `<path>.bak`. Recover it seamlessly.
+            match try_read_owned(&bak_path(&path), game, limit) {
+                ReadStatus::Payload(data) => Some(data),
+                ReadStatus::Tombstone | ReadStatus::MissingOrCorrupt => None,
+            }
+        }
+    }
+}
+
+fn write_owned(path: &Path, game: &str, payload: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    atomic_write(&path, &encode_save(game, payload))
+    atomic_write(path, &encode_save(game, payload))
 }
 
+/// Crash-safe file replacement that remains safe even on PSVita, where
+/// newlib's `rename(src, dst)` calls `sceIoRemove(dst)` followed by
+/// `sceIoRename(src, dst)`.
+///
+/// Sequence:
+/// 1. Write and `sync_all` the complete new bytes into `<path>.tmp`.
+/// 2. If `<path>` exists, move it aside to `<path>.bak` (preserving the old
+///    valid file on disk before `<path>` is replaced).
+/// 3. Rename `<path>.tmp` into `<path>`. If that fails, restore `<path>.bak`.
+/// 4. Remove `<path>.bak` once `<path>` is in place.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // Single producer (the UI thread), same filesystem for atomic rename.
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_path(path);
+    let bak = bak_path(path);
     let mut file = fs::File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(tmp, path)
+
+    let had_prev = path.is_file();
+    if had_prev {
+        let _ = fs::remove_file(&bak);
+        if let Err(err) = fs::rename(path, &bak) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        if had_prev {
+            let _ = fs::rename(&bak, path);
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if had_prev {
+        let _ = fs::remove_file(&bak);
+    }
+    Ok(())
 }
 
 pub(crate) fn read_save(root: &Path, game: &str, model: &str, snapshot: bool) -> Option<Vec<u8>> {
@@ -85,7 +173,7 @@ pub(crate) fn read_save(root: &Path, game: &str, model: &str, snapshot: bool) ->
 }
 
 pub(crate) fn write_save(root: &Path, game: &str, model: &str, snapshot: bool, payload: &[u8]) -> io::Result<()> {
-    write_owned(save_path(root, game, model, snapshot), game, payload)
+    write_owned(&save_path(root, game, model, snapshot), game, payload)
 }
 
 /// Read one manual save slot (`None` would be the automatic slot).
@@ -95,7 +183,7 @@ pub(crate) fn read_snapshot(root: &Path, game: &str, model: &str, slot: Option<u
 
 /// Write one manual save slot.
 pub(crate) fn write_snapshot(root: &Path, game: &str, model: &str, slot: Option<u8>, payload: &[u8]) -> io::Result<()> {
-    write_owned(snapshot_path(root, game, model, slot), game, payload)
+    write_owned(&snapshot_path(root, game, model, slot), game, payload)
 }
 
 /// Which save files one title owns: the battery-backed SRAM, the automatic
@@ -114,14 +202,18 @@ impl SaveSlots {
     }
 }
 
+fn slot_present(path: &Path) -> bool {
+    path.is_file() || bak_path(path).is_file()
+}
+
 /// Cheap probe: stats the files instead of reading them. The list badge runs
 /// it for every row on screen, and decoding whole snapshots to answer it would
 /// mean megabytes of ux0 traffic per menu frame.
 pub(crate) fn save_slots(root: &Path, game: &str, model: &str) -> SaveSlots {
     SaveSlots {
-        battery: save_path(root, game, model, false).is_file(),
-        auto: snapshot_path(root, game, model, None).is_file(),
-        manual: [1u8, 2, 3].map(|slot| snapshot_path(root, game, model, Some(slot)).is_file()),
+        battery: slot_present(&save_path(root, game, model, false)),
+        auto: slot_present(&snapshot_path(root, game, model, None)),
+        manual: [1u8, 2, 3].map(|slot| slot_present(&snapshot_path(root, game, model, Some(slot)))),
     }
 }
 
@@ -132,7 +224,8 @@ pub(crate) fn save_exists(root: &Path, game: &str, model: &str) -> bool {
 /// Envelope size of a slot, shown by the save menu. `None` when nothing has
 /// been written there yet.
 pub(crate) fn snapshot_size(root: &Path, game: &str, model: &str, slot: Option<u8>) -> Option<u64> {
-    let meta = fs::metadata(snapshot_path(root, game, model, slot)).ok()?;
+    let path = snapshot_path(root, game, model, slot);
+    let meta = fs::metadata(&path).or_else(|_| fs::metadata(bak_path(&path))).ok()?;
     meta.is_file().then_some(meta.len())
 }
 
@@ -256,8 +349,32 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("saved.state");
         atomic_write(&path, b"valid").unwrap();
-        fs::create_dir(path.with_extension("tmp")).unwrap();
+        fs::create_dir(tmp_path(&path)).unwrap();
         assert!(atomic_write(&path, b"new").is_err());
         assert_eq!(fs::read(path).unwrap(), b"valid");
+    }
+
+    #[test]
+    fn recovers_from_bak_when_primary_missing_or_corrupt() {
+        let dir = TempDir::new();
+        write_save(&dir.0, "A.gam", "a4980", false, b"good-sram").unwrap();
+        let primary = save_path(&dir.0, "A.gam", "a4980", false);
+        let backup = bak_path(&primary);
+
+        // Simulate Vita crash between rename(primary -> bak) and rename(tmp -> primary).
+        fs::rename(&primary, &backup).unwrap();
+        assert!(save_slots(&dir.0, "A.gam", "a4980").battery);
+        assert_eq!(read_save(&dir.0, "A.gam", "a4980", false).unwrap(), b"good-sram");
+
+        // Simulate truncated/corrupt primary while bak holds the previous save.
+        fs::write(&primary, b"corrupt").unwrap();
+        assert_eq!(read_save(&dir.0, "A.gam", "a4980", false).unwrap(), b"good-sram");
+
+        // Tombstone (empty payload after BRK) must NOT resurrect stale bak.
+        let state_primary = save_path(&dir.0, "A.gam", "a4980", true);
+        write_save(&dir.0, "A.gam", "a4980", true, b"old-state").unwrap();
+        fs::copy(&state_primary, bak_path(&state_primary)).unwrap();
+        write_save(&dir.0, "A.gam", "a4980", true, b"").unwrap();
+        assert_eq!(read_save(&dir.0, "A.gam", "a4980", true), None);
     }
 }

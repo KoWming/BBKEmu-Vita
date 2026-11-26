@@ -57,9 +57,10 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.64";
-/// Audio pump: 2 x 64-frame blocks at 44100 Hz (~2.9 ms each).
-const AUDIO_BLOCK_FRAMES: usize = 64;
+const BUILD_TAG: &str = "BBKEMU V0.65";
+/// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
+/// and mutex wakeups than 64-frame blocks while keeping low latency).
+const AUDIO_BLOCK_FRAMES: usize = 256;
 const AUDIO_SAMPLE_RATE: u32 = 44100;
 
 // ---------------------------------------------------------------------------
@@ -126,7 +127,7 @@ impl ProbeCache {
 }
 
 struct AppState {
-    emu: Emulator,
+    emu: Box<Emulator>,
     cfg: Config,
     ui: Ui,
     buttons: ButtonMap,
@@ -136,11 +137,20 @@ struct AppState {
     /// overwrite makes the display hardware scan out a half-drawn image, which
     /// shows up as flicker on every screen change.
     fb_front: FrameBuffer,
-    audio_ring: Arc<AudioRing>,
+    audio_ring: Arc<Pcm16Ring>,
     audio_stop: Arc<AtomicBool>,
     audio_paused: Arc<AtomicBool>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
-    audio_port: SceUID,
+    /// Heap-backed stereo PCM16 scratch buffer for one 60 Hz audio frame.
+    audio_scratch: Box<[i16; 735 * 2]>,
+    /// Precomputed touch-keyboard hit-test table (avoids per-frame Vec alloc).
+    touch_keys: Vec<TouchKey>,
+    /// Registered Vita power-event callback id (`-1` when unavailable).
+    power_cb: SceUID,
+    /// Last `emu.flash_write_count()` persisted to battery SRAM (`sram.bin`).
+    sram_flushed_writes: u64,
+    /// Timestamp of the last battery SRAM flush (rate-limits auto-flushes).
+    sram_last_flush_us: u64,
     last_frame_us: u64,
     /// Measured frame period, fed to the LCD ghosting model so the trail
     /// fades over a fixed number of milliseconds rather than frames.
@@ -192,7 +202,7 @@ struct AppState {
     /// test needs it before the next compose can rebuild the panel.
     menu_primary: String,
     /// Scratch rows for the LCD upscale, reused instead of re-allocated.
-    blit: BlitScratch,
+    blit: Box<BlitScratch>,
     /// Per-stage frame cost, shown by the diagnostics HUD.
     perf: Perf,
     /// ARM/BUS clock in MHz the kernel granted at startup (0 on host builds).
@@ -205,8 +215,8 @@ struct AppState {
     save_from_game: bool,
     /// What the display blocks of `frame_fb` / `fb_front` currently show.
     /// Swapped together with the buffers.
-    frame_shown: Shown,
-    front_shown: Shown,
+    frame_shown: Box<Shown>,
+    front_shown: Box<Shown>,
     /// Cached performance HUD lines and bounding box, rebuilt only on window
     /// boundaries or when displayed settings change.
     hud_cache: HudCache,
@@ -479,8 +489,9 @@ const GAMES_DIR: &str = "ux0:/data/bbkemu/games";
 // Startup / shutdown
 // ---------------------------------------------------------------------------
 
-/// Full init. Returns the boxed app state; call `run_frame` repeatedly.
-fn app_new() -> Box<AppState> {
+/// Full init. Returns the boxed app state, or `None` if framebuffer allocation
+/// fails; call `run_frame` repeatedly.
+fn app_new() -> Option<Box<AppState>> {
     crate::vita::ensure_data_dir();
     io_mkdir("ux0:/data/bbkemu/saves");
     io_mkdir(GAMES_DIR);
@@ -488,45 +499,51 @@ fn app_new() -> Box<AppState> {
     let cfg = Config::load();
     // One probe at startup is fine; the render loop uses the cached answer.
     let model = cfg.model.resolve(Path::new(FIRMWARE_4988_OS).exists());
-    let mut emu = Emulator::new(model);
+    let mut emu = Emulator::new_boxed(model);
     emu.set_fast_step(true);
     emu.set_cpu_rate(cfg.cpu_rate);
     emu.set_lcd_orientation(core_orientation(cfg.landscape));
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
     load_firmware(&mut emu, model);
 
-    let audio_ring = Arc::new(AudioRing::new(4096));
+    let frame_fb = FrameBuffer::new().ok()?;
+    let fb_front = FrameBuffer::new().ok()?;
+
+    let audio_ring = Arc::new(Pcm16Ring::new(4096));
     let audio_stop = Arc::new(AtomicBool::new(false));
     let audio_paused = Arc::new(AtomicBool::new(true));
-    let audio_port = audio_out_open_port(
-        SCE_AUDIO_OUT_PORT_TYPE_BGM,
-        AUDIO_BLOCK_FRAMES as SceInt32,
-        AUDIO_SAMPLE_RATE as SceInt32,
-        SCE_AUDIO_OUT_MODE_STEREO,
+    let audio_port = audio_out_open_bgm(AUDIO_BLOCK_FRAMES, AUDIO_SAMPLE_RATE);
+    let audio_thread = spawn_audio_pump(
+        audio_port,
+        audio_ring.clone(),
+        audio_stop.clone(),
+        audio_paused.clone(),
     );
-    if audio_port >= 0 {
-        let vol = [SCE_AUDIO_MAX_VOLUME; 2];
-        let _ = audio_out_set_volume(audio_port, &vol);
-    }
-    let audio_thread = spawn_audio_pump(audio_port, audio_ring.clone(), audio_stop.clone(), audio_paused.clone());
 
     ctrl_set_sampling_mode(SCE_CTRL_MODE_DIGITAL);
     touch_set_sampling_state(SCE_TOUCH_PORT_FRONT, 1);
 
     let keys = touch_keyboard();
+    let ui = Ui::new(&keys);
+    let now_us = now_micros();
+    let power_cb = register_power_callback();
     let mut state = Box::new(AppState {
         emu,
-        ui: Ui::new(&keys),
+        ui,
         cfg,
         buttons: ButtonMap::default(),
-        frame_fb: FrameBuffer::new().expect("display back buffer allocation"),
-        fb_front: FrameBuffer::new().expect("display front buffer allocation"),
+        frame_fb,
+        fb_front,
         audio_ring,
         audio_stop,
         audio_paused,
         audio_thread,
-        audio_port,
-        last_frame_us: now_micros(),
+        audio_scratch: Box::new([0i16; 735 * 2]),
+        touch_keys: keys,
+        power_cb,
+        sram_flushed_writes: 0,
+        sram_last_flush_us: now_us,
+        last_frame_us: now_us,
         frame_dt_us: FRAME_US,
         lcd_buf: vec![0; 159 * 96],
         keyboard_visible: false,
@@ -555,11 +572,11 @@ fn app_new() -> Box<AppState> {
         menu_repeat_next_us: 0,
         prev_touch_down: false,
         menu_primary: String::new(),
-        blit: BlitScratch::default(),
+        blit: Box::new(BlitScratch::default()),
         overlay_rows: Vec::new(),
         save_from_game: false,
-        frame_shown: Shown::default(),
-        front_shown: Shown::default(),
+        frame_shown: Box::new(Shown::default()),
+        front_shown: Box::new(Shown::default()),
         hud_cache: HudCache::default(),
         perf: Perf::default(),
         clocks: request_max_clocks(),
@@ -571,7 +588,7 @@ fn app_new() -> Box<AppState> {
     // Boot into the game browser. Resuming the last game silently skipped the
     // list, which read as "the menu is gone"; START reopens it from a game.
     open_menu(&mut state);
-    state
+    Some(state)
 }
 
 /// Path of the A4988 OS ROM, used to resolve `ModelKind::Auto`.
@@ -629,7 +646,7 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     let model = state.model();
     // Stage the new machine before touching the active one. A failed load
     // must not destroy the paused game or leave UI and core flags disagreeing.
-    let mut emu = Emulator::new(model);
+    let mut emu = Emulator::new_boxed(model);
     emu.set_fast_step(true);
     emu.set_cpu_rate(state.cfg.cpu_rate);
     emu.set_timer_rate(state.cfg.timer_rate);
@@ -656,6 +673,8 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     emu.load_gam(&data).map_err(|e| ui_text::load_failed(&e.to_string()))?;
     if state.cfg.cheats { load_cheats(&mut emu, path); }
     state.emu = emu;
+    state.sram_flushed_writes = state.emu.flash_write_count();
+    state.sram_last_flush_us = now_micros();
     state.held_key = None;
     state.keyboard_visible = state.cfg.keyboard_on_boot;
     state.cfg.last_game = path.to_string();
@@ -667,6 +686,26 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Flush the 32 KiB battery SRAM window if the guest has written to flash
+/// since the last persistence checkpoint.
+fn flush_sram_if_dirty(state: &mut AppState, now_us: u64) -> std::io::Result<()> {
+    if !state.running_game || state.cfg.last_game.is_empty() {
+        return Ok(());
+    }
+    let writes = state.emu.flash_write_count();
+    if writes == state.sram_flushed_writes {
+        return Ok(());
+    }
+    let game = &state.cfg.last_game;
+    let model = state.emu.model().id;
+    let flash = &state.emu.cpu.memory().flash;
+    write_save(&state.save_dir, game, model, false, &flash[..0x8000])?;
+    state.sram_flushed_writes = writes;
+    state.sram_last_flush_us = now_us;
+    state.forget_save_probe();
+    Ok(())
+}
+
 /// Persist the flash save area + a full save state.
 fn save_progress(state: &mut AppState) -> std::io::Result<()> {
     if !state.running_game { return Ok(()); }
@@ -675,10 +714,17 @@ fn save_progress(state: &mut AppState) -> std::io::Result<()> {
     let model = state.emu.model().id;
     let flash = &state.emu.cpu.memory().flash;
     write_save(&state.save_dir, game, model, false, &flash[..0x8000])?;
-    let bytes = if state.emu.is_running() { state.emu.save_state().to_bytes() } else { Vec::new() };
+    let bytes = if state.emu.is_running() {
+        state.emu.save_state().try_to_bytes()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+    } else {
+        Vec::new()
+    };
     // Empty envelope invalidates any old resumable state after BRK. Merely
     // skipping a write would resurrect a much older play session next time.
     write_save(&state.save_dir, game, model, true, &bytes)?;
+    state.sram_flushed_writes = state.emu.flash_write_count();
+    state.sram_last_flush_us = now_micros();
     state.forget_save_probe();
     Ok(())
 }
@@ -810,12 +856,15 @@ fn save_to_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
     }
     let game = state.cfg.last_game.clone();
     let model = state.emu.model().id;
-    let bytes = state.emu.save_state().to_bytes();
+    let bytes = state.emu.save_state().try_to_bytes()
+        .map_err(|e| format!("存档失败: {e}"))?;
     let flash = state.emu.cpu.memory().flash[..0x8000].to_vec();
     write_save(&state.save_dir, &game, model, false, &flash)
         .map_err(|e| format!("存档失败: {e}"))?;
     persistence::write_snapshot(&state.save_dir, &game, model, Some(slot), &bytes)
         .map_err(|e| format!("存档失败: {e}"))?;
+    state.sram_flushed_writes = state.emu.flash_write_count();
+    state.sram_last_flush_us = now_micros();
     state.forget_save_probe();
     Ok(ui_text::saved_message(slot as usize))
 }
@@ -933,6 +982,22 @@ fn run_frame(state: &mut AppState) {
     let _ = ctrl_peek_buffer_positive(&mut ctrl);
     let buttons = ctrl.buttons;
     let mut touch_key = None;
+    // Handle Vita sleep/wake notifications and long wall-clock jumps.
+    let (power_suspended, power_resumed) = poll_power_events();
+    let clock_jumped =
+        state.last_frame_us != 0 && now_us.saturating_sub(state.last_frame_us) > 500_000;
+    if power_suspended {
+        state.audio_paused.store(true, Ordering::Release);
+        state.audio_ring.clear();
+        let _ = save_progress(state);
+    }
+    if power_resumed || clock_jumped {
+        state.clocks = request_max_clocks();
+        state.audio_ring.clear();
+        state.next_key_repeat_us = 0;
+        state.menu_repeat_next_us = 0;
+    }
+
     let mut menu_tap: Option<(i32, i32)> = None;
     let mut touch = SceTouchData::default();
     let touched = touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0;
@@ -945,8 +1010,11 @@ fn run_frame(state: &mut AppState) {
     }
     if state.keyboard_visible && !state.menu_open {
         if touched && touch.report_num > 0 {
-            let keys: Vec<TouchKey> = state.ui.keyboard.iter().map(|(k, _)| *k).collect();
-            touch_key = map_touch(&keys, touch.report[0].x.max(0) as u32, touch.report[0].y.max(0) as u32);
+            touch_key = map_touch(
+                &state.touch_keys,
+                touch.report[0].x.max(0) as u32,
+                touch.report[0].y.max(0) as u32,
+            );
         }
     }
     state.prev_touch_down = touched;
@@ -960,16 +1028,27 @@ fn run_frame(state: &mut AppState) {
     // --- Emulation --------------------------------------------------------
     if state.running_game && !state.menu_open {
         diag_mark("emulate");
+        if state.frames % 60 == 0 {
+            power_tick_disable_auto_suspend();
+        }
         let awake0 = state.emu.cpu.cycles();
         let flash0 = state.emu.flash_write_count();
         state.emu.run_frame();
         state.perf.awake += state.emu.cpu.cycles().wrapping_sub(awake0);
-        state.perf.flash_writes += state.emu.flash_write_count().wrapping_sub(flash0);
+        let flash_delta = state.emu.flash_write_count().wrapping_sub(flash0);
+        state.perf.flash_writes += flash_delta;
         // Exit-to-menu when the game soft-exits (BRK). Without the menu the
         // panel would freeze on the last frame and nothing on screen would say
         // the game had ended.
         if !state.emu.is_running() {
             quit_game(state);
+        } else if flash_delta == 0
+            && state.emu.flash_write_count() != state.sram_flushed_writes
+            && now_us.saturating_sub(state.sram_last_flush_us) >= 5_000_000
+        {
+            // Persist in-game battery SRAM once flash writes settle so closing
+            // the LiveArea card without using the in-app exit keeps progress.
+            let _ = flush_sram_if_dirty(state, now_us);
         }
     } else {
         // Still advance the frame counter for key repeat bookkeeping.
@@ -984,15 +1063,9 @@ fn run_frame(state: &mut AppState) {
     if state.audio_paused.swap(paused, Ordering::AcqRel) != paused { state.audio_ring.clear(); }
     if state.running_game && !state.menu_open {
         diag_mark("audio");
-        let mut mono = [0f32; 735];
-        state.emu.audio.mix_samples(&mut mono);
-        // Up-mix mono square wave into the stereo ring.
-        let mut stereo = [0f32; 735 * 2];
-        for (i, s) in mono.iter().enumerate() {
-            stereo[i * 2] = *s;
-            stereo[i * 2 + 1] = *s;
+        if state.emu.audio.mix_samples_i16_stereo(&mut *state.audio_scratch) {
+            state.audio_ring.push_stereo(&state.audio_scratch[..]);
         }
-        state.audio_ring.push_stereo(&stereo);
     }
 
     let t_render = now_micros();
@@ -1046,7 +1119,11 @@ fn run_frame(state: &mut AppState) {
     if elapsed < FRAME_US {
         delay_micros((FRAME_US - elapsed) as u32);
     }
-    let frame_total = now_micros().saturating_sub(now_us);
+    let frame_total = if power_suspended || power_resumed || clock_jumped {
+        FRAME_US
+    } else {
+        now_micros().saturating_sub(now_us)
+    };
     state.perf.idle += FRAME_US.saturating_sub(elapsed) as u32;
     state.perf.tick(frame_total);
     state.frames += 1;
@@ -1201,6 +1278,7 @@ fn leave_save_page(state: &mut AppState) {
 }
 
 fn open_menu(state: &mut AppState) {
+    let _ = flush_sram_if_dirty(state, now_micros());
     release_game_key(state);
     state.save_from_game = false;
     state.menu_open = true;
@@ -1444,9 +1522,10 @@ fn menu_activate(state: &mut AppState) {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| GAMES_DIR.to_string());
-        let browser = state.file_browser.as_mut().unwrap();
-        browser.cwd = parent;
-        refresh_browser(browser);
+        if let Some(browser) = state.file_browser.as_mut() {
+            browser.cwd = parent;
+            refresh_browser(browser);
+        }
         state.menu_index = 0;
         return;
     }
@@ -1457,9 +1536,10 @@ fn menu_activate(state: &mut AppState) {
     };
     let target = format!("{}/{}", browser.cwd, entry.name);
     if entry.is_dir {
-        let browser = state.file_browser.as_mut().unwrap();
-        browser.cwd = target;
-        refresh_browser(browser);
+        if let Some(browser) = state.file_browser.as_mut() {
+            browser.cwd = target;
+            refresh_browser(browser);
+        }
         state.menu_index = 0;
     } else {
         let path = target.clone();
@@ -1647,8 +1727,7 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
         && !state.frame_shown.had_transient
         && hud_compatible;
 
-    if incremental {
-        let now = layout.unwrap();
+    if let Some(now) = layout.filter(|_| incremental) {
         let (lw, lh) = lcd_dims(now.landscape);
         let (ox_i, oy_i, _, _) = lcd_rect(now.landscape, now.scale as u8);
         let scale = (now.scale as usize).clamp(1, max_scale(now.landscape));
@@ -2021,30 +2100,66 @@ fn diag_mark(stage: &'static str) {
 // Audio pump thread
 // ---------------------------------------------------------------------------
 
-fn spawn_audio_pump(port: SceUID, ring: Arc<AudioRing>, stop: Arc<AtomicBool>, paused: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
-    if port < 0 { return None; }
-    let thread = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
-        let mut block = vec![0f32; AUDIO_BLOCK_FRAMES * 2];
-        let mut pcm = vec![0i16; AUDIO_BLOCK_FRAMES * 2];
-        while !stop.load(Ordering::Acquire) {
-            ring.pop_stereo_into(&mut block);
-            if paused.load(Ordering::Acquire) { block.fill(0.0); }
-            convert_stereo_to_pcm16(&block, &mut pcm);
-            // SDK consumes signed 16-bit interleaved stereo, not f32 bytes.
-            if unsafe { audio_out_output(port, pcm.as_ptr().cast()) } < 0 { break; }
-        }
-    }).ok();
-    if thread.is_none() { audio_out_release_port(port); }
+fn spawn_audio_pump(
+    initial_port: SceUID,
+    ring: Arc<Pcm16Ring>,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if initial_port < 0 {
+        return None;
+    }
+    let thread = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut port = initial_port;
+            let mut pcm = vec![0i16; AUDIO_BLOCK_FRAMES * 2];
+            let mut retry_delay_us = 50_000u32;
+            while !stop.load(Ordering::Acquire) {
+                if paused.load(Ordering::Acquire) {
+                    delay_micros(16_000);
+                    continue;
+                }
+                if port < 0 {
+                    port = audio_out_open_bgm(AUDIO_BLOCK_FRAMES, AUDIO_SAMPLE_RATE);
+                    if port < 0 {
+                        delay_micros(retry_delay_us);
+                        retry_delay_us = (retry_delay_us.saturating_mul(2)).min(250_000);
+                        continue;
+                    }
+                    retry_delay_us = 50_000;
+                }
+                ring.pop_stereo_into(&mut pcm);
+                // SDK consumes signed 16-bit interleaved stereo. On Vita a
+                // sleep/LiveArea switch can invalidate the port or return a
+                // transient error: release & reopen instead of dying forever.
+                if unsafe { audio_out_output(port, pcm.as_ptr().cast()) } < 0 {
+                    audio_out_release_port(port);
+                    port = -1;
+                    delay_micros(retry_delay_us);
+                    retry_delay_us = (retry_delay_us.saturating_mul(2)).min(250_000);
+                } else {
+                    retry_delay_us = 50_000;
+                }
+            }
+            if port >= 0 {
+                audio_out_release_port(port);
+            }
+        })
+        .ok();
+    if thread.is_none() {
+        audio_out_release_port(initial_port);
+    }
     thread
 }
 
 impl Drop for AppState {
     fn drop(&mut self) {
         let _ = display_blackout();
+        unregister_power_callback(self.power_cb);
         self.audio_stop.store(true, Ordering::Release);
         if let Some(thread) = self.audio_thread.take() {
             let _ = thread.join();
-            audio_out_release_port(self.audio_port);
         }
     }
 }
@@ -2061,7 +2176,9 @@ static mut QUIT_REQUESTED: bool = false;
 pub extern "C" fn bbkemu_vita_start() -> i32 {
     unsafe {
         QUIT_REQUESTED = false;
-        let state = app_new();
+        let Some(state) = app_new() else {
+            return -1;
+        };
         diag_begin(state.cfg.diagnostics);
         APP_STATE = Some(state);
     }

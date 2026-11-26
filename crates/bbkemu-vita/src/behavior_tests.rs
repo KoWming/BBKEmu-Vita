@@ -4,18 +4,24 @@ use super::*;
 use persistence::tests::TempDir;
 
 pub(super) fn app(root: &Path) -> AppState {
-    let mut emu = Emulator::new(&bbkemu_core::model::MODEL_4980);
+    let mut emu = Emulator::new_boxed(&bbkemu_core::model::MODEL_4980);
     emu.set_fast_step(true);
     emu.cpu.memory_mut().set_bank(5, 0x20D);
     emu.cpu.memory_mut().flash[0xD500..0xD503].copy_from_slice(&[0x4C, 0x00, 0x55]);
     emu.cpu.set_pc(0x5500);
     emu.start();
+    let keys = touch_keyboard();
     AppState {
         emu, cfg: Config { last_game: "A.gam".into(), ..Config::default() },
-        ui: Ui::new(&touch_keyboard()), buttons: ButtonMap::default(),
+        ui: Ui::new(&keys), buttons: ButtonMap::default(),
         frame_fb: FrameBuffer::new().unwrap(), fb_front: FrameBuffer::new().unwrap(),
-        audio_ring: Arc::new(AudioRing::new(4096)), audio_port: -1,
+        audio_ring: Arc::new(Pcm16Ring::new(4096)),
         audio_stop: Arc::new(AtomicBool::new(false)), audio_paused: Arc::new(AtomicBool::new(true)), audio_thread: None,
+        audio_scratch: Box::new([0i16; 735 * 2]),
+        touch_keys: keys,
+        power_cb: -1,
+        sram_flushed_writes: 0,
+        sram_last_flush_us: 0,
         last_frame_us: 0, frame_dt_us: FRAME_US, lcd_buf: vec![0u16; 159 * 96],
         keyboard_visible: false,
         menu_open: false, menu_index: 0, menu_page: MenuPage::Games, settings_index: 0,
@@ -26,8 +32,10 @@ pub(super) fn app(root: &Path) -> AppState {
         held_key: None, input_blocked: 0, next_key_repeat_us: 0,
         menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
-        blit: BlitScratch::default(), perf: Perf::default(), clocks: (0, 0),
-        overlay_rows: Vec::new(), save_from_game: false, frame_shown: Shown::default(), front_shown: Shown::default(), hud_cache: HudCache::default(),
+        blit: Box::new(BlitScratch::default()), perf: Perf::default(), clocks: (0, 0),
+        overlay_rows: Vec::new(), save_from_game: false,
+        frame_shown: Box::new(Shown::default()), front_shown: Box::new(Shown::default()),
+        hud_cache: HudCache::default(),
     }
 }
 
@@ -544,4 +552,21 @@ fn square_in_game_opens_the_save_page_and_circle_returns_to_play() {
     // Still held after resuming: the blocked button must not leak in.
     process_input(&mut state, SCE_CTRL_CIRCLE, None, t + 64_000);
     assert_eq!(state.held_key, None);
+}
+
+#[test]
+fn opening_menu_flushes_dirty_battery_sram() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.cfg.last_game = format!("{GAMES_DIR}/RPG.gam");
+    state.emu.cpu.memory_mut().flash[0..8].copy_from_slice(b"SAVE1234");
+    // Simulate a guest flash write having happened since load.
+    state.sram_flushed_writes = state.emu.flash_write_count().wrapping_sub(1);
+
+    open_menu(&mut state);
+
+    let saved = read_save(&dir.0, &state.cfg.last_game, state.emu.model().id, false)
+        .expect("opening menu must flush dirty battery SRAM");
+    assert_eq!(&saved[..8], b"SAVE1234");
+    assert_eq!(state.sram_flushed_writes, state.emu.flash_write_count());
 }

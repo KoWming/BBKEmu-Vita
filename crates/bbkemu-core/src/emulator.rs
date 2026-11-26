@@ -68,6 +68,15 @@ pub struct Emulator {
     pc_trace_cap: usize,
     /// Opcode byte seen at each recorded PC, packed as `pc << 8 | opcode`.
     pc_trace_ops: VecDeque<u16>,
+    /// Heap-backed LCD RAM snapshot + decoded pixels + settled RGB565 cache.
+    /// Keeps `render_lcd_with_orientation` off 45 KiB stack buffers and skips
+    /// bit decoding / ghosting entirely on static frames.
+    lcd_ram_cache: Box<[u8; 0x0C00]>,
+    lcd_ram_valid: bool,
+    lcd_pixels: Box<[bool; 159 * 96]>,
+    lcd_rgb_cache: Box<[u16; 159 * 96]>,
+    lcd_scratch: Box<[u16; 159 * 96]>,
+    lcd_rgb_key: Option<(u16, u16, u8, LcdOrientation)>,
     /// Test only: step through the reference `mos6502` core instead.
     #[cfg(test)]
     reference_cpu: Option<Box<mos6502::cpu::CPU<Memory, mos6502::instruction::Nmos6502>>>,
@@ -76,6 +85,14 @@ pub struct Emulator {
     trace_hash: u64,
     #[cfg(test)]
     trace_steps: u64,
+}
+
+#[inline]
+fn boxed_array<T: Copy, const N: usize>(val: T) -> Box<[T; N]> {
+    let boxed: Box<[T]> = vec![val; N].into_boxed_slice();
+    debug_assert_eq!(boxed.len(), N);
+    // SAFETY: `boxed` has length `N`, matching `[T; N]`.
+    unsafe { Box::from_raw(Box::into_raw(boxed) as *mut [T; N]) }
 }
 
 struct HleFarCall {
@@ -112,6 +129,12 @@ impl Emulator {
             pc_trace: VecDeque::new(),
             pc_trace_cap: 0,
             pc_trace_ops: VecDeque::new(),
+            lcd_ram_cache: boxed_array(0),
+            lcd_ram_valid: false,
+            lcd_pixels: boxed_array(false),
+            lcd_rgb_cache: boxed_array(0),
+            lcd_scratch: boxed_array(0),
+            lcd_rgb_key: None,
             #[cfg(test)]
             reference_cpu: None,
             #[cfg(test)]
@@ -119,6 +142,12 @@ impl Emulator {
             #[cfg(test)]
             trace_steps: 0,
         }
+    }
+
+    /// Allocate a new emulator directly on the heap (avoids placing `Emulator`
+    /// on the caller's stack on memory-constrained targets like PSVita).
+    pub fn new_boxed(model: &'static BbkModel) -> Box<Self> {
+        Box::new(Self::new(model))
     }
 
     /// Create emulator with default model (A4980)
@@ -155,6 +184,9 @@ impl Emulator {
         self.input.set_min_repeat_interval(repeat_interval);
         self.cpu.memory_mut().reset_game();
         self.cpu.memory_mut().init();
+        self.lcd_ram_valid = false;
+        self.lcd_rgb_key = None;
+        self.lcd.clear();
         self.cpu.power_on();
         self.cpu.reset();
         self.run_os_init()?;
@@ -335,29 +367,38 @@ impl Emulator {
                 let check_irq = ((mem.ram[0x04] & mem.ram[0x23A] & 0x83)
                     | (mem.ram[0x05] & mem.ram[0x23B] & 0xEF))
                     != 0;
-                #[cfg(test)]
-                let (done, stop) = self.cpu.run_fast_batch(
-                    budget,
-                    check_irq,
-                    &mut self.trace_hash,
-                    &mut self.trace_steps,
-                );
-                #[cfg(not(test))]
-                let (done, stop) = self.cpu.run_fast_batch(budget, check_irq);
-                match stop {
-                    crate::cpu::BatchStop::Budget => done,
-                    crate::cpu::BatchStop::IrqReady | crate::cpu::BatchStop::Break => {
-                        self.handle_interrupts();
-                        done
-                    }
-                    crate::cpu::BatchStop::Brk
-                    | crate::cpu::BatchStop::CallGate
-                    | crate::cpu::BatchStop::LowPc
-                    | crate::cpu::BatchStop::InvalidOp => {
-                        if done > 0 {
+                if check_irq && (self.cpu.status() & 0x04) == 0 {
+                    // Unmasked IRQ already pending: run one instruction then service it.
+                    self.step()
+                } else {
+                    self.cpu.memory_mut().irq_masked_pending = check_irq;
+                    #[cfg(test)]
+                    let (done, stop) = self.cpu.run_fast_batch(
+                        budget,
+                        &mut self.trace_hash,
+                        &mut self.trace_steps,
+                    );
+                    #[cfg(not(test))]
+                    let (done, stop) = self.cpu.run_fast_batch(budget);
+                    self.cpu.memory_mut().irq_masked_pending = false;
+                    match stop {
+                        crate::cpu::BatchStop::Budget => done,
+                        crate::cpu::BatchStop::Break => {
+                            self.handle_interrupts();
                             done
-                        } else {
-                            self.step()
+                        }
+                        crate::cpu::BatchStop::SlowPage => {
+                            let s = self.step();
+                            if s == 0 { 0 } else { done + s }
+                        }
+                        crate::cpu::BatchStop::Brk
+                        | crate::cpu::BatchStop::CallGate
+                        | crate::cpu::BatchStop::InvalidOp => {
+                            if done > 0 {
+                                done
+                            } else {
+                                self.step()
+                            }
                         }
                     }
                 }
@@ -806,32 +847,44 @@ impl Emulator {
         self.lcd.set_frame_dt_us(dt_us);
     }
 
-    /// Render LCD to boolean buffer (true = foreground, false = background)
-    pub fn render_lcd_buffer(&mut self) -> [bool; 159 * 96] {
-        let mut pixels = [false; 159 * 96];
-
+    /// Decode LCD RAM into `self.lcd_pixels`, skipping work when `ram[0x0400..0x1000]`
+    /// has not changed since the previous decode. Returns `true` if decoded pixels updated.
+    fn decode_lcd_ram_cached(&mut self) -> bool {
         self.cpu.memory_mut().ram[0x400] = self.cpu.memory().ram[0x1000];
-        let ram = &self.cpu.memory().ram;
-        let mut v = 0x400;
+        let src = &self.cpu.memory().ram[0x0400..0x1000];
+        if self.lcd_ram_valid && src == &self.lcd_ram_cache[..] {
+            return false;
+        }
+        self.lcd_ram_cache.copy_from_slice(src);
+        let pixels = &mut *self.lcd_pixels;
+        let mut v = 0usize;
 
         for j in (-30i32..=65).rev() {
             let y = if j >= 0 { j } else { -j + 65 } as usize;
             for i in 1..20 {
-                decode_lcd_byte(&mut pixels, y, i * 8, ram[v]);
+                decode_lcd_byte(pixels, y, i * 8, src[v]);
                 v += 1;
             }
             v += 13;
         }
 
-        v = 0x413;
+        v = 0x13;
         for j in (-30i32..=64).rev() {
             let y = if j >= 0 { j } else { -j + 65 } as usize;
-            decode_lcd_byte(&mut pixels, y, 0, ram[v]);
+            decode_lcd_byte(pixels, y, 0, src[v]);
             v += 32;
         }
-        decode_lcd_byte(&mut pixels, 65, 0, ram[0x0ff3]);
+        decode_lcd_byte(pixels, 65, 0, src[0x0bf3]);
 
-        pixels
+        self.lcd_ram_valid = true;
+        self.lcd.mark_unsettled();
+        true
+    }
+
+    /// Render LCD to boolean buffer (true = foreground, false = background)
+    pub fn render_lcd_buffer(&mut self) -> [bool; 159 * 96] {
+        self.decode_lcd_ram_cached();
+        *self.lcd_pixels
     }
 
     /// Render LCD to RGB565 buffer.
@@ -841,13 +894,13 @@ impl Emulator {
     pub fn render_lcd(&mut self, buf: &mut [u16], ghosting: u8) {
         let mut theme = self.lcd_theme;
         theme.ghosting = ghosting;
-        let pixels = self.render_lcd_buffer();
+        self.decode_lcd_ram_cached();
 
         if theme.ghosting > 0 {
-            self.lcd.render_with_ghosting(buf, &pixels, &theme);
+            self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
         } else {
-            for i in 0..159 * 96 {
-                buf[i] = if pixels[i] { theme.fg } else { theme.bg };
+            for (dst, &lit) in buf.iter_mut().zip(self.lcd_pixels.iter()) {
+                *dst = if lit { theme.fg } else { theme.bg };
             }
         }
     }
@@ -855,35 +908,54 @@ impl Emulator {
     /// Render LCD to RGB565 buffer with orientation support. `ghosting` is
     /// the fade length in 60 Hz frames (0 disables the effect).
     pub fn render_lcd_with_orientation(&mut self, buf: &mut [u16], ghosting: u8) {
+        let pixels_changed = self.decode_lcd_ram_cached();
+        let key = (self.lcd_theme.bg, self.lcd_theme.fg, ghosting, self.lcd_orientation);
+        if !pixels_changed && self.lcd_rgb_key == Some(key) && (ghosting == 0 || self.lcd.is_settled()) {
+            buf[..159 * 96].copy_from_slice(&self.lcd_rgb_cache[..]);
+            return;
+        }
+
         let mut theme = self.lcd_theme;
         theme.ghosting = ghosting;
-        let pixels = self.render_lcd_buffer();
 
         match self.lcd_orientation {
             LcdOrientation::Portrait => {
                 if theme.ghosting > 0 {
-                    self.lcd.render_with_ghosting(buf, &pixels, &theme);
+                    self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
                 } else {
-                    for i in 0..159 * 96 {
-                        buf[i] = if pixels[i] { theme.fg } else { theme.bg };
+                    for (dst, &lit) in buf.iter_mut().zip(self.lcd_pixels.iter()) {
+                        *dst = if lit { theme.fg } else { theme.bg };
                     }
+                }
+                if ghosting == 0 || self.lcd.is_settled() {
+                    self.lcd_rgb_cache.copy_from_slice(&buf[..159 * 96]);
+                    self.lcd_rgb_key = Some(key);
+                } else {
+                    self.lcd_rgb_key = None;
                 }
             }
             LcdOrientation::Landscape => {
-                let mut portrait = [0u16; 159 * 96];
+                let portrait = &mut *self.lcd_scratch;
                 if theme.ghosting > 0 {
-                    self.lcd
-                        .render_with_ghosting(&mut portrait, &pixels, &theme);
+                    self.lcd.render_with_ghosting(portrait, &self.lcd_pixels, &theme);
                 } else {
-                    for i in 0..159 * 96 {
-                        portrait[i] = if pixels[i] { theme.fg } else { theme.bg };
+                    for (dst, &lit) in portrait.iter_mut().zip(self.lcd_pixels.iter()) {
+                        *dst = if lit { theme.fg } else { theme.bg };
                     }
                 }
                 // Rotate 90 degrees clockwise: portrait[y*159+x] -> buf[x*96+(95-y)]
                 for y in 0..96 {
+                    let row = y * 159;
+                    let col = 95 - y;
                     for x in 0..159 {
-                        buf[x * 96 + (95 - y)] = portrait[y * 159 + x];
+                        buf[x * 96 + col] = portrait[row + x];
                     }
+                }
+                if ghosting == 0 || self.lcd.is_settled() {
+                    self.lcd_rgb_cache.copy_from_slice(&buf[..159 * 96]);
+                    self.lcd_rgb_key = Some(key);
+                } else {
+                    self.lcd_rgb_key = None;
                 }
             }
         }
@@ -999,6 +1071,9 @@ impl Emulator {
             return_pc: c.return_pc, banks: c.banks,
         }).collect();
         self.input = state.runtime.input.clone();
+        self.lcd_ram_valid = false;
+        self.lcd_rgb_key = None;
+        self.lcd.mark_unsettled();
         Ok(())
     }
 

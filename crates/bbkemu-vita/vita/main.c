@@ -8,7 +8,16 @@
 
 #include <psp2/kernel/processmgr.h>
 #include <psp2/display.h>
+#include <psp2/types.h>
 #include <stdint.h>
+
+/* Explicit Vita runtime resource budgets:
+ * - 1 MiB main thread stack (explicitly sized so startup/save paths never
+ *   approach the default stack ceiling)
+ * - 64 MiB newlib heap (covers ROM/flash/save buffers while leaving physical
+ *   memory available for display and future GPU allocations). */
+const SceSize sceUserMainThreadStackSize = 1 * 1024 * 1024;
+unsigned int _newlib_heap_size_user = 64 * 1024 * 1024;
 
 int bbkemu_vita_start(void);
 void bbkemu_vita_frame(void);

@@ -105,11 +105,16 @@ impl SaveState {
         Ok(())
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Serialize the snapshot without panicking on allocator or encoder errors.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = MAGIC.to_vec();
+        bytes.extend(bincode::serialize(self)?);
+        Ok(bytes)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
         // The snapshot consists solely of bounded, serializable machine data.
-        bytes.extend(bincode::serialize(self).expect("machine snapshot serialization"));
-        bytes
+        self.try_to_bytes().expect("machine snapshot serialization")
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {

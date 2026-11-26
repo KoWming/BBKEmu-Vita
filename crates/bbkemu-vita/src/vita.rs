@@ -483,6 +483,17 @@ extern "C" {
     fn scePowerSetGpuXbarClockFrequency(freq: c_int) -> c_int;
     fn scePowerGetArmClockFrequency() -> c_int;
     fn scePowerGetBusClockFrequency() -> c_int;
+    fn scePowerRegisterCallback(cbid: SceUID) -> c_int;
+    fn scePowerUnregisterCallback(cbid: SceUID) -> c_int;
+    fn sceKernelCreateCallback(
+        name: *const u8,
+        attr: c_uint,
+        func: extern "C" fn(c_int, c_int, c_int, *mut c_void) -> c_int,
+        arg: *mut c_void,
+    ) -> SceUID;
+    fn sceKernelDeleteCallback(cbid: SceUID) -> c_int;
+    fn sceKernelCheckCallback() -> c_int;
+    fn sceKernelPowerTick(tick_type: c_int) -> c_int;
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -583,6 +594,29 @@ mod host_stubs {
     pub unsafe fn scePowerGetBusClockFrequency() -> c_int {
         unimplemented!("host build")
     }
+    pub unsafe fn scePowerRegisterCallback(_cbid: SceUID) -> c_int {
+        0
+    }
+    pub unsafe fn scePowerUnregisterCallback(_cbid: SceUID) -> c_int {
+        0
+    }
+    pub unsafe fn sceKernelCreateCallback(
+        _name: *const u8,
+        _attr: c_uint,
+        _func: extern "C" fn(c_int, c_int, c_int, *mut c_void) -> c_int,
+        _arg: *mut c_void,
+    ) -> SceUID {
+        -1
+    }
+    pub unsafe fn sceKernelDeleteCallback(_cbid: SceUID) -> c_int {
+        0
+    }
+    pub unsafe fn sceKernelCheckCallback() -> c_int {
+        0
+    }
+    pub unsafe fn sceKernelPowerTick(_tick_type: c_int) -> c_int {
+        0
+    }
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -621,13 +655,133 @@ pub fn request_max_clocks() -> (c_int, c_int) {
         scePowerSetArmClockFrequency(444);
         scePowerSetBusClockFrequency(222);
         scePowerSetGpuClockFrequency(222);
-        scePowerSetGpuXbarClockFrequency(222);
+        // Hardware maximum for GPU Xbar on PSVita is 166 MHz (222 is rejected).
+        scePowerSetGpuXbarClockFrequency(166);
         (scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency())
     }
     #[cfg(not(target_os = "vita"))]
     {
         (0, 0)
     }
+}
+
+/// Prevent automatic display dim/suspend while a game is actively running.
+pub fn power_tick_disable_auto_suspend() {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        const SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND: c_int = 1;
+        let _ = sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+    }
+}
+
+#[cfg(target_os = "vita")]
+mod power_cb_state {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SCE_POWER_CB_AFTER_SYSTEM_RESUME: c_int = 0x0000_0080;
+    const SCE_POWER_CB_SYSTEM_SUSPEND: c_int = 0x0001_0000;
+    const SCE_POWER_CB_SYSTEM_RESUME: c_int = 0x0004_0000;
+    const SCE_POWER_CB_APP_RESUME: c_int = 0x0020_0000;
+    const SCE_POWER_CB_APP_SUSPEND: c_int = 0x0040_0000;
+
+    static SUSPENDED: AtomicBool = AtomicBool::new(false);
+    static RESUMED: AtomicBool = AtomicBool::new(false);
+
+    pub extern "C" fn callback(
+        _notify_id: c_int,
+        _notify_count: c_int,
+        power_info: c_int,
+        _common: *mut c_void,
+    ) -> c_int {
+        if (power_info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND)) != 0 {
+            SUSPENDED.store(true, Ordering::Release);
+        }
+        if (power_info
+            & (SCE_POWER_CB_SYSTEM_RESUME
+                | SCE_POWER_CB_APP_RESUME
+                | SCE_POWER_CB_AFTER_SYSTEM_RESUME))
+            != 0
+        {
+            RESUMED.store(true, Ordering::Release);
+        }
+        0
+    }
+
+    pub fn take_events() -> (bool, bool) {
+        (
+            SUSPENDED.swap(false, Ordering::AcqRel),
+            RESUMED.swap(false, Ordering::AcqRel),
+        )
+    }
+}
+
+/// Register a PSVita power-state callback so the frame loop notices sleep/wake
+/// transitions (flushing saves on suspend and re-requesting max clocks on wake).
+pub fn register_power_callback() -> SceUID {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let cbid = sceKernelCreateCallback(
+            b"bbkemu_pwr\0".as_ptr(),
+            0,
+            power_cb_state::callback,
+            std::ptr::null_mut(),
+        );
+        if cbid < 0 {
+            return -1;
+        }
+        if scePowerRegisterCallback(cbid) < 0 {
+            let _ = sceKernelDeleteCallback(cbid);
+            return -1;
+        }
+        cbid
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        -1
+    }
+}
+
+pub fn unregister_power_callback(cbid: SceUID) {
+    #[cfg(target_os = "vita")]
+    if cbid >= 0 {
+        unsafe {
+            let _ = scePowerUnregisterCallback(cbid);
+            let _ = sceKernelDeleteCallback(cbid);
+        }
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        let _ = cbid;
+    }
+}
+
+/// Dispatch pending kernel callbacks and return `(suspended, resumed)` flags.
+pub fn poll_power_events() -> (bool, bool) {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let _ = sceKernelCheckCallback();
+        power_cb_state::take_events()
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        (false, false)
+    }
+}
+
+/// Open a stereo BGM audio port and set its gain to maximum.
+pub fn audio_out_open_bgm(block_frames: usize, sample_rate: u32) -> SceUID {
+    let port = audio_out_open_port(
+        SCE_AUDIO_OUT_PORT_TYPE_BGM,
+        block_frames as SceInt32,
+        sample_rate as SceInt32,
+        SCE_AUDIO_OUT_MODE_STEREO,
+    );
+    if port >= 0 {
+        let vol = [SCE_AUDIO_MAX_VOLUME; 2];
+        let _ = audio_out_set_volume(port, &vol);
+    }
+    port
 }
 
 pub fn delay_micros(micros: u32) {
@@ -837,6 +991,75 @@ impl AudioRing {
     }
 }
 
+/// Bounded stereo signed-16-bit PCM ring buffer shared between the emulator
+/// main loop and the Vita audio pump thread. Avoids f32 conversion and lets
+/// silent frames skip locking entirely.
+pub struct Pcm16Ring {
+    state: std::sync::Mutex<Pcm16RingState>,
+}
+
+struct Pcm16RingState {
+    buf: Box<[[i16; 2]]>,
+    mask: usize,
+    write_pos: usize,
+    read_pos: usize,
+}
+
+impl Pcm16Ring {
+    /// `frames_power_of_two` counts stereo pairs; one slot marks empty/full.
+    pub fn new(frames_power_of_two: usize) -> Self {
+        let cap = frames_power_of_two.max(2).next_power_of_two();
+        Self {
+            state: std::sync::Mutex::new(Pcm16RingState {
+                buf: vec![[0; 2]; cap].into_boxed_slice(),
+                mask: cap - 1,
+                write_pos: 0,
+                read_pos: 0,
+            }),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.read_pos = s.write_pos;
+    }
+
+    /// Push interleaved `[L, R, ...]` signed 16-bit samples. Drops excess pairs
+    /// when full.
+    pub fn push_stereo(&self, samples: &[i16]) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = s.mask;
+        for pair in samples.chunks_exact(2) {
+            let next = (s.write_pos + 1) & mask;
+            if next == s.read_pos {
+                break;
+            }
+            let pos = s.write_pos;
+            s.buf[pos] = [pair[0], pair[1]];
+            s.write_pos = next;
+        }
+    }
+
+    /// Pop interleaved `[L, R, ...]` into `dst`, zero-filling any underrun tail.
+    pub fn pop_stereo_into(&self, dst: &mut [i16]) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = s.mask;
+        let mut written = 0;
+        for pair in dst.chunks_exact_mut(2) {
+            if s.read_pos == s.write_pos {
+                break;
+            }
+            let pos = s.read_pos;
+            let [l, r] = s.buf[pos];
+            pair[0] = l;
+            pair[1] = r;
+            s.read_pos = (pos + 1) & mask;
+            written += 2;
+        }
+        dst[written..].fill(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1169,23 @@ mod tests {
         }
         assert_eq!(unsafe { copy_rows_to_scanout(&src, dst.as_mut_ptr(), None) }, SCREEN_HEIGHT);
         assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn pcm16_ring_wraps_clears_and_zero_fills_underrun() {
+        let ring = Pcm16Ring::new(4); // 3 usable stereo frames
+        ring.push_stereo(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        let mut out = [99i16; 4];
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [10, 20, 30, 40]);
+        ring.push_stereo(&[90, 100, 110, 120]);
+        let mut out = [99i16; 8];
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [50, 60, 90, 100, 110, 120, 0, 0]);
+        ring.push_stereo(&[1, 2]);
+        ring.clear();
+        ring.pop_stereo_into(&mut out);
+        assert_eq!(out, [0; 8]);
     }
 
     #[test]

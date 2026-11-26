@@ -179,14 +179,17 @@ pub struct Memory {
     /// Transient read view: enabled for a single firmware source instruction only.
     pub(crate) picture_read_enabled: bool,
     /// Cached pointer to `self.ram.as_ptr()` for zero-bounds-check ZP/stack/bank2 paths.
-    ram_ptr: usize,
+    pub(crate) ram_ptr: usize,
     /// Direct 256-byte page read pointers (`0` = fall back to page-0/slow path).
-    read_pages: [usize; 256],
+    pub(crate) read_pages: [usize; 256],
     /// Direct 256-byte page write pointers (`0` = fall back to page-0/bank2/slow path).
-    write_pages: [usize; 256],
+    pub(crate) write_pages: [usize; 256],
     /// Set by guest writes to `SYSCON` (halt bit) or `IER`/`TIER` so a fast CPU
     /// batch exits immediately after the instruction to re-evaluate halt/IRQ state.
     pub(crate) batch_break: bool,
+    /// True when an interrupt source is currently pending while `FLAG_I` masks it;
+    /// lets `CLI`/`PLP`/`RTI` inside `run_fast_batch` break immediately once `I` clears.
+    pub(crate) irq_masked_pending: bool,
 }
 
 impl Default for Memory {
@@ -213,6 +216,7 @@ impl Memory {
             read_pages: [0; 256],
             write_pages: [0; 256],
             batch_break: false,
+            irq_masked_pending: false,
         };
         memory.refresh_pages();
         memory
@@ -229,6 +233,7 @@ impl Memory {
         self.picture_read = None;
         self.picture_read_enabled = false;
         self.batch_break = false;
+        self.irq_masked_pending = false;
         self.refresh_pages();
     }
 
@@ -962,17 +967,6 @@ impl Memory {
             self.after_direct_read(address);
         }
         value
-    }
-
-    /// Fast inline opcode fetch for `pc > DATA4` inside the batch CPU loop.
-    #[inline(always)]
-    pub(crate) fn fetch_opcode_fast(&mut self, pc: u16) -> u8 {
-        let base = unsafe { *self.read_pages.get_unchecked((pc >> 8) as usize) };
-        if base != 0 {
-            unsafe { *(base as *const u8).add((pc & 0xFF) as usize) }
-        } else {
-            self.get_byte(pc)
-        }
     }
 
     /// Fetch a 16-bit immediate/address operand at `pc` in one page-table

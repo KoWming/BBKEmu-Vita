@@ -177,12 +177,32 @@ const fn div255(x: u32) -> u32 {
     (x + 1 + (x >> 8)) >> 8
 }
 
+/// Allocate a fixed-size array directly on the heap without placing a copy on
+/// the caller's stack (keeps `Lcd::new` and `Emulator::new` off giant stack
+/// frames on PSVita).
+#[inline]
+fn boxed_array<T: Copy, const N: usize>(val: T) -> Box<[T; N]> {
+    let boxed: Box<[T]> = vec![val; N].into_boxed_slice();
+    debug_assert_eq!(boxed.len(), N);
+    // SAFETY: `boxed` was constructed with length `N`, so its allocation layout
+    // matches `[T; N]`.
+    unsafe { Box::from_raw(Box::into_raw(boxed) as *mut [T; N]) }
+}
+
 /// LCD framebuffer
 pub struct Lcd {
     /// Pixel buffer (true = foreground, false = background)
-    pixels: [bool; FRAMEBUFFER_SIZE],
+    pixels: Box<[bool; FRAMEBUFFER_SIZE]>,
     /// Ghosting effect accumulator, 0..=GHOST_STEPS
-    ghost: [u16; FRAMEBUFFER_SIZE],
+    ghost: Box<[u16; FRAMEBUFFER_SIZE]>,
+    /// Cached RGB565 LUTs for `(bg, fg)`, eliminating per-pixel 3-channel
+    /// blending in `render_with_ghosting`.
+    lut_colors: Option<(u16, u16)>,
+    rise_lut: Box<[u16; GHOST_LUT_LEN]>,
+    fall_lut: Box<[u16; GHOST_LUT_LEN]>,
+    /// True once every pixel's ghost accumulator has reached its endpoint
+    /// (`0` for off, `GHOST_STEPS` for on).
+    settled: bool,
     /// Time covered by the last rendered frame, used to advance the fade so
     /// its duration in milliseconds is frame-rate independent.
     frame_dt_us: u32,
@@ -203,8 +223,12 @@ impl Default for Lcd {
 impl Lcd {
     pub fn new() -> Self {
         Self {
-            pixels: [false; FRAMEBUFFER_SIZE],
-            ghost: [0; FRAMEBUFFER_SIZE],
+            pixels: boxed_array(false),
+            ghost: boxed_array(0),
+            lut_colors: None,
+            rise_lut: boxed_array(0),
+            fall_lut: boxed_array(0),
+            settled: false,
             frame_dt_us: 16_667,
             cursor_x: 0,
             cursor_y: 0,
@@ -212,10 +236,54 @@ impl Lcd {
         }
     }
 
+    fn ensure_lut(&mut self, bg: u16, fg: u16) {
+        if self.lut_colors == Some((bg, fg)) {
+            return;
+        }
+        let bg_r = expand5(bg >> 11);
+        let bg_g = expand6(bg >> 5);
+        let bg_b = expand5(bg);
+        let fg_r = expand5(fg >> 11);
+        let fg_g = expand6(fg >> 5);
+        let fg_b = expand5(fg);
+
+        for i in 0..GHOST_LUT_LEN {
+            let ra = GHOST_RISE[i] as u32;
+            let rinv = 255 - ra;
+            let rr = div255(bg_r * rinv + fg_r * ra);
+            let rg = div255(bg_g * rinv + fg_g * ra);
+            let rb = div255(bg_b * rinv + fg_b * ra);
+            self.rise_lut[i] =
+                (((rr as u16) >> 3) << 11) | (((rg as u16) >> 2) << 5) | ((rb as u16) >> 3);
+
+            let fa = GHOST_FALL[i] as u32;
+            let finv = 255 - fa;
+            let fr = div255(bg_r * finv + fg_r * fa);
+            let fg8 = div255(bg_g * finv + fg_g * fa);
+            let fb = div255(bg_b * finv + fg_b * fa);
+            self.fall_lut[i] =
+                (((fr as u16) >> 3) << 11) | (((fg8 as u16) >> 2) << 5) | ((fb as u16) >> 3);
+        }
+        self.lut_colors = Some((bg, fg));
+    }
+
+    /// True when the last ghosting pass had no pixel still fading.
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Mark the ghosting accumulator as needing another pass (e.g. LCD RAM changed).
+    #[inline]
+    pub fn mark_unsettled(&mut self) {
+        self.settled = false;
+    }
+
     /// Clear the entire display
     pub fn clear(&mut self) {
         self.pixels.fill(false);
         self.dirty = true;
+        self.settled = false;
     }
 
     /// Set a single pixel
@@ -223,6 +291,7 @@ impl Lcd {
         if (x as usize) < LCD_WIDTH && (y as usize) < LCD_HEIGHT {
             self.pixels[y as usize * LCD_WIDTH + x as usize] = color;
             self.dirty = true;
+            self.settled = false;
         }
     }
 
@@ -289,6 +358,7 @@ impl Lcd {
             self.pixels[FRAMEBUFFER_SIZE - offset..].fill(false);
         }
         self.dirty = true;
+        self.settled = false;
     }
 
     /// Render to RGB565 buffer for frontend display
@@ -345,12 +415,7 @@ impl Lcd {
         pixels: &[bool; FRAMEBUFFER_SIZE],
         theme: &LcdTheme,
     ) {
-        let bg_r = expand5(theme.bg >> 11);
-        let bg_g = expand6(theme.bg >> 5);
-        let bg_b = expand5(theme.bg);
-        let fg_r = expand5(theme.fg >> 11);
-        let fg_g = expand6(theme.fg >> 5);
-        let fg_b = expand5(theme.fg);
+        self.ensure_lut(theme.bg, theme.fg);
 
         let fall_span_us = theme.ghosting.max(1) as u64 * 16_667;
         // Both advances are derived from the measured frame period, so a fade
@@ -359,28 +424,44 @@ impl Lcd {
         let rise = (dt * GHOST_STEPS as u64 / (GHOST_RISE_FRAMES * 16_667)).clamp(1, GHOST_STEPS as u64) as u16;
         let fall = (dt * GHOST_STEPS as u64 / fall_span_us).clamp(1, 64) as u16;
 
-        for (i, pixel) in buf.iter_mut().enumerate().take(FRAMEBUFFER_SIZE) {
-            let g = &mut self.ghost[i];
-            let lit = pixels[i];
-            if lit {
-                if *g < GHOST_STEPS {
-                    *g = (*g + rise).min(GHOST_STEPS);
-                }
-            } else if *g > 0 {
-                *g = g.saturating_sub(fall);
-            }
+        let rise_lut = &*self.rise_lut;
+        let fall_lut = &*self.fall_lut;
+        let mut any_moving = false;
 
-            let a = if lit {
-                GHOST_RISE[*g as usize] as u32
+        for ((pixel, g), &lit) in buf
+            .iter_mut()
+            .zip(self.ghost.iter_mut())
+            .zip(pixels.iter())
+        {
+            if lit {
+                let next = if *g < GHOST_STEPS {
+                    let v = (*g + rise).min(GHOST_STEPS);
+                    *g = v;
+                    if v < GHOST_STEPS {
+                        any_moving = true;
+                    }
+                    v
+                } else {
+                    GHOST_STEPS
+                };
+                // SAFETY: `next <= GHOST_STEPS == GHOST_LUT_LEN - 1`.
+                *pixel = unsafe { *rise_lut.get_unchecked(next as usize) };
             } else {
-                GHOST_FALL[*g as usize] as u32
-            };
-            let inv = 255 - a;
-            let r = div255(bg_r * inv + fg_r * a);
-            let g8 = div255(bg_g * inv + fg_g * a);
-            let b = div255(bg_b * inv + fg_b * a);
-            *pixel = (((r as u16) >> 3) << 11) | (((g8 as u16) >> 2) << 5) | ((b as u16) >> 3);
+                let next = if *g > 0 {
+                    let v = g.saturating_sub(fall);
+                    *g = v;
+                    if v > 0 {
+                        any_moving = true;
+                    }
+                    v
+                } else {
+                    0
+                };
+                // SAFETY: `next <= GHOST_STEPS == GHOST_LUT_LEN - 1`.
+                *pixel = unsafe { *fall_lut.get_unchecked(next as usize) };
+            }
         }
+        self.settled = !any_moving;
     }
 
     /// Get pixel buffer reference
@@ -580,5 +661,38 @@ mod ghosting_tests {
         let at60 = frames_to_clear(16_667);
         let at30 = frames_to_clear(33_333);
         assert!(at30 * 2 <= at60 + 4, "30 fps cleared in {at30}, 60 fps in {at60}");
+    }
+
+    #[test]
+    fn ghost_lut_matches_reference_blend_and_tracks_settled() {
+        let mut lcd = Lcd::new();
+        for th in [LcdTheme::GREY, LcdTheme::GREEN, LcdTheme::BLUE, LcdTheme::YELLOW] {
+            lcd.ensure_lut(th.bg, th.fg);
+            let bg_r = expand5(th.bg >> 11);
+            let bg_g = expand6(th.bg >> 5);
+            let bg_b = expand5(th.bg);
+            let fg_r = expand5(th.fg >> 11);
+            let fg_g = expand6(th.fg >> 5);
+            let fg_b = expand5(th.fg);
+            for i in 0..GHOST_LUT_LEN {
+                for (alpha, got) in [(GHOST_RISE[i] as u32, lcd.rise_lut[i]), (GHOST_FALL[i] as u32, lcd.fall_lut[i])] {
+                    let inv = 255 - alpha;
+                    let r = div255(bg_r * inv + fg_r * alpha);
+                    let g = div255(bg_g * inv + fg_g * alpha);
+                    let b = div255(bg_b * inv + fg_b * alpha);
+                    let expected = (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3);
+                    assert_eq!(got, expected, "LUT mismatch at level {i}");
+                }
+            }
+        }
+        let lit = [true; FRAMEBUFFER_SIZE];
+        let mut buf = [0u16; FRAMEBUFFER_SIZE];
+        let th = theme(2);
+        lcd.render_with_ghosting(&mut buf, &lit, &th);
+        assert!(!lcd.is_settled(), "first rising frame should still be fading");
+        for _ in 0..10 {
+            lcd.render_with_ghosting(&mut buf, &lit, &th);
+        }
+        assert!(lcd.is_settled(), "accumulator should settle once all pixels hit endpoints");
     }
 }
