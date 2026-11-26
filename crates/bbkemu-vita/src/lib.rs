@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.70";
+const BUILD_TAG: &str = "BBKEMU V0.71";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -246,6 +246,8 @@ struct Layout {
     scale: u32,
     render: ScreenFilter,
     skin: ui::SkinPalette,
+    keyboard: bool,
+    pressed_key: Option<BbkKey>,
 }
 
 /// What one display block holds, as far as presentation is concerned.
@@ -315,8 +317,8 @@ fn plan_rows(
                 mark(top, bottom);
             }
             let (lw, lh) = lcd_dims(now.landscape);
-            let (_, oy, _, _) = lcd_rect(now.landscape, now.scale as u8);
-            let scale = (now.scale as usize).clamp(1, max_scale(now.landscape)) as i32;
+            let (_, oy, _, _) = lcd_rect_for(now.landscape, now.scale as u8, now.keyboard);
+            let scale = effective_scale(now.landscape, now.scale as u8, now.keyboard) as i32;
             let seams = matches!(now.render, ScreenFilter::Dots) && scale >= 3;
             for y in 0..lh {
                 let line = y * lw..(y + 1) * lw;
@@ -339,14 +341,18 @@ fn plan_rows(
     rows
 }
 
-/// Layout of the frame `render` just drew, or `None` when it was not a plain
-/// game frame (the menu and the touch keyboard repaint the whole block).
+/// Layout of the frame `render` just drew, or `None` when the menu covers the
+/// screen. Because the docked BBK 4988 keyboard surrounds the elevated LCD
+/// without overlapping it, steady-state gameplay with the keyboard visible can
+/// still use incremental LCD-only updates until a key press/release changes.
 fn frame_layout(state: &AppState) -> Option<Layout> {
-    (!state.menu_open && !state.keyboard_visible).then(|| Layout {
+    (!state.menu_open).then(|| Layout {
         landscape: state.cfg.landscape,
         scale: state.cfg.scale,
         render: state.cfg.render,
         skin: state.ui.skin,
+        keyboard: state.keyboard_visible,
+        pressed_key: if state.keyboard_visible { state.held_key } else { None },
     })
 }
 
@@ -1674,16 +1680,41 @@ fn truncate_chars(s: &str, max: usize) -> String {
 // Rendering
 // ---------------------------------------------------------------------------
 
+/// Stable cache key for the docked BBK 4988 keyboard background texture.
+fn keyboard_cache_key(state: &AppState, landscape: bool, scale: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let sk = state.ui.skin;
+    mix(&mut h, sk.panel_backdrop as u64);
+    mix(&mut h, sk.keyboard_bg as u64);
+    mix(&mut h, sk.keyboard_key as u64);
+    mix(&mut h, sk.keyboard_key_pressed as u64);
+    mix(&mut h, sk.panel_head as u64);
+    mix(&mut h, sk.line as u64);
+    mix(&mut h, sk.primary as u64);
+    mix(&mut h, sk.menu_sel as u64);
+    mix(&mut h, sk.track as u64);
+    mix(&mut h, sk.accent as u64);
+    mix(&mut h, landscape as u64);
+    mix(&mut h, scale as u64);
+    mix(&mut h, state.held_key.map_or(0xFF, |k| k as u64));
+    h
+}
+
 /// Render and present one frame through the triple-buffered sceGxm GPU path.
 ///
-/// Steady-state gameplay uploads only the raw 159x96 RGB565 LCD (~30.5 KiB, or
-/// 0 bytes when unchanged) and lets SGX543MP4 draw the backdrop, bezel, scaled
-/// LCD quad, and cached HUD/banner overlays. Menus, touch keyboard, and toasts
-/// reuse the software compositor and upload one fullscreen ABGR texture so every
-/// UI widget stays pixel-identical without duplicating UI rasterization.
+/// Steady-state gameplay (both full-screen and with the non-overlapping docked
+/// BBK 4988 keyboard open) uploads only the raw 159x96 RGB565 LCD (~30.5 KiB,
+/// or 0 bytes when unchanged) and lets SGX543MP4 draw the backdrop/bezel (or
+/// cached keyboard housing), scaled LCD quad, and cached HUD/banner overlays.
+/// Menus and toasts reuse the software compositor so every UI widget stays
+/// pixel-identical without duplicating UI rasterization.
 fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u64) {
     diag_mark("render");
-    if state.menu_open || state.keyboard_visible || state.ui.message_visible(now_ms) {
+    if state.menu_open || state.ui.message_visible(now_ms) {
         let _ = render_and_plan_at(state, now_ms);
         // Invalidate Dots staging cache because software UI painted `frame_fb`.
         state.frame_shown.layout = None;
@@ -1714,9 +1745,10 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
     state.perf.decode += (t1 - t0) as u32;
 
     let landscape = state.cfg.landscape;
+    let keyboard = state.keyboard_visible;
     let (lw, lh) = lcd_dims(landscape);
-    let scale = (state.cfg.scale as usize).clamp(1, max_scale(landscape));
-    let (ox_i, oy_i, _, _) = lcd_rect(landscape, scale as u8);
+    let scale = effective_scale(landscape, state.cfg.scale as u8, keyboard);
+    let (ox_i, oy_i, _, _) = lcd_rect_for(landscape, state.cfg.scale as u8, keyboard);
     let ox = ox_i as usize;
     let oy = oy_i as usize;
     let seams = matches!(state.cfg.render, ScreenFilter::Dots) && scale >= 3;
@@ -1809,10 +1841,28 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
             );
         }
     }
+    // Docked keyboard background: rasterize into `fb_front` only when the
+    // keyboard opens, skin/layout changes, or a key press state toggles.
+    let kbd_key = if keyboard { keyboard_cache_key(state, landscape, scale) } else { 0 };
+    let kbd_dirty = keyboard && gpu.kbd_needs_upload(kbd_key);
+    if kbd_dirty {
+        state.fb_front.fill(state.ui.skin.panel_backdrop);
+        state.ui.draw_bezel(
+            &mut state.fb_front,
+            ox_i,
+            oy_i,
+            (lw * scale) as i32,
+            (lh * scale) as i32,
+        );
+        state.ui.draw_keyboard(&mut state.fb_front);
+    }
     let t_present = now_micros();
     state.perf.chrome += (t_present - t_chr) as u32;
 
     diag_mark("present");
+    if kbd_dirty {
+        uploaded_px += gpu.upload_keyboard_scene(&state.fb_front, kbd_key);
+    }
     if seams {
         if let Some(px) = gpu.upload_dots_dirty(
             &state.frame_fb,
@@ -1842,6 +1892,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
         lh,
         scale,
         use_dots,
+        keyboard,
         show_banner,
         hud_on,
     );
@@ -1921,8 +1972,8 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
 
     if let Some(now) = layout.filter(|_| incremental) {
         let (lw, lh) = lcd_dims(now.landscape);
-        let (ox_i, oy_i, _, _) = lcd_rect(now.landscape, now.scale as u8);
-        let scale = (now.scale as usize).clamp(1, max_scale(now.landscape));
+        let (ox_i, oy_i, _, _) = lcd_rect_for(now.landscape, now.scale as u8, now.keyboard);
+        let scale = effective_scale(now.landscape, now.scale as u8, now.keyboard);
         let ox = ox_i as usize;
         let oy = oy_i as usize;
         let seams = matches!(now.render, ScreenFilter::Dots) && scale >= 3;
@@ -1994,11 +2045,12 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
     // Full redraw path (first frames, menu/keyboard toggle, layout change,
     // boot banner / toast appearing or vanishing, or HUD turning off/shrinking).
     let t_blt = now_micros();
-    blit_lcd_into(
+    blit_lcd_into_for(
         &mut state.frame_fb,
         &state.lcd_buf,
         state.cfg.landscape,
         state.cfg.scale as u8,
+        state.keyboard_visible,
         state.cfg.render,
         state.ui.skin.panel_backdrop,
         &mut state.blit,
@@ -2007,7 +2059,11 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
     // Bezel: the LCD reads as a screen set into the machine, not a
     // rectangle floating on black. Drawn after the blit so the inner black
     // edge overlaps the panel by one pixel.
-    let (bx, by, bw, bh) = lcd_rect(state.cfg.landscape, state.cfg.scale as u8);
+    let (bx, by, bw, bh) = lcd_rect_for(
+        state.cfg.landscape,
+        state.cfg.scale as u8,
+        state.keyboard_visible,
+    );
     state.ui.draw_bezel(&mut state.frame_fb, bx, by, bw, bh);
     if state.keyboard_visible {
         state.ui.draw_keyboard(&mut state.frame_fb);
@@ -2442,18 +2498,47 @@ fn max_scale(landscape: bool) -> usize {
     (crate::vita::SCREEN_WIDTH / w).min(crate::vita::SCREEN_HEIGHT / h).max(1)
 }
 
+/// Largest integer upscale that fits either full-screen or the elevated upper
+/// viewport when the docked BBK 4988 keyboard is visible.
+fn max_scale_for(landscape: bool, keyboard_visible: bool) -> usize {
+    if !keyboard_visible {
+        return max_scale(landscape);
+    }
+    let (w, h) = lcd_dims(landscape);
+    // Keep 6 px clearance on every side for the LCD bezel inside the wing
+    // gap and above the bottom deck so nothing touches or overlaps.
+    let wing_gap = input_map::RIGHT_WING_RECT.0
+        - (input_map::LEFT_WING_RECT.0 + input_map::LEFT_WING_RECT.2);
+    let avail_w = (wing_gap - 16).max(w as i32) as usize;
+    let avail_h = (input_map::DOCKED_VIEWPORT_H - 12).max(h as i32) as usize;
+    (avail_w / w).min(avail_h / h).max(1)
+}
+
+/// Effective integer upscale after clamping to the active viewport.
+fn effective_scale(landscape: bool, scale_cfg: u8, keyboard_visible: bool) -> usize {
+    (scale_cfg as usize).clamp(1, max_scale_for(landscape, keyboard_visible))
+}
+
 /// Where the emulated panel lands on screen: `(x, y, width, height)` in
-/// pixels, centred, after applying the requested integer upscale. Shared by
-/// the blit and the bezel so the frame is drawn around the picture that is
-/// actually there.
-fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
+/// pixels, centred (or elevated above the docked keyboard when visible),
+/// after applying the requested integer upscale.
+fn lcd_rect_for(landscape: bool, scale_cfg: u8, keyboard_visible: bool) -> (i32, i32, i32, i32) {
     let (lw, lh) = lcd_dims(landscape);
-    let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
+    let scale = effective_scale(landscape, scale_cfg, keyboard_visible);
     let dw = (lw * scale) as i32;
     let dh = (lh * scale) as i32;
     let ox = (crate::vita::SCREEN_WIDTH as i32 - dw).max(0) / 2;
-    let oy = (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2;
+    let oy = if keyboard_visible {
+        (input_map::DOCKED_VIEWPORT_H - dh).max(0) / 2
+    } else {
+        (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2
+    };
     (ox, oy, dw, dh)
+}
+
+/// Full-screen centred panel rect (keyboard hidden).
+fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
+    lcd_rect_for(landscape, scale_cfg, false)
 }
 
 #[cfg(test)]
@@ -2766,9 +2851,23 @@ pub fn blit_lcd_into(
     backdrop: u32,
     scratch: &mut BlitScratch,
 ) {
+    blit_lcd_into_for(fb, lcd, landscape, scale_cfg, false, filter, backdrop, scratch);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_lcd_into_for(
+    fb: &mut [u32],
+    lcd: &[u16],
+    landscape: bool,
+    scale_cfg: u8,
+    keyboard_visible: bool,
+    filter: ScreenFilter,
+    backdrop: u32,
+    scratch: &mut BlitScratch,
+) {
     let (lw, lh) = lcd_dims(landscape);
-    let (ox, oy, _dw, _dh) = lcd_rect(landscape, scale_cfg);
-    let scale = (scale_cfg as usize).clamp(1, max_scale(landscape));
+    let (ox, oy, _dw, _dh) = lcd_rect_for(landscape, scale_cfg, keyboard_visible);
+    let scale = effective_scale(landscape, scale_cfg, keyboard_visible);
     let ox = ox as usize;
     let oy = oy as usize;
 
@@ -3175,18 +3274,65 @@ mod preview_tests {
         write_ppm(&path, &fb);
     }
 
-    /// Soft keyboard preview: checks that the Chinese key captions fit inside
-    /// their 57x21 px cells (a label wider than its key would bleed into the
-    /// neighbour and look like a layout bug).
+    /// Soft keyboard preview: renders the docked BBK 4988 keyboard around
+    /// the elevated game LCD (optionally running a real `.gam` when
+    /// `BBKEMU_GAME` and `BBKEMU_FIRMWARE` are set, with `BBKEMU_SKIN` =
+    /// `deck|paper|pocket|aurora`).
     #[test]
     #[ignore = "writes a preview image; needs BBKEMU_PREVIEW"]
     fn preview_keyboard_screen() {
         let Ok(path) = std::env::var("BBKEMU_PREVIEW") else {
             return;
         };
-        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui::MENU_BG);
-        let ui = Ui::new(&touch_keyboard());
+        let skin = match std::env::var("BBKEMU_SKIN").ok().as_deref() {
+            Some("paper") => ui::PAPER,
+            Some("pocket") => ui::POCKET,
+            Some("aurora") => ui::AURORA,
+            _ => ui::DECK,
+        };
+        let mut fb = vec![skin.panel_backdrop; SCREEN_WIDTH * SCREEN_HEIGHT];
+        let mut ui = Ui::new(&touch_keyboard());
+        ui.skin = skin;
+        if let Ok(pressed) = std::env::var("BBKEMU_PRESSED") {
+            match pressed.as_str() {
+                "enter" => ui.mark_pressed(BbkKey::Enter, true),
+                "right" => ui.mark_pressed(BbkKey::Right, true),
+                "a" => ui.mark_pressed(BbkKey::A, true),
+                _ => {}
+            }
+        }
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        if let (Ok(game_path), Ok(fw_dir)) = (
+            std::env::var("BBKEMU_GAME"),
+            std::env::var("BBKEMU_FIRMWARE"),
+        ) {
+            if let Ok(data) = std::fs::read(&game_path) {
+                let mut emu = Emulator::new_boxed(&MODEL_4980);
+                emu.set_fast_step(true);
+                emu.set_lcd_orientation(core_orientation(true));
+                emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::GREEN);
+                if let Ok(rom) = std::fs::read(format!("{fw_dir}/8.BIN")) {
+                    emu.cpu.memory_mut().load_rom_8(&rom);
+                }
+                if let Ok(rom) = std::fs::read(format!("{fw_dir}/E.BIN")) {
+                    emu.cpu.memory_mut().load_rom_e(&rom);
+                }
+                if emu.load_gam(&data).is_ok() {
+                    let frames: u64 = std::env::var("BBKEMU_FRAMES")
+                        .ok()
+                        .and_then(|f| f.parse().ok())
+                        .unwrap_or(240);
+                    for _ in 0..frames {
+                        emu.run_frame();
+                    }
+                    emu.render_lcd_with_orientation(&mut lcd, 0);
+                }
+            }
+        }
+        let mut scratch = BlitScratch::default();
+        blit_lcd_into_for(&mut fb, &lcd, true, 5, true, ScreenFilter::Sharp, skin.panel_backdrop, &mut scratch);
+        let (bx, by, bw, bh) = lcd_rect_for(true, 5, true);
+        ui.draw_bezel(&mut fb, bx, by, bw, bh);
         ui.draw_keyboard(&mut fb);
         write_ppm(&path, &fb);
     }

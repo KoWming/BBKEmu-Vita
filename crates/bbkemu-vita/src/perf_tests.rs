@@ -226,7 +226,14 @@ fn present_rows_run(frames: usize, filter: ScreenFilter) -> Option<f64> {
     let cfg = Config { render: filter, ..Config::default() };
     let ghost = ui_text::ghost_frames(cfg.ghosting);
     let ui = Ui::new(&touch_keyboard());
-    let layout = Layout { landscape: cfg.landscape, scale: cfg.scale, render: cfg.render, skin: ui.skin };
+    let layout = Layout {
+        landscape: cfg.landscape,
+        scale: cfg.scale,
+        render: cfg.render,
+        skin: ui.skin,
+        keyboard: false,
+        pressed_key: None,
+    };
     let mut lcd = vec![0u16; 159 * 96];
     let mut scratch = BlitScratch::default();
     let n = SCREEN_WIDTH * SCREEN_HEIGHT;
@@ -407,17 +414,25 @@ fn incremental_render_and_column_spans_match_full_redraw() {
 
             // Build independent full-redraw reference for game frames!
             if !state.menu_open {
-                blit_lcd_into(
+                blit_lcd_into_for(
                     &mut ref_fb,
                     &state.lcd_buf,
                     state.cfg.landscape,
                     state.cfg.scale as u8,
+                    state.keyboard_visible,
                     state.cfg.render,
                     state.ui.skin.panel_backdrop,
                     &mut ref_scratch,
                 );
-                let (bx, by, bw, bh) = lcd_rect(state.cfg.landscape, state.cfg.scale as u8);
+                let (bx, by, bw, bh) = lcd_rect_for(
+                    state.cfg.landscape,
+                    state.cfg.scale as u8,
+                    state.keyboard_visible,
+                );
                 state.ui.draw_bezel(&mut ref_fb, bx, by, bw, bh);
+                if state.keyboard_visible {
+                    state.ui.draw_keyboard(&mut ref_fb);
+                }
                 if now_ms < 6000 {
                     let msg = ui_text::banner(BUILD_TAG);
                     let w = ui_helpers::text_width(&msg, 2) + 20;
@@ -444,6 +459,59 @@ fn incremental_render_and_column_spans_match_full_redraw() {
             "scale={scale} filter={filter:?}: expected unchanged frames to copy 0 px, got {zero_copy_frames}"
         );
     }
+
+    // Also verify docked BBK 4988 keyboard mode: elevated LCD stays crisp and
+    // incremental scanout skips keyboard redraws & unchanged frames, while
+    // pressing/releasing a key repaints the key highlight pixel-identically.
+    let mut state = behavior_tests::app(&dir);
+    state.running_game = true;
+    state.menu_open = false;
+    state.keyboard_visible = true;
+    state.cfg.landscape = true;
+    state.cfg.scale = 5; // must clamp to 3x in docked upper viewport
+    state.cfg.render = ScreenFilter::Sharp;
+    state.cfg.ghosting = 0;
+    state.cfg.diagnostics = false;
+    state.perf.auto = false;
+    state.ui.skin = state.cfg.skin.palette();
+    state.emu.set_lcd_orientation(core_orientation(true));
+    let mut cdram = [
+        vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT],
+        vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT],
+    ];
+    let mut ref_fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut ref_scratch = BlitScratch::default();
+    let mut inc = 0usize;
+    let mut zero = 0usize;
+    for f in 0..16 {
+        let now_ms = 8000 + f as u64 * 17;
+        match f {
+            4 => { state.emu.cpu.memory_mut().ram[0x0400 + 20 * 20 + 5] ^= 0xFF; }
+            8 => { state.held_key = Some(BbkKey::Enter); state.ui.mark_pressed(BbkKey::Enter, true); }
+            12 => { state.held_key = None; state.ui.clear_pressed(); }
+            _ => {}
+        }
+        let b = f % 2;
+        let spans = render_and_plan_at(&mut state, now_ms);
+        let (_rows, pixels) = unsafe {
+            copy_spans_to_scanout(&state.frame_fb, cdram[b].as_mut_ptr(), spans.as_ref())
+        };
+        if spans.is_some() {
+            inc += 1;
+            if pixels == 0 {
+                zero += 1;
+            }
+        }
+        blit_lcd_into_for(&mut ref_fb, &state.lcd_buf, true, 5, true, ScreenFilter::Sharp, state.ui.skin.panel_backdrop, &mut ref_scratch);
+        let (bx, by, bw, bh) = lcd_rect_for(true, 5, true);
+        state.ui.draw_bezel(&mut ref_fb, bx, by, bw, bh);
+        state.ui.draw_keyboard(&mut ref_fb);
+        assert!(cdram[b] == ref_fb, "docked keyboard frame={f} diverged from full redraw");
+        std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
+        std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
+    }
+    assert!(inc >= 8, "expected incremental updates with docked keyboard open, got {inc}");
+    assert!(zero >= 2, "expected 0-px scanout on steady docked keyboard frames, got {zero}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

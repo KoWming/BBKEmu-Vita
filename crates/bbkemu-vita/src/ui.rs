@@ -1172,38 +1172,100 @@ impl Ui {
 
     // -- overlays -----------------------------------------------------------
 
-    /// Draw the touch keyboard overlay.
+    /// Resolve fill and high-contrast ink for one touch-keyboard keycap.
+    fn keycap_colors(&self, group: crate::input_map::KeyGroup, pressed: bool) -> (u32, u32) {
+        use crate::input_map::KeyGroup;
+        let sk = self.skin;
+        if pressed {
+            let bg = sk.keyboard_key_pressed;
+            return (bg, legible(bg, sk.on_sel, sk.menu_bg));
+        }
+        match group {
+            KeyGroup::AlphaNum => (sk.keyboard_key, legible(sk.keyboard_key, sk.text_main, sk.menu_bg)),
+            KeyGroup::Function => (sk.panel_head, legible(sk.panel_head, sk.text_main, sk.on_sel)),
+            KeyGroup::Direction => (sk.menu_sel, legible(sk.menu_sel, sk.on_sel, sk.text_main)),
+            KeyGroup::Confirm => (sk.primary, legible(sk.primary, sk.on_primary, sk.text_main)),
+            KeyGroup::Action => (sk.track, legible(sk.track, sk.accent, sk.text_main)),
+        }
+    }
+
+    /// Draw a docked keyboard housing panel with a continuous 1 px rounded border.
+    fn draw_kbd_panel(&self, fb: &mut [u32], rect: (i32, i32, i32, i32)) {
+        let (x, y, w, h) = rect;
+        let r = 10;
+        fill_round(fb, x, y, w, h, [r; 4], self.skin.line);
+        fill_round(fb, x + 1, y + 1, w - 2, h - 2, [r - 1; 4], self.skin.keyboard_bg);
+    }
+
+    /// Draw the docked BBK 朗文 4988 keyboard surrounding the elevated LCD.
     pub fn draw_keyboard(&self, fb: &mut [u32]) {
-        let origin_x = crate::input_map::KEYBOARD_ORIGIN_X;
-        let origin_y = crate::input_map::KEYBOARD_ORIGIN_Y;
-        let scale = crate::input_map::KEYBOARD_SCALE;
+        use crate::input_map::{
+            BOTTOM_DECK_RECT, LEFT_WING_RECT, RIGHT_WING_RECT, TOP_LEFT_CARD_RECT,
+            TOP_RIGHT_CARD_RECT,
+        };
+        let sk = self.skin;
 
-        fill_round(fb, origin_x, origin_y, 500, 470, [PANEL_R; 4], self.skin.keyboard_bg);
+        // 1. Upper-left BBK 4988 nameplate card.
+        self.draw_kbd_panel(fb, TOP_LEFT_CARD_RECT);
+        let (lx, ly, lw, _) = TOP_LEFT_CARD_RECT;
+        let brand_ink = legible(sk.keyboard_bg, sk.accent, sk.text_main);
+        let brand_w = text_width(text::KEYBOARD_BRAND, 2);
+        draw_text(fb, lx + (lw - brand_w) / 2, ly + 16, text::KEYBOARD_BRAND, brand_ink, 2);
+        fill_rect(fb, lx + 28, ly + 40, lw - 56, 1, sk.line);
+        let sub_w = text_width(text::KEYBOARD_SUBTITLE, 2);
+        draw_text(fb, lx + (lw - sub_w) / 2, ly + 50, text::KEYBOARD_SUBTITLE, sk.text_dim, 2);
 
+        // 2. Upper-right shortcut hint card.
+        self.draw_kbd_panel(fb, TOP_RIGHT_CARD_RECT);
+        let (rx, ry, rw, _) = TOP_RIGHT_CARD_RECT;
+        let hide_w = text_width(text::KEYBOARD_HIDE_HINT, 2);
+        draw_text(fb, rx + (rw - hide_w) / 2, ry + 16, text::KEYBOARD_HIDE_HINT, sk.text_main, 2);
+        fill_rect(fb, rx + 28, ry + 40, rw - 56, 1, sk.line);
+        let menu_w = text_width(text::KEYBOARD_MENU_HINT, 2);
+        draw_text(fb, rx + (rw - menu_w) / 2, ry + 50, text::KEYBOARD_MENU_HINT, sk.text_dim, 2);
+
+        // 3. Left & right functional wing housings + bottom 4988 main deck.
+        self.draw_kbd_panel(fb, LEFT_WING_RECT);
+        let lt_w = text_width(text::KEYBOARD_LEFT_TITLE, 2);
+        draw_text(
+            fb,
+            LEFT_WING_RECT.0 + (LEFT_WING_RECT.2 - lt_w) / 2,
+            LEFT_WING_RECT.1 + 9,
+            text::KEYBOARD_LEFT_TITLE,
+            sk.text_dim,
+            2,
+        );
+
+        self.draw_kbd_panel(fb, RIGHT_WING_RECT);
+        let rt_w = text_width(text::KEYBOARD_RIGHT_TITLE, 2);
+        draw_text(
+            fb,
+            RIGHT_WING_RECT.0 + (RIGHT_WING_RECT.2 - rt_w) / 2,
+            RIGHT_WING_RECT.1 + 9,
+            text::KEYBOARD_RIGHT_TITLE,
+            sk.text_dim,
+            2,
+        );
+
+        self.draw_kbd_panel(fb, BOTTOM_DECK_RECT);
+
+        // 4. Tactile color-grouped keycaps across all three zones.
         for (k, pressed) in &self.keyboard {
-            let x = origin_x + k.x as i32 * scale;
-            let y = origin_y + k.y as i32 * scale;
-            let w = k.w as i32 * scale;
-            let h = k.h as i32 * scale;
-            let color = if *pressed { self.skin.keyboard_key_pressed } else { self.skin.keyboard_key };
-            fill_round(fb, x, y, w, h, [KEY_R; 4], color);
+            let x = k.x as i32;
+            let y = k.y as i32;
+            let w = k.w as i32;
+            let h = k.h as i32;
+            let (bg, ink) = self.keycap_colors(k.group, *pressed);
+            fill_round(fb, x, y, w, h, [KEY_R; 4], bg);
+            // Crisp bottom lip gives each key physical keycap depth.
+            fill_rect(fb, x + KEY_R, y + h - 2, w - 2 * KEY_R, 1, sk.line);
 
-            // 按键名走 `text::key_label`：功能键是中文，字母数字保持原样。
             let label = clip_text(text::key_label(k.key), w - 8, 2);
             let label_w = text_width(label, 2);
             let tx = x + ((w - label_w).max(2)) / 2;
             let ty = y + ((h - 16).max(0)) / 2;
-            draw_text(fb, tx, ty, label, self.skin.text_main, 2);
+            draw_text(fb, tx, ty, label, ink, 2);
         }
-
-        draw_text(
-            fb,
-            origin_x + 6,
-            origin_y + 452,
-            text::KEYBOARD_FOOTER,
-            self.skin.text_dim,
-            2,
-        );
     }
 
     /// Whether `draw_message` paints anything at `now_ms`.
@@ -2207,6 +2269,24 @@ mod tests {
                     ratio >= MIN_CONTRAST,
                     "{name} {ink:#010x} on {bg:#010x} is {ratio:.2}:1 in {sk:?}"
                 );
+            }
+            let mut ui = Ui::new(&touch_keyboard());
+            ui.skin = sk;
+            for group in [
+                crate::input_map::KeyGroup::AlphaNum,
+                crate::input_map::KeyGroup::Function,
+                crate::input_map::KeyGroup::Direction,
+                crate::input_map::KeyGroup::Confirm,
+                crate::input_map::KeyGroup::Action,
+            ] {
+                for pressed in [false, true] {
+                    let (bg, ink) = ui.keycap_colors(group, pressed);
+                    let ratio = contrast(bg, ink);
+                    assert!(
+                        ratio >= MIN_CONTRAST,
+                        "keyboard {group:?} pressed={pressed}: {ink:#010x} on {bg:#010x} is {ratio:.2}:1 in {sk:?}"
+                    );
+                }
             }
         }
     }

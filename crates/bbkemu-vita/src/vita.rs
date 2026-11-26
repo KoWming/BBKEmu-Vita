@@ -478,6 +478,7 @@ mod gpu_impl {
 
         ui_tex: [GpuTex; SLOTS],
         ui_slot: usize,
+        kbd_cache_key: Option<u64>,
     }
 
     impl GpuDisplay {
@@ -564,6 +565,7 @@ mod gpu_impl {
                 banner_rect: (0, 0, 0, 0),
                 ui_tex,
                 ui_slot: 0,
+                kbd_cache_key: None,
             })
         }
 
@@ -756,8 +758,26 @@ mod gpu_impl {
             cw * ch
         }
 
-        /// Upload a full 960x544 software-composited frame (menu / keyboard / toast).
+        /// Whether the cached docked-keyboard background needs re-rasterization
+        /// and upload (only when opening the keyboard, changing skin/layout, or
+        /// pressing/releasing a key).
+        pub fn kbd_needs_upload(&self, key: u64) -> bool {
+            self.kbd_cache_key != Some(key)
+        }
+
+        /// Upload the docked BBK 4988 keyboard backdrop + bezel into `ui_tex`.
+        pub fn upload_keyboard_scene(&mut self, fb: &[u32], key: u64) -> usize {
+            if self.kbd_cache_key == Some(key) {
+                return 0;
+            }
+            let px = self.upload_ui_full(fb);
+            self.kbd_cache_key = Some(key);
+            px
+        }
+
+        /// Upload a full 960x544 software-composited frame (menu / toast).
         pub fn upload_ui_full(&mut self, fb: &[u32]) -> usize {
+            self.kbd_cache_key = None;
             self.ui_slot = (self.ui_slot + 1) % SLOTS;
             let tex = &self.ui_tex[self.ui_slot];
             let dst_stride = tex.stride_bytes / 4;
@@ -779,6 +799,12 @@ mod gpu_impl {
         }
 
         /// Composite one gameplay frame on the SGX543MP4 GPU.
+        ///
+        /// When `with_keyboard` is true, the cached docked BBK 4988 keyboard
+        /// (including backdrop and LCD bezel) is drawn as a single GPU quad
+        /// first, and the live GPU-scaled LCD is stamped cleanly into the
+        /// unobstructed upper viewport on top — zero per-frame keyboard CPU
+        /// rasterization or upload.
         #[allow(clippy::too_many_arguments)]
         pub fn draw_game_scene(
             &self,
@@ -790,6 +816,7 @@ mod gpu_impl {
             lh: usize,
             scale: usize,
             use_dots: bool,
+            with_keyboard: bool,
             show_banner: bool,
             show_hud: bool,
         ) {
@@ -800,20 +827,24 @@ mod gpu_impl {
             unsafe {
                 vita2d_set_clear_color(backdrop);
                 vita2d_start_drawing();
-                vita2d_clear_screen();
+                if with_keyboard {
+                    vita2d_draw_texture(self.ui_tex[self.ui_slot].raw, 0.0, 0.0);
+                } else {
+                    vita2d_clear_screen();
 
-                // Pixel-exact bezel matching `Ui::draw_bezel`:
-                // 3 px outer frame in `skin.line`, 2 px gap, 1 px black lip.
-                vita2d_draw_rectangle(fx - 6.0, fy - 6.0, bw + 12.0, 3.0, bezel_line);
-                vita2d_draw_rectangle(fx - 6.0, fy + bh + 3.0, bw + 12.0, 3.0, bezel_line);
-                vita2d_draw_rectangle(fx - 6.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
-                vita2d_draw_rectangle(fx + bw + 3.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
+                    // Pixel-exact bezel matching `Ui::draw_bezel`:
+                    // 3 px outer frame in `skin.line`, 2 px gap, 1 px black lip.
+                    vita2d_draw_rectangle(fx - 6.0, fy - 6.0, bw + 12.0, 3.0, bezel_line);
+                    vita2d_draw_rectangle(fx - 6.0, fy + bh + 3.0, bw + 12.0, 3.0, bezel_line);
+                    vita2d_draw_rectangle(fx - 6.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
+                    vita2d_draw_rectangle(fx + bw + 3.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
 
-                let black = 0xFF00_0000u32;
-                vita2d_draw_rectangle(fx - 1.0, fy - 1.0, bw + 2.0, 1.0, black);
-                vita2d_draw_rectangle(fx - 1.0, fy + bh, bw + 2.0, 1.0, black);
-                vita2d_draw_rectangle(fx - 1.0, fy, 1.0, bh, black);
-                vita2d_draw_rectangle(fx + bw, fy, 1.0, bh, black);
+                    let black = 0xFF00_0000u32;
+                    vita2d_draw_rectangle(fx - 1.0, fy - 1.0, bw + 2.0, 1.0, black);
+                    vita2d_draw_rectangle(fx - 1.0, fy + bh, bw + 2.0, 1.0, black);
+                    vita2d_draw_rectangle(fx - 1.0, fy, 1.0, bh, black);
+                    vita2d_draw_rectangle(fx + bw, fy, 1.0, bh, black);
+                }
 
                 if use_dots {
                     if let Some(ref dots) = self.dots {
@@ -942,6 +973,8 @@ mod gpu_impl {
         pub fn banner_uploaded(&self) -> bool { true }
         pub fn upload_hud_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize, _gen: u64) -> usize { 0 }
         pub fn upload_banner_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize) -> usize { 0 }
+        pub fn kbd_needs_upload(&self, _key: u64) -> bool { false }
+        pub fn upload_keyboard_scene(&mut self, _fb: &[u32], _key: u64) -> usize { 0 }
         pub fn upload_ui_full(&mut self, _fb: &[u32]) -> usize { 0 }
         #[allow(clippy::too_many_arguments)]
         pub fn draw_game_scene(
@@ -954,6 +987,7 @@ mod gpu_impl {
             _lh: usize,
             _scale: usize,
             _use_dots: bool,
+            _with_keyboard: bool,
             _show_banner: bool,
             _show_hud: bool,
         ) {}

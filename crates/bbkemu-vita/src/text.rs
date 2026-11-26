@@ -52,8 +52,14 @@ pub const ENTRY_PARENT: &str = "..  上级目录";
 /// 游戏目录里没有 .gam 文件时的提示。
 pub const NO_GAMES: &str = "(该目录没有 .gam 游戏文件)";
 
-/// 软键盘界面的页脚。
+/// 软键盘界面的页脚与步步高朗文 4988 机壳标签。
 pub const KEYBOARD_FOOTER: &str = "SELECT: 显示/隐藏键盘";
+pub const KEYBOARD_BRAND: &str = "步步高 朗文4988";
+pub const KEYBOARD_SUBTITLE: &str = "电子词典键盘";
+pub const KEYBOARD_HIDE_HINT: &str = "SELECT 隐藏键盘";
+pub const KEYBOARD_MENU_HINT: &str = "START 菜单";
+pub const KEYBOARD_LEFT_TITLE: &str = "词典功能";
+pub const KEYBOARD_RIGHT_TITLE: &str = "编辑翻页";
 
 /// 设置页页脚。
 pub const SETTINGS_HINT: &str = "上下 选择   左右 修改   × 确认   ○ 返回";
@@ -369,6 +375,12 @@ mod tests {
             ENTRY_PARENT.to_string(),
             NO_GAMES.to_string(),
             KEYBOARD_FOOTER.to_string(),
+            KEYBOARD_BRAND.to_string(),
+            KEYBOARD_SUBTITLE.to_string(),
+            KEYBOARD_HIDE_HINT.to_string(),
+            KEYBOARD_MENU_HINT.to_string(),
+            KEYBOARD_LEFT_TITLE.to_string(),
+            KEYBOARD_RIGHT_TITLE.to_string(),
             SETTINGS_HINT.to_string(),
             MSG_LOADED.to_string(),
             MSG_EXITED.to_string(),
