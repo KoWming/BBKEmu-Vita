@@ -25,6 +25,7 @@ pub(super) fn app(root: &Path) -> AppState {
         sram_last_flush_us: 0,
         last_frame_us: 0, frame_dt_us: FRAME_US, lcd_buf: vec![0u16; 159 * 96],
         keyboard_visible: false,
+        perf_hud_visible: false,
         menu_open: false, menu_index: 0, menu_page: MenuPage::Games, settings_index: 0,
         save_index: 0, save_game: None, save_slots: [None; SAVE_SLOTS],
         fps: 0.0, file_browser: None, prev_buttons: 0, prev_menu_buttons: 0,
@@ -598,4 +599,44 @@ fn os_exit_keys_never_inject_into_guest_and_triangle_sends_space() {
     assert_eq!(state.emu.cpu.memory().ram[0x24E], BbkKey::Space as u8 | 0x80);
     process_input(&mut state, 0, None, t + 20_000);
     assert_eq!(state.emu.cpu.memory().ram[0x24E], 0);
+}
+
+#[test]
+fn lr_chord_toggles_perf_hud_without_leaking_shoulder_keys() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    assert!(!state.perf_hud_visible, "perf HUD must be off by default");
+
+    // Pressing L + R turns the HUD on without leaking PgUp/PgDn to the game.
+    let lr = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
+    process_input(&mut state, lr, None, 100_000);
+    assert!(state.perf_hud_visible);
+    assert_eq!(state.held_key, None);
+    assert_eq!(state.emu.cpu.memory().ram[0x24E], 0);
+
+    // Holding L + R must not re-toggle; releasing one trigger first must not leak the other.
+    process_input(&mut state, lr, None, 116_667);
+    assert!(state.perf_hud_visible);
+    process_input(&mut state, SCE_CTRL_LTRIGGER, None, 133_334);
+    assert!(state.perf_hud_visible);
+    assert_eq!(state.held_key, None);
+    assert_eq!(state.emu.cpu.memory().ram[0x24E], 0);
+
+    // After full release, L + R toggles the HUD back off.
+    process_input(&mut state, 0, None, 150_000);
+    process_input(&mut state, lr, None, 166_667);
+    assert!(!state.perf_hud_visible);
+    process_input(&mut state, 0, None, 183_334);
+
+    // Normal single L press still sends PgUp afterwards.
+    process_input(&mut state, SCE_CTRL_LTRIGGER, None, 200_000);
+    assert_eq!(state.held_key, Some(BbkKey::PgUp));
+    process_input(&mut state, 0, None, 216_667);
+
+    // Works in menus too without turning the list page.
+    open_menu(&mut state);
+    state.menu_index = 5;
+    process_input(&mut state, lr, None, 233_334);
+    assert!(state.perf_hud_visible);
+    assert_eq!(state.menu_index, 5);
 }

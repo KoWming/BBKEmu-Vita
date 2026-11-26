@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.72";
+const BUILD_TAG: &str = "BBKEMU V0.73";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -164,6 +164,8 @@ struct AppState {
     /// lives as long as the app removes both the churn and the jitter.
     lcd_buf: Vec<u16>,
     keyboard_visible: bool,
+    /// Performance overlay visibility, toggled manually with L + R (off by default).
+    perf_hud_visible: bool,
     menu_open: bool,
     menu_index: usize,
     /// Which page the START menu shows.
@@ -559,6 +561,7 @@ fn app_new() -> Option<Box<AppState>> {
         frame_dt_us: FRAME_US,
         lcd_buf: vec![0; 159 * 96],
         keyboard_visible: false,
+        perf_hud_visible: false,
         menu_open: false,
         menu_index: 0,
         menu_page: MenuPage::Games,
@@ -1218,6 +1221,9 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
     let start_edge = edge(SCE_CTRL_START);
     let select_edge = edge(SCE_CTRL_SELECT);
     let chord = buttons & (SCE_CTRL_START | SCE_CTRL_SELECT) == (SCE_CTRL_START | SCE_CTRL_SELECT);
+    const LR_CHORD: CtrlButtons = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
+    let lr_chord_edge =
+        (buttons & LR_CHORD == LR_CHORD) && (state.prev_buttons & LR_CHORD != LR_CHORD);
     if chord {
         if let Some(t0) = state.quit_hold_since {
             if now_us.saturating_sub(t0) > 1_000_000 {
@@ -1226,6 +1232,12 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
         } else { state.quit_hold_since = Some(now_us); }
         release_game_key(state);
         state.input_blocked |= buttons;
+    } else if lr_chord_edge {
+        state.quit_hold_since = None;
+        state.perf_hud_visible = !state.perf_hud_visible;
+        release_game_key(state);
+        state.input_blocked |= LR_CHORD;
+        state.prev_menu_buttons |= LR_CHORD;
     } else {
         state.quit_hold_since = None;
         if start_edge {
@@ -1745,7 +1757,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
         return;
     }
 
-    let hud_on = state.perf.auto || state.cfg.diagnostics;
+    let hud_on = state.perf_hud_visible;
     if hud_on {
         ensure_hud_cache(state);
     }
@@ -1933,7 +1945,7 @@ fn render_and_plan(state: &mut AppState) -> Option<RowSpans> {
 
 fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
     state.overlay_rows.clear();
-    let hud_on = state.perf.auto || state.cfg.diagnostics;
+    let hud_on = state.perf_hud_visible;
     if hud_on {
         ensure_hud_cache(state);
     }

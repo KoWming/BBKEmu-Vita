@@ -332,6 +332,7 @@ fn incremental_render_and_column_spans_match_full_redraw() {
         state.cfg.ghosting = 0;
         state.cfg.diagnostics = false;
         state.perf.auto = false;
+        state.perf_hud_visible = false;
         state.ui.skin = state.cfg.skin.palette();
 
         let n = SCREEN_WIDTH * SCREEN_HEIGHT;
@@ -375,7 +376,7 @@ fn incremental_render_and_column_spans_match_full_redraw() {
                     ram[0x0400 + 50 * 20 + 10] ^= 0xFF;
                 }
                 10 => {
-                    state.cfg.diagnostics = true;
+                    state.perf_hud_visible = true;
                     state.perf.last_awake = 66_667;
                     state.perf.window_gen = state.perf.window_gen.wrapping_add(1);
                 }
@@ -389,7 +390,7 @@ fn incremental_render_and_column_spans_match_full_redraw() {
                     ram[0x0400 + 40 * 20 + 8] ^= 0x0F;
                 }
                 22 => {
-                    state.cfg.diagnostics = false;
+                    state.perf_hud_visible = false;
                 }
                 26 => {
                     state.menu_open = true;
@@ -439,7 +440,7 @@ fn incremental_render_and_column_spans_match_full_redraw() {
                     ui_helpers::fill_rect(&mut ref_fb, 8, 8, w, 34, 0xFF000000);
                     ui_helpers::draw_text(&mut ref_fb, 18, 16, &msg, 0xFFFFC857, 2);
                 }
-                if state.perf.auto || state.cfg.diagnostics {
+                if state.perf_hud_visible {
                     draw_overlay_lines(&mut ref_fb, &state.hud_cache.lines);
                 }
                 assert!(
