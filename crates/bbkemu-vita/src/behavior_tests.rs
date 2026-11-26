@@ -571,3 +571,31 @@ fn opening_menu_flushes_dirty_battery_sram() {
     assert_eq!(&saved[..8], b"SAVE1234");
     assert_eq!(state.sram_flushed_writes, state.emu.flash_write_count());
 }
+
+#[test]
+fn os_exit_keys_never_inject_into_guest_and_triangle_sends_space() {
+    let dir = TempDir::new();
+    let mut state = app(&dir.0);
+    state.keyboard_visible = true;
+    let mut t = 1_000_000u64;
+
+    for blocked in [BbkKey::OnOff, BbkKey::HomeMenu, BbkKey::EcSj, BbkKey::EcSw] {
+        process_input(&mut state, 0, Some(blocked), t);
+        assert_eq!(state.emu.cpu.memory().ram[0x24E], 0, "{blocked:?} must not reach guest");
+        assert!(state.ui.message_visible(t / 1000), "{blocked:?} should notify user");
+        // Holding past key_repeat_ms must still never inject the code.
+        t += 200_000;
+        process_input(&mut state, 0, Some(blocked), t);
+        assert_eq!(state.emu.cpu.memory().ram[0x24E], 0);
+        // Release.
+        t += 20_000;
+        process_input(&mut state, 0, None, t);
+        t += 3_000_000;
+    }
+
+    // Physical Triangle must send Space, not HomeMenu.
+    process_input(&mut state, SCE_CTRL_TRIANGLE, None, t);
+    assert_eq!(state.emu.cpu.memory().ram[0x24E], BbkKey::Space as u8 | 0x80);
+    process_input(&mut state, 0, None, t + 20_000);
+    assert_eq!(state.emu.cpu.memory().ram[0x24E], 0);
+}

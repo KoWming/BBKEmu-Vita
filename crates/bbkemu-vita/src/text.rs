@@ -69,6 +69,8 @@ pub const MSG_LOADED: &str = "已载入";
 pub const MSG_EXITED: &str = "游戏已退出";
 pub const MSG_RESTARTED: &str = "已重新开始";
 pub const MSG_NO_GAME: &str = "尚未载入游戏";
+/// 步步高原机 0x00..=0x03（开关/菜单/双解/同反）会令 E.BIN 强退当前游戏。
+pub const MSG_OS_KEY_BLOCKED: &str = "原机系统键已关闭，不会退出游戏";
 /// 存档页里「保存」被拒绝的原因：游戏已经自己结束（BRK），没有可快照的机器状态。
 pub const MSG_GAME_OVER: &str = "游戏已结束，无法存档";
 /// 存档页能打开，但当前运行的机器不是这一栏对应的游戏。
@@ -386,6 +388,7 @@ mod tests {
             MSG_EXITED.to_string(),
             MSG_RESTARTED.to_string(),
             MSG_NO_GAME.to_string(),
+            MSG_OS_KEY_BLOCKED.to_string(),
             menu_hint(60.0),
             banner("BBKEMU V0.20"),
             GAME_LIST_TITLE.to_string(),

@@ -1183,6 +1183,7 @@ impl Ui {
         match group {
             KeyGroup::AlphaNum => (sk.keyboard_key, legible(sk.keyboard_key, sk.text_main, sk.menu_bg)),
             KeyGroup::Function => (sk.panel_head, legible(sk.panel_head, sk.text_main, sk.on_sel)),
+            KeyGroup::System => (sk.menu_bg, legible(sk.menu_bg, sk.text_dim, sk.text_main)),
             KeyGroup::Direction => (sk.menu_sel, legible(sk.menu_sel, sk.on_sel, sk.text_main)),
             KeyGroup::Confirm => (sk.primary, legible(sk.primary, sk.on_primary, sk.text_main)),
             KeyGroup::Action => (sk.track, legible(sk.track, sk.accent, sk.text_main)),
@@ -1256,9 +1257,16 @@ impl Ui {
             let w = k.w as i32;
             let h = k.h as i32;
             let (bg, ink) = self.keycap_colors(k.group, *pressed);
-            fill_round(fb, x, y, w, h, [KEY_R; 4], bg);
-            // Crisp bottom lip gives each key physical keycap depth.
-            fill_rect(fb, x + KEY_R, y + h - 2, w - 2 * KEY_R, 1, sk.line);
+            if k.group == crate::input_map::KeyGroup::System && !*pressed {
+                // Recessed 1 px outline distinguishes shielded hardware switches
+                // (`开关`/`菜单`/`双解`/`同反`) from active game keys.
+                fill_round(fb, x, y, w, h, [KEY_R; 4], sk.line);
+                fill_round(fb, x + 1, y + 1, w - 2, h - 2, [KEY_R - 1; 4], bg);
+            } else {
+                fill_round(fb, x, y, w, h, [KEY_R; 4], bg);
+                // Crisp bottom lip gives each key physical keycap depth.
+                fill_rect(fb, x + KEY_R, y + h - 2, w - 2 * KEY_R, 1, sk.line);
+            }
 
             let label = clip_text(text::key_label(k.key), w - 8, 2);
             let label_w = text_width(label, 2);
@@ -2275,6 +2283,7 @@ mod tests {
             for group in [
                 crate::input_map::KeyGroup::AlphaNum,
                 crate::input_map::KeyGroup::Function,
+                crate::input_map::KeyGroup::System,
                 crate::input_map::KeyGroup::Direction,
                 crate::input_map::KeyGroup::Confirm,
                 crate::input_map::KeyGroup::Action,

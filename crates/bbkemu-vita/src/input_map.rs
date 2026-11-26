@@ -28,7 +28,10 @@ impl Default for ButtonMap {
         Self {
             cross: BbkKey::Enter,
             circle: BbkKey::Exit,
-            triangle: BbkKey::HomeMenu,
+            // Triangle used to send `BbkKey::HomeMenu` (0x01), which BBK OS
+            // interprets as an application-switch exit request and kills the
+            // running `.gam`. Space is widely used by games and never quits.
+            triangle: BbkKey::Space,
             square: BbkKey::Del,
             up: BbkKey::Up,
             down: BbkKey::Down,
@@ -38,6 +41,20 @@ impl Default for ButtonMap {
             r_shoulder: BbkKey::PgDn,
         }
     }
+}
+
+/// Keys reserved by BBK OS (`E.BIN`) to terminate the active `.gam` and switch
+/// to the dictionary's power/home/dictionary apps (`0x00..=0x03`).
+///
+/// Inside the emulator there is no dictionary desktop to switch into, so
+/// injecting these four codes simply causes the game to return to the
+/// synthetic `BRK` exit stub and dumps the player back to the game list.
+#[inline]
+pub const fn is_os_exit_key(key: BbkKey) -> bool {
+    matches!(
+        key,
+        BbkKey::OnOff | BbkKey::HomeMenu | BbkKey::EcSj | BbkKey::EcSw
+    )
 }
 
 impl ButtonMap {
@@ -70,13 +87,16 @@ impl ButtonMap {
 pub enum KeyGroup {
     /// Digits (1-0), QWERTY letters (Q-P / A-L / Z-M), and wide spacebar.
     AlphaNum,
-    /// Dictionary / system / edit / paging hotkeys and input mode toggles.
+    /// Dictionary / edit / paging hotkeys and input mode toggles.
     Function,
+    /// Hardware OS-switch keys (`开关`/`菜单`/`双解`/`同反`) kept for authentic
+    /// 4988 layout but shielded from terminating the running game.
+    System,
     /// Inverted-T arrow cluster (Up over Left / Down / Right).
     Direction,
     /// Primary confirm key (Enter).
     Confirm,
-    /// Power / delete / exit keys.
+    /// Delete / exit keys.
     Action,
 }
 
@@ -129,9 +149,11 @@ pub fn touch_keyboard() -> Vec<TouchKey> {
     let mut keys = Vec::with_capacity(60);
 
     // 1. Left wing (2x4 = 8 keys): BBK 4988 dictionary & system hotkeys.
+    // Top four (`开关`/`菜单`/`双解`/`同反`) are BBK OS-switch keys shielded
+    // from exiting the active game (`KeyGroup::System`).
     let left_rows: [[(BbkKey, KeyGroup); 2]; 4] = [
-        [(BbkKey::OnOff, KeyGroup::Action), (BbkKey::HomeMenu, KeyGroup::Function)],
-        [(BbkKey::EcSj, KeyGroup::Function), (BbkKey::EcSw, KeyGroup::Function)],
+        [(BbkKey::OnOff, KeyGroup::System), (BbkKey::HomeMenu, KeyGroup::System)],
+        [(BbkKey::EcSj, KeyGroup::System), (BbkKey::EcSw, KeyGroup::System)],
         [(BbkKey::Dlg, KeyGroup::Function), (BbkKey::Spk, KeyGroup::Function)],
         [(BbkKey::Download, KeyGroup::Function), (BbkKey::Ce, KeyGroup::Function)],
     ];
@@ -369,7 +391,7 @@ mod tests {
         let map = ButtonMap::default();
         for (mask, key) in [(SCE_CTRL_CROSS, BbkKey::Enter),
                             (SCE_CTRL_CIRCLE, BbkKey::Exit),
-                            (SCE_CTRL_TRIANGLE, BbkKey::HomeMenu),
+                            (SCE_CTRL_TRIANGLE, BbkKey::Space),
                             (SCE_CTRL_SQUARE, BbkKey::Del),
                             (SCE_CTRL_UP, BbkKey::Up),
                             (SCE_CTRL_DOWN, BbkKey::Down),
@@ -381,5 +403,22 @@ mod tests {
         }
         assert_eq!(map.map_buttons(SCE_CTRL_CROSS | SCE_CTRL_UP), Some(BbkKey::Enter));
         assert_eq!(map.map_buttons(SCE_CTRL_START | SCE_CTRL_SELECT), None);
+    }
+
+    #[test]
+    fn os_exit_keys_match_exactly_four_system_hotkeys() {
+        let mut blocked = Vec::new();
+        for code in 0u8..60 {
+            let k = BbkKey::from_code(code).unwrap();
+            if is_os_exit_key(k) {
+                blocked.push(k);
+            }
+        }
+        assert_eq!(
+            blocked,
+            vec![BbkKey::OnOff, BbkKey::HomeMenu, BbkKey::EcSj, BbkKey::EcSw]
+        );
+        assert!(!is_os_exit_key(BbkKey::Exit));
+        assert!(!is_os_exit_key(ButtonMap::default().triangle));
     }
 }

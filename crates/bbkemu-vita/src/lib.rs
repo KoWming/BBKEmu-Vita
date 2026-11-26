@@ -41,7 +41,7 @@ use bbkemu_core::model::BbkModel;
 use bbkemu_core::save::SaveState;
 
 use config::{Config, ScreenFilter};
-use input_map::{map_touch, touch_keyboard, ButtonMap, TouchKey};
+use input_map::{is_os_exit_key, map_touch, touch_keyboard, ButtonMap, TouchKey};
 use text as ui_text;
 use ui::{InfoPanel, MenuEntry, Ui};
 use ui as ui_helpers;
@@ -57,7 +57,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.71";
+const BUILD_TAG: &str = "BBKEMU V0.72";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -1205,7 +1205,11 @@ fn key_repeat_due(interval_ms: u64, now_us: u64, next_us: u64) -> bool {
 /// One input router: UI transitions consume the frame; held menu controls
 /// remain blocked until released, and an absent touch never releases a pad key.
 fn release_game_key(state: &mut AppState) {
-    if state.held_key.take().is_some() { state.emu.key_up(); }
+    if let Some(k) = state.held_key.take() {
+        if !is_os_exit_key(k) {
+            state.emu.key_up();
+        }
+    }
     state.ui.clear_pressed();
 }
 
@@ -1253,12 +1257,21 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
                 state.held_key = key;
                 state.next_key_repeat_us =
                     now_us.saturating_add(state.cfg.key_repeat_ms.saturating_mul(1000));
-                if let Some(k) = key { state.emu.key_down(k); state.ui.mark_pressed(k, true); }
+                if let Some(k) = key {
+                    state.ui.mark_pressed(k, true);
+                    if is_os_exit_key(k) {
+                        state.ui.set_message(ui_text::MSG_OS_KEY_BLOCKED, now_us / 1000);
+                    } else {
+                        state.emu.key_down(k);
+                    }
+                }
             } else if let Some(k) = key {
                 // The pad only says "held"; walking needs another press, so the
                 // frame loop re-sends it at the configured pace. Phase-locking
                 // the deadline avoids drifting 120 ms out to 8 frames (133 ms).
-                if key_repeat_due(state.cfg.key_repeat_ms, now_us, state.next_key_repeat_us) {
+                if !is_os_exit_key(k)
+                    && key_repeat_due(state.cfg.key_repeat_ms, now_us, state.next_key_repeat_us)
+                {
                     state.perf.repeats = state.perf.repeats.saturating_add(1);
                     state.emu.key_down(k);
                     state.next_key_repeat_us = advance_repeat_deadline(
