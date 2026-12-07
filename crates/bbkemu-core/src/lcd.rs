@@ -13,6 +13,21 @@ pub enum LcdOrientation {
     Landscape,
 }
 
+/// LCD display refresh core mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LcdRefreshMode {
+    /// Original single-buffer BBK LCD scanning core (`SYSCON` Halt 2-frame latch
+    /// + 4-slice sub-frame duty).
+    #[default]
+    ClassicLcd,
+    /// Virtual Double-Buffer VSync Frame Presenter: treats guest VRAM as an
+    /// off-screen backbuffer and atomically flips completed frames to the
+    /// presented frontbuffer on multi-signal commit (`SYSCON` Halt, fullscreen
+    /// `SysPicture` completion, or VRAM write-burst quiet windows with blanking
+    /// protection), delivering tear-free, flash-free modern OLED/LCD refresh.
+    VirtualDoubleBuffer,
+}
+
 impl LcdOrientation {
     /// Get the display width for this orientation
     pub fn width(&self) -> usize {

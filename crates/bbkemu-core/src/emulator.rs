@@ -10,7 +10,7 @@ use crate::cpu::CpuWrapper;
 use crate::debug::Debugger;
 use crate::gam::GamFile;
 use crate::input::{BbkKey, Input};
-use crate::lcd::{Lcd, LcdOrientation, LcdTheme};
+use crate::lcd::{Lcd, LcdOrientation, LcdRefreshMode, LcdTheme};
 use crate::memory::Memory;
 use crate::model::{BbkModel, MODEL_4980};
 use crate::save::SaveState;
@@ -50,6 +50,8 @@ pub struct Emulator {
     lcd_orientation: LcdOrientation,
     /// LCD color theme
     lcd_theme: LcdTheme,
+    /// Active LCD display refresh engine (`ClassicLcd` vs `VirtualDoubleBuffer`)
+    lcd_refresh_mode: LcdRefreshMode,
     /// CPU clock rate multiplier (1.0 = normal speed)
     cpu_rate: f32,
     /// Timer clock rate multiplier (1.0 = normal speed)
@@ -97,6 +99,9 @@ pub struct Emulator {
     last_frame_end_valid: bool,
     latched_valid: bool,
     latched_age: u8,
+    /// Virtual Double-Buffer VSync Frame Presenter state (used when
+    /// `lcd_refresh_mode == LcdRefreshMode::VirtualDoubleBuffer`).
+    vdb: VdbPresenter,
     lcd_rgb_cache: Box<[u16; 159 * 96]>,
     lcd_scratch: Box<[u16; 159 * 96]>,
     lcd_rgb_key: Option<(u16, u16, u8, LcdOrientation)>,
@@ -116,6 +121,485 @@ fn boxed_array<T: Copy, const N: usize>(val: T) -> Box<[T; N]> {
     debug_assert_eq!(boxed.len(), N);
     // SAFETY: `boxed` has length `N`, matching `[T; N]`.
     unsafe { Box::from_raw(Box::into_raw(boxed) as *mut [T; N]) }
+}
+
+#[inline]
+fn snapshot_live_vram(ram: &[u8], dst: &mut [u8; 0x0C00]) {
+    dst.copy_from_slice(&ram[0x0400..0x1000]);
+    dst[0] = ram[0x1000];
+}
+
+#[inline]
+fn count_slice_ink(slice: &[u8]) -> u32 {
+    let mut total = 0u32;
+    let (prefix, words, suffix) = unsafe { slice.align_to::<u64>() };
+    for &b in prefix {
+        total += b.count_ones();
+    }
+    for &w in words {
+        total += w.count_ones();
+    }
+    for &b in suffix {
+        total += b.count_ones();
+    }
+    total
+}
+
+/// Count lit pixels across the 4 contiguous horizontal screen bands of BBK LCD RAM:
+/// - `bands[0]`: `y = 0..=23`  (`vram[0x0540..0x0840]`)
+/// - `bands[1]`: `y = 24..=47` (`vram[0x0240..0x0540]`)
+/// - `bands[2]`: `y = 48..=65` (`ram[0x1000]` + `vram[0x0001..0x0240]`)
+/// - `bands[3]`: `y = 66..=95` (`vram[0x0840..0x0C00]`)
+#[inline]
+fn count_live_vram_bands(ram: &[u8]) -> ([u32; 4], u32) {
+    let base = &ram[0x0400..0x1000];
+    let b0 = count_slice_ink(&base[0x0540..0x0840]);
+    let b1 = count_slice_ink(&base[0x0240..0x0540]);
+    let b2 = ram[0x1000].count_ones() + count_slice_ink(&base[0x0001..0x0240]);
+    let b3 = count_slice_ink(&base[0x0840..0x0C00]);
+    ([b0, b1, b2, b3], b0 + b1 + b2 + b3)
+}
+
+#[inline]
+fn count_vram_buf_bands(vram: &[u8; 0x0C00]) -> ([u32; 4], u32) {
+    let b0 = count_slice_ink(&vram[0x0540..0x0840]);
+    let b1 = count_slice_ink(&vram[0x0240..0x0540]);
+    let b2 = count_slice_ink(&vram[0x0000..0x0240]);
+    let b3 = count_slice_ink(&vram[0x0840..0x0C00]);
+    ([b0, b1, b2, b3], b0 + b1 + b2 + b3)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCallGate {
+    /// Expected 6502 stack pointer once `JSR $D2F6` returns via `RTS`.
+    return_sp: u8,
+    /// `Memory::vram_write_ops` snapshot at `CALL_GATE` entry.
+    start_write_ops: u32,
+    /// Guest CPU cycles elapsed inside this `CALL_GATE` call.
+    elapsed_cycles: u32,
+    /// True when this firmware call is a fullscreen or full-playfield VRAM blit.
+    is_large_blit: bool,
+}
+
+/// Virtual Double-Buffer VSync Frame Presenter.
+///
+/// Treats live guest VRAM (`ram[0x0401..=0x1000]`) as an off-screen backbuffer,
+/// stages completed frames into `staged_vram` upon multi-signal end-of-draw
+/// detection (`SYSCON` Halt, fullscreen/playfield `CALL_GATE` blit completion,
+/// or VRAM write-burst quiet windows with regional blanking protection), and
+/// atomically flips `presented_vram` on 60 Hz VSync boundaries.
+///
+/// All timing budgets are measured in emulated 4 MHz 6502 CPU cycles rather than
+/// host frames so multi-frame CJK/RPG redraws (`200,000..750,000` cycles across
+/// 3..8 host frames) are never force-committed mid-draw.
+struct VdbPresenter {
+    presented_vram: Box<[u8; 0x0C00]>,
+    presented_bands: [u32; 4],
+    presented_ink: u32,
+    presented_valid: bool,
+    staged_vram: Box<[u8; 0x0C00]>,
+    staged_bands: [u32; 4],
+    staged_ink: u32,
+    staged_ready: bool,
+    /// Memoized `(bands, total_ink)` of live VRAM since the most recent VRAM store.
+    /// Avoids re-scanning 3 KiB of VRAM across quiet batches on PSVita Cortex-A9.
+    cached_live_bands: Option<([u32; 4], u32)>,
+    last_write_ops: u32,
+    last_mutation_ops: u32,
+    dirty_since_commit: bool,
+    /// Consecutive guest CPU cycles with zero VRAM write operations.
+    quiet_cycles: u32,
+    /// Remaining guest CPU cycles during which the game is treated as `SYSCON` Halt-paced.
+    halt_paced_cycles: u32,
+    /// Guest CPU cycles elapsed since the first uncommitted VRAM mutation of the current draw pass.
+    uncommitted_cycles: u32,
+    /// Currently executing top-level `CALL_GATE` (`$D2F6`) firmware OS call, if any.
+    active_gate: Option<ActiveCallGate>,
+    /// Set when a fullscreen/playfield `CALL_GATE` blit returns; commits after a short
+    /// grace window (`POST_BLIT_QUIET_CYCLES`) unless follow-up overlay writes arrive.
+    post_blit_pending: bool,
+}
+
+impl VdbPresenter {
+    /// Post-blit grace window (`0.6 ms` at 4 MHz) after a fullscreen/playfield
+    /// `SysPicture` / `SysPutBlock` returns to game code with zero follow-up VRAM writes.
+    const POST_BLIT_QUIET_CYCLES: u32 = 2_400;
+    /// Shorter VBlank post-blit settle (`0.15 ms` = ~150 instructions in game code) so a
+    /// backbuffer blit that finishes right before 60 Hz VSync does not slip an extra frame.
+    const VBLANK_POST_BLIT_QUIET_CYCLES: u32 = 600;
+    /// Quiet window (`1.8 ms` at 4 MHz) confirming end-of-frame in non-halting busy-poll games.
+    /// Cleanly above intra-draw `8.BIN` glyph/tile gaps (`<= 6,229` cycles) and below
+    /// end-of-frame logic/poll gaps (`>= 8,584` cycles across `抗日小兵`/`大乱斗`/`魔塔`/`伏魔记`/`新仙剑`).
+    const BUSY_QUIET_CYCLES: u32 = 7_200;
+    /// Fallback quiet window (`12.0 ms` at 4 MHz) while `halt_paced_cycles > 0`.
+    const HALT_FALLBACK_QUIET_CYCLES: u32 = 48_000;
+    /// Quiet window (`40.0 ms` at 4 MHz) required in non-halted mode when a screen band
+    /// suffered a >58% regional clear (e.g. dialog box cleared while Flash script decompresses
+    /// for ~108,000 cycles before `SysPrintString` and `SYSCON` Halt).
+    const REGIONAL_DROP_QUIET_CYCLES: u32 = 160_000;
+    /// Undisturbed Halt settle (`4.0 ms` at 4 MHz) required when total or regional ink
+    /// suddenly dropped (e.g. partial dialog clear vs genuinely sparse new scene).
+    const SPARSE_HALT_SETTLE_CYCLES: u32 = 16_000;
+    /// Quiet cycles (`40.0 ms` at 4 MHz) with zero VRAM writes required to confirm an
+    /// intentional all-blank (`0` ink) screen transition without `SYSCON` Halt.
+    const BLANK_SETTLE_CYCLES: u32 = 160_000;
+    /// Duration (`175 ms` at 1.0x / `116 ms` at 1.5x) to retain Halt-paced status across
+    /// multi-frame `SYSCON`-halted CJK scroll/dialog steps (`450,000..550,000` cycles),
+    /// while decaying within a single `120 ms` key-repeat step once entering live gameplay.
+    const HALT_PACED_TTL_CYCLES: u32 = 700_000;
+    /// Continuous-draw cap (`~24 FPS` floor at 1.5x) for active non-halting gameplay
+    /// when screen density is intact (no blanking or regional band wipe).
+    const ACTIVE_MAX_DRAW_CYCLES: u32 = 250_000;
+    /// Continuous-draw cap (`~130 ms` at 1.5x) after a regional band drop in non-halting mode
+    /// so `Clear -> Decompress -> Draw` dialog boxes (~650k cycles) finish cleanly without
+    /// locking sparse new rooms in a stale-frame loop.
+    const DROP_MAX_DRAW_CYCLES: u32 = 780_000;
+    /// Protected continuous-draw upper bound (`300 ms` at 1.0x / `200 ms` at 1.5x) used
+    /// during `SYSCON`-paced multi-frame scrolling CJK scenes or initial boot draw.
+    const MAX_CONTINUOUS_DRAW_CYCLES: u32 = 1_200_000;
+
+    fn new() -> Self {
+        Self {
+            presented_vram: boxed_array(0),
+            presented_bands: [0; 4],
+            presented_ink: 0,
+            presented_valid: false,
+            staged_vram: boxed_array(0),
+            staged_bands: [0; 4],
+            staged_ink: 0,
+            staged_ready: false,
+            cached_live_bands: None,
+            last_write_ops: 0,
+            last_mutation_ops: 0,
+            dirty_since_commit: false,
+            quiet_cycles: 0,
+            halt_paced_cycles: 0,
+            uncommitted_cycles: 0,
+            active_gate: None,
+            post_blit_pending: false,
+        }
+    }
+
+    fn reset(&mut self, write_ops: u32, mutation_ops: u32) {
+        self.presented_bands = [0; 4];
+        self.presented_ink = 0;
+        self.presented_valid = false;
+        self.staged_bands = [0; 4];
+        self.staged_ink = 0;
+        self.staged_ready = false;
+        self.cached_live_bands = None;
+        self.last_write_ops = write_ops;
+        self.last_mutation_ops = mutation_ops;
+        self.dirty_since_commit = false;
+        self.quiet_cycles = 0;
+        self.halt_paced_cycles = 0;
+        self.uncommitted_cycles = 0;
+        self.active_gate = None;
+        self.post_blit_pending = false;
+    }
+
+    fn seed_from_vram(&mut self, src: &[u8; 0x0C00], write_ops: u32, mutation_ops: u32) {
+        self.reset(write_ops, mutation_ops);
+        self.presented_vram.copy_from_slice(src);
+        let (bands, ink) = count_vram_buf_bands(src);
+        self.presented_bands = bands;
+        self.presented_ink = ink;
+        self.presented_valid = true;
+    }
+
+    fn seed_from_ram(&mut self, ram: &[u8], write_ops: u32, mutation_ops: u32) {
+        self.reset(write_ops, mutation_ops);
+        snapshot_live_vram(ram, &mut self.presented_vram);
+        let (bands, ink) = count_vram_buf_bands(&self.presented_vram);
+        self.presented_bands = bands;
+        self.presented_ink = ink;
+        self.presented_valid = true;
+    }
+
+    #[inline]
+    fn reference_bands(&self) -> ([u32; 4], u32) {
+        if self.staged_ready {
+            (self.staged_bands, self.staged_ink)
+        } else if self.presented_valid {
+            (self.presented_bands, self.presented_ink)
+        } else {
+            ([0; 4], 0)
+        }
+    }
+
+    #[inline]
+    fn live_bands_cached(&mut self, ram: &[u8]) -> ([u32; 4], u32) {
+        if let Some(cached) = self.cached_live_bands {
+            cached
+        } else {
+            let res = count_live_vram_bands(ram);
+            self.cached_live_bands = Some(res);
+            res
+        }
+    }
+
+    /// True when live VRAM suffered either a >40% whole-screen ink drop (`ClearScreen`)
+    /// or a >45% regional collapse in any populated horizontal band (e.g. clearing a
+    /// bottom dialog box over a dense RPG map or wiping a top title banner mid-scroll).
+    #[inline]
+    fn is_sudden_ink_drop(&self, live_bands: &[u32; 4], live_ink: u32) -> bool {
+        let (ref_bands, ref_ink) = self.reference_bands();
+        if live_ink == 0 {
+            return ref_ink > 0;
+        }
+        if ref_ink >= 48 && (live_ink as u64) * 10 < (ref_ink as u64) * 6 {
+            return true;
+        }
+        let mut b = 0usize;
+        while b < 4 {
+            let rb = ref_bands[b];
+            if rb >= 160 && (live_bands[b] as u64) * 20 < (rb as u64) * 11 {
+                return true;
+            }
+            b += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn in_large_blit(&self, now_in_picture: bool) -> bool {
+        now_in_picture || self.active_gate.is_some_and(|g| g.is_large_blit)
+    }
+
+    /// Record entry into firmware `CALL_GATE` (`$D2F6`) from guest game code (`PC < $D000`),
+    /// identifying fullscreen or full-playfield blits (`SysPicture` `$E78E`, `SysPutBlock` `$E87A`).
+    #[inline]
+    fn on_call_gate(&mut self, cpu: &CpuWrapper) {
+        let sp = cpu.sp();
+        let mem = cpu.memory();
+        let ret = u16::from_le_bytes([
+            mem.ram[0x100 | sp.wrapping_add(1) as usize],
+            mem.ram[0x100 | sp.wrapping_add(2) as usize],
+        ]);
+        if ret >= 0xD000 {
+            return;
+        }
+        if let Some(prev) = self.active_gate {
+            let depth = prev.return_sp.wrapping_sub(sp);
+            if depth <= 2 || depth > 0xC0 {
+                if prev.is_large_blit {
+                    self.post_blit_pending = true;
+                }
+                self.active_gate = None;
+            } else {
+                // Nested CALL_GATE from an IRQ handler inside an active syscall: preserve outer.
+                return;
+            }
+        }
+        let api = mem.read16(0x26);
+        let args = mem.read16(0x28);
+        let mut is_large_blit = false;
+        if matches!(api, 0xE78E | 0xE87A)
+            && args >= 0x0200
+            && (args as usize + 3) <= crate::memory::RAM_SIZE
+        {
+            let ax = cpu.a();
+            let b0 = mem.read(args);
+            let b1 = mem.read(args + 1);
+            let b2 = mem.read(args + 2);
+            if ax < 160 && b1 < 160 && b0 < 96 && b2 < 96 {
+                let w = ax.abs_diff(b1);
+                let h = b0.abs_diff(b2);
+                if w >= 112 && h >= 64 {
+                    is_large_blit = true;
+                }
+            }
+        }
+        self.active_gate = Some(ActiveCallGate {
+            return_sp: sp.wrapping_add(2),
+            start_write_ops: mem.vram_write_ops,
+            elapsed_cycles: 0,
+            is_large_blit,
+        });
+    }
+
+    #[inline]
+    fn stage_live(&mut self, ram: &[u8], live_bands: [u32; 4], live_ink: u32) {
+        snapshot_live_vram(ram, &mut self.staged_vram);
+        self.staged_bands = live_bands;
+        self.staged_ink = live_ink;
+        self.staged_ready = true;
+        self.dirty_since_commit = false;
+        self.uncommitted_cycles = 0;
+        self.post_blit_pending = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn on_step(
+        &mut self,
+        ram: &[u8],
+        cycles: u32,
+        pc: u16,
+        sp: u8,
+        status: u8,
+        was_halted: bool,
+        now_halted: bool,
+        was_in_picture: bool,
+        now_in_picture: bool,
+        write_ops: u32,
+        mutation_ops: u32,
+    ) {
+        if write_ops != self.last_write_ops {
+            self.last_write_ops = write_ops;
+            self.quiet_cycles = 0;
+            self.post_blit_pending = false;
+            self.cached_live_bands = None;
+            if mutation_ops != self.last_mutation_ops {
+                self.last_mutation_ops = mutation_ops;
+                self.dirty_since_commit = true;
+            }
+        } else {
+            self.quiet_cycles = self.quiet_cycles.saturating_add(cycles);
+        }
+
+        if let Some(mut gate) = self.active_gate {
+            gate.elapsed_cycles = gate.elapsed_cycles.saturating_add(cycles);
+            if !gate.is_large_blit && write_ops.wrapping_sub(gate.start_write_ops) >= 960 {
+                gate.is_large_blit = true;
+            }
+            let depth = gate.return_sp.wrapping_sub(sp);
+            let returned = depth == 0
+                || depth > 0xC0
+                || ((0x0400..0xD000).contains(&pc) && depth <= 4 && (status & 0x04 == 0));
+            if returned || gate.elapsed_cycles >= 350_000 {
+                if returned && gate.is_large_blit {
+                    self.post_blit_pending = true;
+                }
+                self.active_gate = None;
+            } else {
+                self.active_gate = Some(gate);
+            }
+        }
+
+        if self.dirty_since_commit {
+            self.uncommitted_cycles = self.uncommitted_cycles.saturating_add(cycles);
+        }
+
+        if was_halted || now_halted {
+            self.halt_paced_cycles = Self::HALT_PACED_TTL_CYCLES;
+        } else if self.halt_paced_cycles > 0 {
+            self.halt_paced_cycles = self.halt_paced_cycles.saturating_sub(cycles);
+        }
+
+        // Signal 1a: Verified vertical-bitmap `SysPicture(0, 0, 158, 95)` atomic completion.
+        if was_in_picture && !now_in_picture {
+            let (bands, live_ink) = self.live_bands_cached(ram);
+            self.stage_live(ram, bands, live_ink);
+            return;
+        }
+        if self.in_large_blit(now_in_picture) || !self.dirty_since_commit {
+            return;
+        }
+
+        // Signal 1b: Standard horizontal `CALL_GATE` fullscreen/playfield blit (`$E78E` / `$E87A`)
+        // returned to game code with no follow-up overlay writes during the post-blit grace window.
+        if self.post_blit_pending {
+            let post_quiet_ready = (self.active_gate.is_none()
+                && self.quiet_cycles >= Self::POST_BLIT_QUIET_CYCLES)
+                || self.quiet_cycles >= Self::BUSY_QUIET_CYCLES;
+            if post_quiet_ready {
+                self.post_blit_pending = false;
+                let (bands, live_ink) = self.live_bands_cached(ram);
+                if live_ink > 0 && !self.is_sudden_ink_drop(&bands, live_ink) {
+                    self.stage_live(ram, bands, live_ink);
+                    return;
+                }
+            }
+        }
+
+        // Signal 2: Intentional all-blank or permanently cleared band settled across >= 40 ms.
+        if self.quiet_cycles >= Self::BLANK_SETTLE_CYCLES {
+            let (bands, live_ink) = self.live_bands_cached(ram);
+            self.stage_live(ram, bands, live_ink);
+            return;
+        }
+
+        // Signal 3: `SYSCON` Halt commit (immediate when ink density is normal;
+        // brief 4 ms undisturbed Halt settle after regional/global ink drop).
+        if now_halted {
+            if !was_halted || self.quiet_cycles >= Self::SPARSE_HALT_SETTLE_CYCLES {
+                let (bands, live_ink) = self.live_bands_cached(ram);
+                if live_ink > 0
+                    && (!self.is_sudden_ink_drop(&bands, live_ink)
+                        || self.quiet_cycles >= Self::SPARSE_HALT_SETTLE_CYCLES)
+                {
+                    self.stage_live(ram, bands, live_ink);
+                }
+            }
+            return;
+        }
+
+        // Signal 4: VRAM write-burst quiet window for busy-polling games that
+        // poll keyboard/timers in a loop without invoking `SYSCON` Halt.
+        let quiet_threshold = if self.halt_paced_cycles == 0 {
+            Self::BUSY_QUIET_CYCLES
+        } else {
+            Self::HALT_FALLBACK_QUIET_CYCLES
+        };
+        if self.quiet_cycles >= quiet_threshold {
+            let (bands, live_ink) = self.live_bands_cached(ram);
+            if live_ink > 0
+                && (!self.is_sudden_ink_drop(&bands, live_ink)
+                    || self.quiet_cycles >= Self::REGIONAL_DROP_QUIET_CYCLES)
+            {
+                self.stage_live(ram, bands, live_ink);
+            }
+        }
+    }
+
+    fn on_vblank(&mut self, ram: &[u8], frame_had_writes: bool, now_in_picture: bool) {
+        let in_blit = self.in_large_blit(now_in_picture);
+        if self.dirty_since_commit && !in_blit {
+            let (bands, live_ink) = self.live_bands_cached(ram);
+            let drop = self.is_sudden_ink_drop(&bands, live_ink);
+            if self.post_blit_pending
+                && self.active_gate.is_none()
+                && self.quiet_cycles >= Self::VBLANK_POST_BLIT_QUIET_CYCLES
+                && live_ink > 0
+                && !drop
+            {
+                self.stage_live(ram, bands, live_ink);
+            } else {
+                let max_draw_cycles = if self.halt_paced_cycles > 0 || self.presented_ink < 64 {
+                    Self::MAX_CONTINUOUS_DRAW_CYCLES
+                } else if drop {
+                    Self::DROP_MAX_DRAW_CYCLES
+                } else {
+                    Self::ACTIVE_MAX_DRAW_CYCLES
+                };
+                if self.uncommitted_cycles >= max_draw_cycles {
+                    self.stage_live(ram, bands, live_ink);
+                }
+            }
+        } else if !self.dirty_since_commit {
+            self.uncommitted_cycles = 0;
+        }
+
+        // Atomic VSync pointer swap (`staged_vram` -> `presented_vram`).
+        if self.staged_ready {
+            std::mem::swap(&mut self.presented_vram, &mut self.staged_vram);
+            self.presented_bands = self.staged_bands;
+            self.presented_ink = self.staged_ink;
+            self.presented_valid = true;
+            self.staged_ready = false;
+        } else if !self.presented_valid && !in_blit {
+            let (bands, live_ink) = self.live_bands_cached(ram);
+            if !frame_had_writes || live_ink > 0 {
+                snapshot_live_vram(ram, &mut self.presented_vram);
+                self.presented_bands = bands;
+                self.presented_ink = live_ink;
+                self.presented_valid = true;
+                self.dirty_since_commit = false;
+                self.uncommitted_cycles = 0;
+            }
+        }
+    }
 }
 
 struct HleFarCall {
@@ -142,6 +626,7 @@ impl Emulator {
             model,
             lcd_orientation: LcdOrientation::Portrait,
             lcd_theme: LcdTheme::GREY,
+            lcd_refresh_mode: LcdRefreshMode::ClassicLcd,
             cpu_rate: 1.0,
             timer_rate: 1.0,
             running: false,
@@ -164,6 +649,7 @@ impl Emulator {
             last_frame_end_valid: false,
             latched_valid: false,
             latched_age: 0,
+            vdb: VdbPresenter::new(),
             lcd_rgb_cache: boxed_array(0),
             lcd_scratch: boxed_array(0),
             lcd_rgb_key: None,
@@ -222,20 +708,20 @@ impl Emulator {
         self.latched_valid = false;
         self.latched_age = 0;
         self.last_frame_end_valid = false;
-        self.lcd_rgb_key = None;
-        self.lcd.clear();
-        self.cpu.power_on();
-        self.cpu.reset();
-        self.run_os_init()?;
-
-        // Load game into flash at 0x20D000
+        let (w_ops, m_ops) = {
+            let mem = self.cpu.memory();
+            (mem.vram_write_ops, mem.vram_mutation_ops)
+        };
+        self.vdb.reset(w_ops, m_ops);
+        // Stage cartridge payload + FAT headers in Flash BEFORE `run_os_init()` so the
+        // BBK OS Flash filesystem scan at boot sees the exact live directory & occupied sectors.
         let flash_offset = 0xD000;
         let game_data = &gam.data;
         let end = (flash_offset + game_data.len()).min(self.cpu.memory().flash.len());
         self.cpu.memory_mut().flash[flash_offset..end]
             .copy_from_slice(&game_data[..end - flash_offset]);
+        self.cpu.memory_mut().set_gam_flash_end(end);
 
-        // Setup flash headers
         let sys_hdr = [
             0xC0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
             0x00, 0x2F,
@@ -253,6 +739,13 @@ impl Emulator {
         let flash_base = 0x8000;
         self.cpu.memory_mut().flash[flash_base..flash_base + 16].copy_from_slice(&sys_hdr);
         self.cpu.memory_mut().flash[flash_base + 16..flash_base + 32].copy_from_slice(&gam_hdr);
+        self.cpu.memory_mut().refresh_pages();
+
+        self.lcd_rgb_key = None;
+        self.lcd.clear();
+        self.cpu.power_on();
+        self.cpu.reset();
+        self.run_os_init()?;
 
         // Setup bank mappings
         self.cpu.memory_mut().set_bank(0x5, 0x20D);
@@ -397,15 +890,20 @@ impl Emulator {
             cycles_per_frame,
         ];
         let mut frame_saw_halt = false;
+        let use_vdb = self.lcd_refresh_mode == LcdRefreshMode::VirtualDoubleBuffer;
+        let frame_start_write_ops = self.cpu.memory().vram_write_ops;
 
         while cycles_run < cycles_per_frame && self.running {
             let halted = self.cpu.memory().ram[0x200] & 0x08 != 0;
+            let was_in_picture = self.cpu.memory().picture_read.is_some();
             if halted && !frame_saw_halt {
-                let ram = &self.cpu.memory().ram;
-                self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
-                self.latched_vram[0] = ram[0x1000];
-                self.latched_valid = true;
-                self.latched_age = 0;
+                if !use_vdb {
+                    let ram = &self.cpu.memory().ram;
+                    self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
+                    self.latched_vram[0] = ram[0x1000];
+                    self.latched_valid = true;
+                    self.latched_age = 0;
+                }
                 frame_saw_halt = true;
             }
             let cycles = if halted {
@@ -474,12 +972,15 @@ impl Emulator {
                 self.running = false;
                 break;
             }
-            if !halted && (self.cpu.memory().ram[0x200] & 0x08 != 0) {
-                let ram = &self.cpu.memory().ram;
-                self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
-                self.latched_vram[0] = ram[0x1000];
-                self.latched_valid = true;
-                self.latched_age = 0;
+            let now_halted = self.cpu.memory().ram[0x200] & 0x08 != 0;
+            if !halted && now_halted {
+                if !use_vdb {
+                    let ram = &self.cpu.memory().ram;
+                    self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
+                    self.latched_vram[0] = ram[0x1000];
+                    self.latched_valid = true;
+                    self.latched_age = 0;
+                }
                 frame_saw_halt = true;
             }
             cycles_run += cycles;
@@ -497,30 +998,61 @@ impl Emulator {
                 }
                 self.cpu.memory_mut().update_timers(ticks);
             }
-            while next_slice < 4 && cycles_run >= slice_thresholds[next_slice] {
-                let ram = &self.cpu.memory().ram;
-                self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
-                self.subframe_vram[next_slice][0] = ram[0x1000];
-                next_slice += 1;
+            if use_vdb {
+                let (pc, sp, status) = (self.cpu.pc(), self.cpu.sp(), self.cpu.status());
+                let mem = self.cpu.memory();
+                self.vdb.on_step(
+                    &mem.ram,
+                    cycles,
+                    pc,
+                    sp,
+                    status,
+                    halted,
+                    mem.ram[0x200] & 0x08 != 0,
+                    was_in_picture,
+                    mem.picture_read.is_some(),
+                    mem.vram_write_ops,
+                    mem.vram_mutation_ops,
+                );
+            } else {
+                while next_slice < 4 && cycles_run >= slice_thresholds[next_slice] {
+                    let ram = &self.cpu.memory().ram;
+                    self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
+                    self.subframe_vram[next_slice][0] = ram[0x1000];
+                    next_slice += 1;
+                }
             }
         }
         if self.running {
-            let ram = &self.cpu.memory().ram;
-            while next_slice < 4 {
-                self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
-                self.subframe_vram[next_slice][0] = ram[0x1000];
-                next_slice += 1;
-            }
-            self.subframe_count = 4;
-            if !frame_saw_halt && self.latched_valid {
-                self.latched_age = self.latched_age.saturating_add(1);
-                if self.latched_age > 2 {
-                    self.latched_valid = false;
+            if use_vdb {
+                let mem = self.cpu.memory();
+                let frame_had_writes = mem.vram_write_ops != frame_start_write_ops;
+                self.vdb.on_vblank(
+                    &mem.ram,
+                    frame_had_writes,
+                    mem.picture_read.is_some(),
+                );
+                self.subframe_count = 0;
+            } else {
+                let ram = &self.cpu.memory().ram;
+                while next_slice < 4 {
+                    self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
+                    self.subframe_vram[next_slice][0] = ram[0x1000];
+                    next_slice += 1;
+                }
+                self.subframe_count = 4;
+                if !frame_saw_halt && self.latched_valid {
+                    self.latched_age = self.latched_age.saturating_add(1);
+                    if self.latched_age > 2 {
+                        self.latched_valid = false;
+                    }
                 }
             }
         } else {
             self.subframe_count = 0;
             self.latched_valid = false;
+            let mem = self.cpu.memory();
+            self.vdb.reset(mem.vram_write_ops, mem.vram_mutation_ops);
         }
         {
             let ram = &self.cpu.memory().ram;
@@ -541,6 +1073,11 @@ impl Emulator {
     fn step(&mut self) -> u32 {
         crate::graphics_compat::prepare(&mut self.cpu);
         let pc = self.cpu.pc();
+        if self.lcd_refresh_mode == LcdRefreshMode::VirtualDoubleBuffer
+            && pc == crate::graphics_compat::CALL_GATE
+        {
+            self.vdb.on_call_gate(&self.cpu);
+        }
 
         if self.pc_trace_cap != 0 {
             if self.pc_trace.len() == self.pc_trace_cap {
@@ -902,6 +1439,47 @@ impl Emulator {
         &self.lcd_theme
     }
 
+    /// Set LCD display refresh engine (`ClassicLcd` vs `VirtualDoubleBuffer`).
+    pub fn set_lcd_refresh_mode(&mut self, mode: LcdRefreshMode) {
+        if self.lcd_refresh_mode == mode {
+            return;
+        }
+        self.lcd_refresh_mode = mode;
+        let (w_ops, m_ops) = {
+            let mem = self.cpu.memory();
+            (mem.vram_write_ops, mem.vram_mutation_ops)
+        };
+        match mode {
+            LcdRefreshMode::VirtualDoubleBuffer => {
+                if self.latched_valid {
+                    self.vdb.seed_from_vram(&self.latched_vram, w_ops, m_ops);
+                } else if self.running {
+                    let ram = &self.cpu.memory().ram;
+                    self.vdb.seed_from_ram(ram, w_ops, m_ops);
+                } else {
+                    self.vdb.reset(w_ops, m_ops);
+                }
+                self.subframe_count = 0;
+            }
+            LcdRefreshMode::ClassicLcd => {
+                if self.vdb.presented_valid && self.running {
+                    self.latched_vram.copy_from_slice(&*self.vdb.presented_vram);
+                    self.latched_valid = true;
+                    self.latched_age = 0;
+                }
+                self.vdb.reset(w_ops, m_ops);
+            }
+        }
+        self.lcd_ram_valid = false;
+        self.lcd_rgb_key = None;
+        self.lcd.mark_unsettled();
+    }
+
+    /// Get active LCD display refresh engine.
+    pub fn lcd_refresh_mode(&self) -> LcdRefreshMode {
+        self.lcd_refresh_mode
+    }
+
     /// Get the display width considering orientation
     pub fn display_width(&self) -> usize {
         self.lcd_orientation.width()
@@ -955,27 +1533,33 @@ impl Emulator {
     fn sync_external_vram_mutations(&mut self) {
         self.cpu.memory_mut().ram[0x400] = self.cpu.memory().ram[0x1000];
         if self.last_frame_end_valid {
-            let live = &self.cpu.memory().ram[0x0400..0x1000];
-            if live != &self.last_frame_end_vram[..] {
+            let mut cur = [0u8; 0x0C00];
+            snapshot_live_vram(&self.cpu.memory().ram, &mut cur);
+            if cur[..] != self.last_frame_end_vram[..] {
                 self.latched_valid = false;
                 self.latched_age = 0;
                 self.subframe_count = 0;
+                let mem = self.cpu.memory();
+                self.vdb.reset(mem.vram_write_ops, mem.vram_mutation_ops);
                 self.last_frame_end_valid = false;
             }
         }
     }
 
-    /// Decode LCD RAM into `self.lcd_pixels`, using `latched_vram` when a clean
-    /// `SYSCON` Halt frame is active and skipping work when the source bytes
-    /// have not changed since the previous decode. Returns `true` if updated.
+    /// Decode LCD RAM into `self.lcd_pixels`, using `vdb.presented_vram` (in
+    /// `VirtualDoubleBuffer` mode) or `latched_vram` (in `ClassicLcd` mode) when
+    /// active and skipping work when the source bytes have not changed since the
+    /// previous decode. Returns `true` if updated.
     fn decode_lcd_ram_cached(&mut self) -> bool {
         self.sync_external_vram_mutations();
-        let src: &[u8; 0x0C00] = if self.latched_valid {
-            &self.latched_vram
-        } else {
-            self.cpu.memory().ram[0x0400..0x1000]
+        let src: &[u8; 0x0C00] = match self.lcd_refresh_mode {
+            LcdRefreshMode::VirtualDoubleBuffer if self.vdb.presented_valid => {
+                &self.vdb.presented_vram
+            }
+            LcdRefreshMode::ClassicLcd if self.latched_valid => &self.latched_vram,
+            _ => self.cpu.memory().ram[0x0400..0x1000]
                 .try_into()
-                .expect("0x0C00 LCD RAM window")
+                .expect("0x0C00 LCD RAM window"),
         };
         if self.lcd_ram_valid && src[..] == self.lcd_ram_cache[..] {
             return false;
@@ -1011,7 +1595,10 @@ impl Emulator {
     /// layers across thousands of cycles). Returns `true` when `self.lcd_duty`
     /// holds sub-frame duty that differs from binary end-of-frame `lcd_pixels`.
     fn prepare_subframe_duty(&mut self) -> bool {
-        if self.latched_valid || self.subframe_count < 4 {
+        if self.lcd_refresh_mode == LcdRefreshMode::VirtualDoubleBuffer
+            || self.latched_valid
+            || self.subframe_count < 4
+        {
             self.subframe_count = 0;
             return false;
         }
@@ -1322,6 +1909,15 @@ impl Emulator {
         self.latched_valid = false;
         self.latched_age = 0;
         self.last_frame_end_valid = false;
+        {
+            let mem = self.cpu.memory();
+            let (w_ops, m_ops) = (mem.vram_write_ops, mem.vram_mutation_ops);
+            if self.lcd_refresh_mode == LcdRefreshMode::VirtualDoubleBuffer && self.running {
+                self.vdb.seed_from_ram(&mem.ram, w_ops, m_ops);
+            } else {
+                self.vdb.reset(w_ops, m_ops);
+            }
+        }
         self.lcd_rgb_key = None;
         self.lcd.mark_unsettled();
         Ok(())
@@ -1545,6 +2141,467 @@ mod lcd_render_tests {
         emu.write_save_state(&mut streamed)
             .expect("stream save state");
         assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn virtual_double_buffer_holds_clean_frame_across_4_frame_heavy_redraw() {
+        let mut emu = Emulator::new_default();
+        let theme = crate::lcd::LcdTheme::GREY;
+        emu.set_lcd_theme(theme);
+        emu.set_lcd_orientation(crate::lcd::LcdOrientation::Portrait);
+        emu.set_lcd_refresh_mode(LcdRefreshMode::VirtualDoubleBuffer);
+
+        // Frame 1: guest has drawn a full scene (0x401..0x420 = 0xFF) and halts.
+        for addr in 0x0401..=0x0420 {
+            emu.cpu.memory_mut().ram[addr] = 0xFF;
+        }
+        emu.cpu.memory_mut().ram[0x0200] = 0x08;
+        emu.cpu.memory_mut().ram[0x0350..0x0353].copy_from_slice(&[0x4C, 0x50, 0x03]);
+        emu.cpu.set_pc(0x0350);
+        emu.start();
+        emu.run_frame();
+
+        let mut buf = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        let old_px = 65 * 159 + 16; // byte 0x0401 MSB
+        let new_px = 64 * 159 + 16; // byte 0x0421 MSB
+        assert_eq!(buf[old_px], theme.fg);
+        assert_eq!(buf[new_px], theme.bg);
+
+        // Frames 2..=5 (4 non-halted frames > ClassicLcd's 2-frame latch cap!):
+        // Guest wakes up, wipes VRAM (`0x0401..=0x0420 = 0x00`), and actively writes
+        // VRAM in a drawing loop across 4 full host frames before halting in Frame 6.
+        emu.cpu.memory_mut().ram[0x0200] = 0x00;
+        for step in 0..4u8 {
+            // Program clears old bytes and trickles partial progress into `0x0401 + step`
+            // continuously (`LDA #0; STA $0401..; JMP loop_that_writes_vram`).
+            for addr in 0x0401..=0x0420 {
+                emu.cpu.memory_mut().write(addr, 0x00);
+            }
+            // Tight loop continuously writing 0x00 to $0401 + step (simulating active draw pass):
+            // 0350: LDA #$00; STA $0401+step; JMP $0350
+            let target_lo = 1u8.wrapping_add(step);
+            emu.cpu.memory_mut().ram[0x0350..0x0358].copy_from_slice(&[
+                0xA9, 0x00, 0x8D, target_lo, 0x04, 0x4C, 0x50, 0x03,
+            ]);
+            emu.cpu.set_pc(0x0350);
+            // Sync baseline so sync_external_vram_mutations treats above writes as in-band.
+            snapshot_live_vram(&emu.cpu.memory().ram, &mut emu.last_frame_end_vram);
+            emu.run_frame();
+
+            emu.render_lcd_with_orientation(&mut buf, 0);
+            assert_eq!(
+                buf[old_px], theme.fg,
+                "redraw frame {}: VDB must hold clean Frame 1 without mid-draw blank flash",
+                step + 2
+            );
+        }
+
+        // Frame 6: guest finishes drawing the new scene (`0x0421..=0x0440 = 0xFF`) and halts.
+        for addr in 0x0421..=0x043F {
+            emu.cpu.memory_mut().write(addr, 0xFF);
+        }
+        // 0350: LDA #$FF; STA $0440; LDA #$08; STA $0200; JMP $035A
+        emu.cpu.memory_mut().ram[0x0350..0x035D].copy_from_slice(&[
+            0xA9, 0xFF, 0x8D, 0x40, 0x04, 0xA9, 0x08, 0x8D, 0x00, 0x02, 0x4C, 0x5A, 0x03,
+        ]);
+        emu.cpu.set_pc(0x0350);
+        snapshot_live_vram(&emu.cpu.memory().ram, &mut emu.last_frame_end_vram);
+        emu.run_frame();
+
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        assert_eq!(buf[old_px], theme.bg, "old scene retired cleanly on VSync commit");
+        assert_eq!(buf[new_px], theme.fg, "completed new scene presented atomically");
+    }
+
+    #[test]
+    fn virtual_double_buffer_eliminates_tearing_in_non_halting_busy_poll_games() {
+        let mut emu = Emulator::new_default();
+        let theme = crate::lcd::LcdTheme::GREY;
+        emu.set_lcd_theme(theme);
+        emu.set_lcd_orientation(crate::lcd::LcdOrientation::Portrait);
+        emu.set_lcd_refresh_mode(LcdRefreshMode::VirtualDoubleBuffer);
+
+        // Program a non-halting 6502 game loop at $0350 (NEVER touches SYSCON $0200!):
+        // 1) Draws scene (`$0401..$0404 = $FF`),
+        // 2) Runs a ~6,000-cycle busy-poll delay loop (256 * ~23 cycles = 5,888 quiet cycles
+        //    reading KEYCODE $024E with zero VRAM writes -> triggers VDB Quiet-Window Commit!),
+        // 3) Immediately clears `$0401..$0404 = $00` and parks in a tight VRAM-clear loop for
+        //    the rest of the 66,666-cycle host frame (so at vblank live VRAM is 100% BLANK!).
+        let prog: &[u8] = &[
+            // Draw scene:
+            0xA9, 0xFF, // LDA #$FF
+            0x8D, 0x01, 0x04, // STA $0401
+            0x8D, 0x02, 0x04, // STA $0402
+            0x8D, 0x03, 0x04, // STA $0403
+            0x8D, 0x04, 0x04, // STA $0404
+            // Busy-poll input / delay (~19,200 cycles, 0 VRAM writes):
+            0xA0, 0x0F, // LDY #$0F
+            // .outer ($0360):
+            0xA2, 0x00, // LDX #$00
+            // .inner ($0362):
+            0xAD, 0x4E, 0x02, // LDA $024E (poll KEYCODE)
+            0xCA, // DEX
+            0xD0, 0xFA, // BNE .inner (-6 -> $0362)
+            0x88, // DEY
+            0xD0, 0xF5, // BNE .outer (-11 -> $0360)
+            // Start next frame's ClearScreen right before host vblank!
+            // .clear_hold ($036B):
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x01, 0x04, // STA $0401
+            0x8D, 0x02, 0x04, // STA $0402
+            0x8D, 0x03, 0x04, // STA $0403
+            0x8D, 0x04, 0x04, // STA $0404
+            0x4C, 0x6B, 0x03, // JMP .clear_hold ($036B)
+        ];
+        emu.cpu.memory_mut().ram[0x0350..0x0350 + prog.len()].copy_from_slice(prog);
+        emu.cpu.set_pc(0x0350);
+        emu.start();
+        emu.run_frame();
+
+        // Verify live VRAM at end of frame really is completely cleared to 0x00:
+        assert_eq!(
+            &emu.cpu.memory().ram[0x0401..=0x0404],
+            &[0, 0, 0, 0],
+            "live VRAM at vblank is mid-clear blank"
+        );
+
+        // Yet VirtualDoubleBuffer staged the completed frame during the input-poll quiet window
+        // and presents it atomically at VSync with zero flash!
+        let mut buf = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        assert_eq!(
+            buf[65 * 159 + 16],
+            theme.fg,
+            "VDB must present the completed busy-poll frame despite end-of-frame ClearScreen"
+        );
+    }
+
+    #[test]
+    fn virtual_double_buffer_commits_intentional_blank_screen_after_quiet_frame() {
+        let mut emu = Emulator::new_default();
+        let theme = crate::lcd::LcdTheme::GREY;
+        emu.set_lcd_theme(theme);
+        emu.set_lcd_orientation(crate::lcd::LcdOrientation::Portrait);
+        emu.set_lcd_refresh_mode(LcdRefreshMode::VirtualDoubleBuffer);
+
+        // Frame 1: draw visible content and halt.
+        emu.cpu.memory_mut().ram[0x0401] = 0xFF;
+        emu.cpu.memory_mut().ram[0x0200] = 0x08;
+        emu.cpu.memory_mut().ram[0x0350..0x0353].copy_from_slice(&[0x4C, 0x50, 0x03]);
+        emu.cpu.set_pc(0x0350);
+        emu.start();
+        emu.run_frame();
+
+        let mut buf = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        let px = 65 * 159 + 16;
+        assert_eq!(buf[px], theme.fg);
+
+        // Frame 2: guest intentionally clears screen (`STA $0401 = 0`) and halts permanently.
+        emu.cpu.memory_mut().ram[0x0200] = 0x00;
+        emu.cpu.memory_mut().ram[0x0350..0x035D].copy_from_slice(&[
+            0xA9, 0x00, 0x8D, 0x01, 0x04, 0xA9, 0x08, 0x8D, 0x00, 0x02, 0x4C, 0x5A, 0x03,
+        ]);
+        emu.cpu.set_pc(0x0350);
+        snapshot_live_vram(&emu.cpu.memory().ram, &mut emu.last_frame_end_vram);
+        emu.run_frame();
+
+        // Frame 2 holds previous frame for 1 vblank in case redraw follows:
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        assert_eq!(buf[px], theme.fg);
+
+        // Zero VRAM writes continue past 160,000 cycles (~3 frames at 1.0x) -> intentional blank screen commits!
+        emu.run_frame();
+        emu.run_frame();
+        emu.run_frame();
+        emu.render_lcd_with_orientation(&mut buf, 0);
+        assert_eq!(buf[px], theme.bg, "intentional blank screen must settle cleanly");
+    }
+
+    #[test]
+    #[ignore = "requires BBK_GAME_DIR and BBK_ROM_DIR; real-ROM anti-flicker regression"]
+    fn real_games_virtual_double_buffer_zero_flicker() {
+        let game_dir = std::env::var("BBK_GAME_DIR").expect("BBK_GAME_DIR");
+        let rom_dir = std::env::var("BBK_ROM_DIR").expect("BBK_ROM_DIR");
+        let rom_8 = std::fs::read(format!("{rom_dir}/8.BIN")).unwrap();
+        let rom_e = std::fs::read(format!("{rom_dir}/E.BIN")).unwrap();
+
+        // 1. Full 3,600-frame regression on `伏魔记 加秘籍.gam` covering opening logo,
+        //    1-px scrolling CJK prologue, multi-box dialogues, and village map movement.
+        let fumo_path = format!("{game_dir}/伏魔记 加秘籍.gam");
+        if let Ok(gam) = std::fs::read(&fumo_path) {
+            let mut emu = Emulator::new_default();
+            emu.set_fast_step(true);
+            emu.set_cpu_rate(1.5);
+            emu.set_timer_rate(1.5);
+            emu.set_lcd_refresh_mode(LcdRefreshMode::VirtualDoubleBuffer);
+            emu.load_rom_8(&rom_8);
+            emu.load_rom_e(&rom_e);
+            emu.load_gam(&gam).unwrap();
+
+            let mut prev_top_ink = 0usize;
+            let mut prev_ink = 0usize;
+            let mut distinct_frames = 0usize;
+            let mut last_px = [false; 159 * 96];
+
+            for f in 0..3600u64 {
+                if matches!(f, 620 | 2800 | 2880 | 2960 | 3040) {
+                    emu.key_down(crate::input::BbkKey::Enter);
+                }
+                if matches!(f, 624 | 2804 | 2884 | 2964 | 3044) {
+                    emu.key_up();
+                }
+                if (3250..3550).contains(&f) && f % 40 == 0 {
+                    emu.key_down(crate::input::BbkKey::Right);
+                }
+                if (3250..3550).contains(&f) && f % 40 == 8 {
+                    emu.key_up();
+                }
+                emu.run_frame();
+                let px = emu.render_lcd_buffer();
+                if px != last_px {
+                    distinct_frames += 1;
+                    last_px = px;
+                }
+                let ink = px.iter().filter(|p| **p).count();
+                let top_ink = px[..16 * 159].iter().filter(|p| **p).count();
+                let bot_ink = px[83 * 159..].iter().filter(|p| **p).count();
+
+                if (700..2650).contains(&f) {
+                    assert!(
+                        !(prev_top_ink >= 900 && top_ink + 20 < prev_top_ink),
+                        "frame {f}: top banner tore ({prev_top_ink} -> {top_ink})"
+                    );
+                    assert_eq!(
+                        bot_ink, 0,
+                        "frame {f}: unmasked bottom-margin glyph leaked ({bot_ink} px)"
+                    );
+                }
+                if (3295..3550).contains(&f) {
+                    assert!(
+                        ink >= 5500,
+                        "frame {f}: empty half-screen dialog clear flashed ({prev_ink} -> {ink})"
+                    );
+                }
+                prev_top_ink = top_ink;
+                prev_ink = ink;
+            }
+            assert!(
+                distinct_frames >= 80,
+                "expected smooth scrolling & map updates, got only {distinct_frames} distinct frames"
+            );
+        }
+
+        // 2. Multi-game anti-flicker check: 0 transient 1..2 frame sudden blank flashes.
+        for title in [
+            "魔塔.gam",
+            "七剑.gam",
+            "五子棋.gam",
+            "侠客行.gam",
+            "搬运工.gam",
+            "坦克大战.gam",
+        ] {
+            let Ok(gam) = std::fs::read(format!("{game_dir}/{title}")) else {
+                continue;
+            };
+            let mut emu = Emulator::new_default();
+            emu.set_fast_step(true);
+            emu.set_cpu_rate(1.5);
+            emu.set_timer_rate(1.5);
+            emu.set_lcd_refresh_mode(LcdRefreshMode::VirtualDoubleBuffer);
+            emu.load_rom_8(&rom_8);
+            emu.load_rom_e(&rom_e);
+            emu.load_gam(&gam).unwrap();
+
+            let mut inks = Vec::with_capacity(600);
+            for f in 0..600u64 {
+                if matches!(f, 90 | 180 | 270) {
+                    emu.key_down(crate::input::BbkKey::Enter);
+                }
+                if matches!(f, 94 | 184 | 274) {
+                    emu.key_up();
+                }
+                if (320..560).contains(&f) && f % 7 == 0 {
+                    emu.key_down(crate::input::BbkKey::Right);
+                }
+                emu.run_frame();
+                let px = emu.render_lcd_buffer();
+                inks.push(px.iter().filter(|p| **p).count());
+            }
+            for i in 1..inks.len() - 2 {
+                let before = inks[i - 1];
+                let cur = inks[i];
+                let after = inks[i + 1].max(inks[i + 2]);
+                assert!(
+                    !(before >= 400 && after >= 400 && cur * 4 < before.min(after)),
+                    "{title} frame {i}: transient blank flash ({before} -> {cur} -> {after})"
+                );
+            }
+        }
+
+        // 3. Movement smoothness benchmark across RPG + Action games:
+        for (title, warmup, min_vdb_updates) in [
+            ("伏魔记 加秘籍.gam", 4000u64, 34usize),
+            ("魔塔.gam", 240u64, 50usize),
+            ("七剑.gam", 420u64, 48usize),
+            ("侠客行.gam", 420u64, 58usize),
+            ("冒险岛.gam", 300u64, 60usize),
+            ("大乱斗之火影忍者.gam", 360u64, 70usize),
+            ("抗日小兵.gam", 300u64, 60usize),
+            ("新仙剑奇侠传.gam", 600u64, 70usize),
+            ("坦克大战.gam", 300u64, 70usize),
+        ] {
+            let Ok(gam) = std::fs::read(format!("{game_dir}/{title}")) else {
+                continue;
+            };
+            let mut results = [0usize; 2];
+            for (idx, mode) in [
+                LcdRefreshMode::ClassicLcd,
+                LcdRefreshMode::VirtualDoubleBuffer,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut emu = Emulator::new_default();
+                emu.set_fast_step(true);
+                emu.set_cpu_rate(1.5);
+                emu.set_timer_rate(1.5);
+                emu.set_lcd_refresh_mode(mode);
+                emu.load_rom_8(&rom_8);
+                emu.load_rom_e(&rom_e);
+                let Ok(()) = emu.load_gam(&gam) else { continue; };
+
+                for f in 0..warmup {
+                    if title.starts_with("伏魔记") {
+                        if f == 620 || (2750..3950).contains(&f) && f % 45 == 0 {
+                            emu.key_down(crate::input::BbkKey::Enter);
+                        }
+                        if f == 624 || (2750..3950).contains(&f) && f % 45 == 4 {
+                            emu.key_up();
+                        }
+                    } else if f >= 60 && f % 45 == 0 {
+                        emu.key_down(crate::input::BbkKey::Enter);
+                    } else if f >= 60 && f % 45 == 4 {
+                        emu.key_up();
+                    }
+                    emu.run_frame();
+                }
+
+                let mut last_px = emu.render_lcd_buffer();
+                let mut updates = 0usize;
+                let dirs = [
+                    crate::input::BbkKey::Right,
+                    crate::input::BbkKey::Down,
+                    crate::input::BbkKey::Left,
+                    crate::input::BbkKey::Up,
+                ];
+                for f in 0..300u64 {
+                    if f % 4 == 0 {
+                        emu.key_down(dirs[((f / 75) % 4) as usize]);
+                    }
+                    emu.run_frame();
+                    let px = emu.render_lcd_buffer();
+                    if px != last_px {
+                        updates += 1;
+                        last_px = px;
+                    }
+                }
+                results[idx] = updates;
+            }
+            assert!(
+                results[1] >= min_vdb_updates,
+                "{title}: VDB movement updates {} below minimum {} (ClassicLcd={})",
+                results[1],
+                min_vdb_updates,
+                results[0]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BBK_GAME_DIR and BBK_ROM_DIR; real-ROM Flash filesystem regression"]
+    fn real_game_wulin_xinchuan_new_game_and_continue_do_not_corrupt_flash() {
+        let game_dir = std::env::var("BBK_GAME_DIR").expect("BBK_GAME_DIR");
+        let rom_dir = std::env::var("BBK_ROM_DIR").expect("BBK_ROM_DIR");
+        let Ok(gam) = std::fs::read(format!("{game_dir}/武林新传.gam")) else {
+            return;
+        };
+        let rom_8 = std::fs::read(format!("{rom_dir}/8.BIN")).unwrap();
+        let rom_e = std::fs::read(format!("{rom_dir}/E.BIN")).unwrap();
+
+        let mut emu = Emulator::new_default();
+        emu.set_fast_step(true);
+        emu.set_cpu_rate(1.5);
+        emu.set_timer_rate(1.5);
+        emu.load_rom_8(&rom_8);
+        emu.load_rom_e(&rom_e);
+        emu.load_gam(&gam).unwrap();
+
+        for f in 0..1200u64 {
+            if matches!(f, 120 | 240 | 360 | 480) {
+                emu.key_down(crate::input::BbkKey::Enter);
+            }
+            if matches!(f, 124 | 244 | 364 | 484) {
+                emu.key_up();
+            }
+            emu.run_frame();
+            assert!(
+                emu.is_running(),
+                "武林新传.gam crashed during initial New Game (`踏上红尘`) at frame {f}: {:?}",
+                emu.stop_reason()
+            );
+        }
+        assert_eq!(
+            &emu.cpu.memory().flash[0x00D000..0x00D000 + gam.len()],
+            gam.as_slice(),
+            "loaded .gam payload must remain bit-identical after OS Flash filesystem writes"
+        );
+
+        let sram = emu.cpu.memory().export_battery_sram();
+        assert!(
+            sram.iter().any(|&b| b != 0xFF),
+            "expected 武林新传.gam to persist non-empty Flash filesystem save data"
+        );
+
+        // Verify both `踏上红尘` (overwrite save) and `再续前缘` (continue save) after cold reboot:
+        for (action, press_down) in [("踏上红尘", false), ("再续前缘", true)] {
+            let mut rebooted = Emulator::new_default();
+            rebooted.set_fast_step(true);
+            rebooted.set_cpu_rate(1.5);
+            rebooted.set_timer_rate(1.5);
+            rebooted.load_rom_8(&rom_8);
+            rebooted.load_rom_e(&rom_e);
+            rebooted.cpu.memory_mut().load_battery_sram(&sram);
+            rebooted.load_gam(&gam).unwrap();
+
+            for f in 0..1000u64 {
+                if f == 120 {
+                    rebooted.key_down(crate::input::BbkKey::Enter);
+                }
+                if f == 124 {
+                    rebooted.key_up();
+                }
+                if press_down && f == 220 {
+                    rebooted.key_down(crate::input::BbkKey::Down);
+                }
+                if press_down && f == 224 {
+                    rebooted.key_up();
+                }
+                if matches!(f, 250 | 380 | 500) {
+                    rebooted.key_down(crate::input::BbkKey::Enter);
+                }
+                if matches!(f, 254 | 384 | 504) {
+                    rebooted.key_up();
+                }
+                rebooted.run_frame();
+                assert!(
+                    rebooted.is_running(),
+                    "武林新传.gam crashed on `{action}` after cold reboot at frame {f}: {:?}",
+                    rebooted.stop_reason()
+                );
+            }
+        }
     }
 }
 

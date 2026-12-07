@@ -51,7 +51,7 @@ fn snapshot_path(root: &Path, game: &str, model: &str, slot: Option<u8>) -> Path
 
 /// Bounds for the two payload kinds, applied before allocating from a file's
 /// reported length.
-const SRAM_LIMIT: u64 = 64 * 1024;
+const SRAM_LIMIT: u64 = 512 * 1024;
 const SNAPSHOT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Companion temp/backup paths that preserve the full filename so `.sram`,
@@ -207,7 +207,9 @@ pub(crate) fn sram_has_content(bytes: &[u8]) -> bool {
 pub(crate) fn read_save(root: &Path, game: &str, model: &str, snapshot: bool) -> Option<Vec<u8>> {
     let limit = if snapshot { SNAPSHOT_LIMIT } else { SRAM_LIMIT };
     let data = read_owned(save_path(root, game, model, snapshot), game, limit)?;
-    if !snapshot && !sram_has_content(&data) {
+    // Ignore blank all-0xFF dumps and torn 32 KiB (`0x8000`) pre-v0.81 SRAM dumps
+    // that omitted the `0x208000` Flash filesystem directory table.
+    if !snapshot && (!sram_has_content(&data) || data.len() == 0x8000) {
         return None;
     }
     Some(data)
@@ -541,9 +543,14 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let game = "ux0:/data/bbkemu/games/跳蛋.gam";
         // Simulate pre-v0.79 unconditional 32 KiB 0xFF SRAM dump.
-        write_save(&dir.0, game, "a4980", false, &vec![0xFF; 0x8000]).unwrap();
+        write_save(&dir.0, game, "a4980", false, &vec![0xFF; 0x15000]).unwrap();
         assert_eq!(read_save(&dir.0, game, "a4980", false), None);
         assert_eq!(save_slots(&dir.0, game, "a4980"), SaveSlots::default());
+        assert!(!save_exists(&dir.0, game, "a4980"));
+
+        // Torn 32 KiB (`0x8000`) pre-v0.81 partial SRAM files are also ignored cleanly.
+        write_save(&dir.0, game, "a4980", false, &vec![0x42; 0x8000]).unwrap();
+        assert_eq!(read_save(&dir.0, game, "a4980", false), None);
         assert!(!save_exists(&dir.0, game, "a4980"));
     }
 }

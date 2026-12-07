@@ -58,7 +58,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.80";
+const BUILD_TAG: &str = "BBKEMU V0.81";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -573,6 +573,7 @@ fn app_new() -> Option<Box<AppState>> {
     emu.set_cpu_rate(cfg.cpu_rate);
     emu.set_lcd_orientation(core_orientation(cfg.landscape));
     emu.set_lcd_theme(cfg.theme.to_lcd_theme());
+    emu.set_lcd_refresh_mode(cfg.display_core.to_core());
     load_firmware(&mut emu, model);
 
     let gpu = GpuDisplay::new();
@@ -743,6 +744,7 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     emu.set_key_repeat_interval(0); // paced by the frame loop, see below
     emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    emu.set_lcd_refresh_mode(state.cfg.display_core.to_core());
     let root = format!("ux0:/data/bbkemu/firmware/{}", model.id);
     let os = fs::read(format!("{root}/E.BIN"))
         .map_err(|_| format!("缺少系统 ROM: {root}/E.BIN"))?;
@@ -755,10 +757,11 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     // Persist A before replacing it with B (without overwriting a newly
     // constructed emulator under A's name).
     save_progress(state).map_err(|e| format!("存档失败: {e}"))?;
-    // Last logical flash sector wraps to the first 32KiB of the backing
-    // array (Memory::read_flash/write_flash). Seed it before OS startup.
+    // Seed the persisted battery-backed Flash filesystem windows (low FAT/sectors
+    // `0x200000..0x20CFFF` + high sectors `0x3F8000..0x3FFFFF` + sparse overflow)
+    // before `load_gam` runs `run_os_init()`.
     if let Some(block) = read_save(&state.save_dir, path, model.id, false) {
-        if block.len() == 0x8000 { emu.cpu.memory_mut().flash[..0x8000].copy_from_slice(&block); }
+        emu.cpu.memory_mut().load_battery_sram(&block);
     }
     emu.load_gam(&data).map_err(|e| ui_text::load_failed(&e.to_string()))?;
     if state.cfg.cheats { load_cheats(&mut emu, path); }
@@ -811,8 +814,8 @@ fn flush_sram_if_dirty(state: &mut AppState, now_us: u64) -> std::io::Result<()>
     }
     let game = &state.cfg.last_game;
     let model = state.emu.model().id;
-    let flash = &state.emu.cpu.memory().flash;
-    persist_battery_sram(&state.save_dir, game, model, &flash[..0x8000])?;
+    let sram = state.emu.cpu.memory().export_battery_sram();
+    persist_battery_sram(&state.save_dir, game, model, &sram)?;
     state.sram_flushed_writes = writes;
     state.sram_last_flush_us = now_us;
     state.forget_save_probe();
@@ -825,8 +828,8 @@ fn save_progress(state: &mut AppState) -> std::io::Result<()> {
     let game = &state.cfg.last_game;
     // Use the actual machine model, not a newly edited config selection.
     let model = state.emu.model().id;
-    let flash = &state.emu.cpu.memory().flash;
-    persist_battery_sram(&state.save_dir, game, model, &flash[..0x8000])?;
+    let sram = state.emu.cpu.memory().export_battery_sram();
+    persist_battery_sram(&state.save_dir, game, model, &sram)?;
     if state.emu.is_running() {
         persistence::write_snapshot_with(&state.save_dir, game, model, None, |w| {
             state
@@ -922,6 +925,7 @@ fn after_restore(state: &mut AppState) {
     state.emu.set_key_repeat_interval(0); // paced by the frame loop, see below
     state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
     state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
+    state.emu.set_lcd_refresh_mode(state.cfg.display_core.to_core());
     set_cheats_enabled(state, state.cfg.cheats);
 }
 
@@ -1068,12 +1072,8 @@ fn save_to_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
     }
     let game = state.cfg.last_game.clone();
     let model = state.emu.model().id;
-    persist_battery_sram(
-        &state.save_dir,
-        &game,
-        model,
-        &state.emu.cpu.memory().flash[..0x8000],
-    )
+    let sram = state.emu.cpu.memory().export_battery_sram();
+    persist_battery_sram(&state.save_dir, &game, model, &sram)
     .map_err(|e| format!("存档失败: {e}"))?;
     persistence::write_snapshot_with(&state.save_dir, &game, model, Some(slot), |w| {
         state
@@ -2448,6 +2448,7 @@ fn menu_scene_key(state: &AppState, now_ms: u64) -> u64 {
     mix(&mut h, state.cfg.cheats as u64);
     mix(&mut h, state.cfg.model as u64);
     mix(&mut h, state.cfg.render as u64);
+    mix(&mut h, state.cfg.display_core as u64);
     mix(&mut h, state.cfg.landscape as u64);
     mix(&mut h, state.cfg.keyboard_on_boot as u64);
     mix(&mut h, state.cfg.diagnostics as u64);
@@ -4646,21 +4647,23 @@ const SET_SKIN: usize = 2;
 const SET_GHOSTING: usize = 3;
 const SET_SCREEN: usize = 4;
 const SET_RENDER: usize = 5;
-const SET_MODEL: usize = 6;
-const SET_CPU: usize = 7;
-const SET_TIMER: usize = 8;
-const SET_KEY_REPEAT: usize = 9;
-const SET_CHEATS: usize = 10;
-const SET_KEYBOARD: usize = 11;
+const SET_DISPLAY_CORE: usize = 6;
+const SET_MODEL: usize = 7;
+const SET_CPU: usize = 8;
+const SET_TIMER: usize = 9;
+const SET_KEY_REPEAT: usize = 10;
+const SET_CHEATS: usize = 11;
+const SET_KEYBOARD: usize = 12;
 
 /// 设置行的标题（中文）。顺序与 `SET_*` 常量一致。
-const SETTING_LABELS: [&str; 12] = [
+const SETTING_LABELS: [&str; 13] = [
     "缩放",       // Scale
     "滤镜",       // LCD palette (was 主题)
     "皮肤",       // Menu skin
     "残影",       // Ghosting
     "屏幕",       // Screen
     "画面",       // Upscale filter
+    "显示核心",   // LCD refresh core (Classic vs Virtual Double-Buffer VSync)
     "机型",       // Model
     "主频",       // CPU speed
     "定时器",     // Timer speed
@@ -4826,6 +4829,10 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
         .iter()
         .map(|f| f.label().to_string())
         .collect();
+    let display_cores: Vec<String> = config::DisplayCore::ALL
+        .iter()
+        .map(|c| c.label().to_string())
+        .collect();
     let models: Vec<String> = config::ModelKind::ALL.iter().map(|m| m.label().to_string()).collect();
     let rates: Vec<String> = RATE_STEPS.iter().map(|r| ui_text::rate(*r)).collect();
     let repeats: Vec<String> = KEY_REPEAT_STEPS.iter().map(|ms| ui_text::key_repeat(*ms)).collect();
@@ -4868,6 +4875,12 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
             renders,
         ),
         Row::choice(
+            SETTING_LABELS[SET_DISPLAY_CORE],
+            cfg.display_core.label().to_string(),
+            desc[SET_DISPLAY_CORE],
+            display_cores,
+        ),
+        Row::choice(
             SETTING_LABELS[SET_MODEL],
             cfg.model.label().to_string(),
             desc[SET_MODEL],
@@ -4905,7 +4918,7 @@ fn settings_rows(cfg: &Config, running: bool) -> Vec<ui::SettingRow> {
         act += 1;
         rows.push(Row::action("重新开始游戏", desc[act], "重新开始"));
     }
-    rows.push(Row::action("返回", desc[14], "返回列表"));
+    rows.push(Row::action("返回", *desc.last().unwrap(), "返回列表"));
     rows
 }
 
@@ -4959,6 +4972,7 @@ fn cycle_key_repeat(ms: u64, delta: i32) -> u64 {
 fn apply_config(state: &mut AppState) {
     state.emu.set_lcd_theme(state.cfg.theme.to_lcd_theme());
     state.emu.set_lcd_orientation(core_orientation(state.cfg.landscape));
+    state.emu.set_lcd_refresh_mode(state.cfg.display_core.to_core());
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
     state.emu.set_timer_rate(state.cfg.timer_rate);
     state.emu.set_key_repeat_interval(0); // paced by the frame loop, see below
@@ -5074,6 +5088,10 @@ fn apply_setting_delta(state: &mut AppState, idx: usize, delta: i32) {
             state.cfg.render = state.cfg.render.cycle(delta);
             apply_config(state);
         }
+        SET_DISPLAY_CORE => {
+            state.cfg.display_core = state.cfg.display_core.cycle(delta);
+            apply_config(state);
+        }
         SET_MODEL => {
             // The model is baked into the machine at construction time, so a
             // change only takes effect after the game is reloaded.
@@ -5157,6 +5175,7 @@ mod settings_tests {
         assert_eq!(def_rows[SET_GHOSTING].value, "关");
         assert_eq!(def_rows[SET_SCREEN].value, "横屏");
         assert_eq!(def_rows[SET_RENDER].value, "锐利");
+        assert_eq!(def_rows[SET_DISPLAY_CORE].value, "原版液晶");
         assert_eq!(def_rows[SET_MODEL].value, "自动");
         assert_eq!(def_rows[SET_CPU].value, "1.5倍");
         assert_eq!(def_rows[SET_TIMER].value, "1.5倍");
@@ -5266,6 +5285,7 @@ mod settings_tests {
                 "残影",
                 "屏幕",
                 "画面",
+                "显示核心",
                 "机型",
                 "主频",
                 "定时器",

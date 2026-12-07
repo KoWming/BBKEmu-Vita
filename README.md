@@ -35,10 +35,12 @@
 ## 核心特性
 
 - **原生 `sceGxm` 硬件合成渲染**：基于 `libvita2d` 实现三缓冲硬件 GPU 放大与叠绘，无需额外部署 `libshacccg.suprx` 等外部着色器插件；菜单静止帧自动缓存复用纹理，零冗余重绘。
-- **丝滑无闪液晶视窗**：采用 **`SYSCON` Halt 同步帧锁存 + 帧内 4 切片占空比采样 + Gamma-2.0 连续光学余晖曲线**，彻底消除《魔塔》《黑暗之心》《七剑》等大型 RPG 多帧清屏重绘引发的白闪与撕裂；即使将「残影」设为「关」同样具备防闪烁保护。
-- **针对 Cortex-A9 深度优化的核心**：手写寄存器驻留 NMOS 6502 解释器（与参考核心通过 256 操作码及上亿条实机指令锁步校验）、紧凑 256 页表直接寻址与 400 周期批执行，在 PS Vita `444 MHz` 下保持满速流畅与清晰方波音频输出。
+- **双显示核心自由切换（原版液晶 / 虚拟双缓冲 VSync）**：
+  - **原版液晶**：保留 `SYSCON` Halt 同步帧锁存 + 帧内 4 切片占空比采样 + Gamma-2.0 连续光学余晖曲线，还原真机直扫质感。
+  - **虚拟双缓冲**：追踪固件调用门（`CALL_GATE $D2F6`）整屏/视窗传输事务、4 分区局部清屏保护与帧间动态静默窗口，整帧绘完后于 60Hz VSync 原子交换上屏，兼顾零白闪无撕裂与丝滑移动帧率。
+- **针对 Cortex-A9 深度优化的核心**：手写寄存器驻留 NMOS 6502 解释器（与参考核心通过 256 操作码及上亿条实机指令锁步校验）、紧凑 256 页表直接寻址、2 MiB NOR 闪存全地址 1:1 物理映射与 400 周期批执行，在 PS Vita `444 MHz` 下流畅运行《武林新传》《伏魔记》《七剑》等大容量 RPG。
 - **崩溃安全四槽快照与电池存档**：
-  - 提供 **1 个系统自动保护槽（`AUTO`）+ 3 个手动独立存档槽（`S01`～`S03`）+ `32 KiB` 电池 SRAM 自动同步**。
+  - 提供 **1 个系统自动保护槽（`AUTO`）+ 3 个手动独立存档槽（`S01`～`S03`）+ `84 KiB`（含文件系统目录表与稀疏溢出扇区）电池 SRAM 自动同步**。
   - 采用 `64 KiB` 流式零拷贝序列化与 `<slot>.tmp → <slot>.bak → <slot>` 四步原子替换协议，杜绝断电或闪退损坏存档。
   - 捕获 PS 键切出、系统待机休眠、退回菜单及静默挂机检查点自动保存进度；若客体程序触发非法指令异常中止，自动保留原有有效 `AUTO` 快照不被覆盖。
   - 重启模拟器后进入存档页可直接从快照头部快速解码并预览 **`159×96` 存档画面缩略图**。
@@ -70,7 +72,7 @@
     </td>
     <td align="center" width="50%">
       <img src="docs/vita/04-settings-paper.png" alt="默认设置页 - 纸面皮肤" width="100%"><br>
-      <sub><b>全中文默认设置页（纸面皮肤 · V0.80）</b> · 开箱即用预设与底部可选值胶囊条</sub>
+      <sub><b>全中文默认设置页（纸面皮肤 · V0.81）</b> · 双显示核心切换与底部可选值胶囊条</sub>
     </td>
   </tr>
   <tr>
@@ -91,7 +93,7 @@
 
 ### 1. 安装 VPK
 
-1. 前往本仓库的 **[Releases](https://github.com/KoWming/BBKEmu-Vita/releases/latest)** 页面下载最新版本的 `BBKEmu-Vita-<版本号>.vpk`（如 `BBKEmu-Vita-v0.80.vpk`）。
+1. 前往本仓库的 **[Releases](https://github.com/KoWming/BBKEmu-Vita/releases/latest)** 页面下载最新版本的 `BBKEmu-Vita-<版本号>.vpk`（如 `BBKEmu-Vita-v0.81.vpk`）。
 2. **PS Vita 真机（已破解 HENkaku / Enso）**：将 `.vpk` 文件传入存储卡（如 `ux0:/`），打开 **VitaShell** 选中该文件按 `×` 确认安装（气泡 Title ID 为 `BBKE00001`，切勿直接将 VPK 解压拷入 `ux0:/app`）。
 3. **Vita3K 模拟器**：通过菜单 `File → Install .vpk` 选择下载的 `.vpk` 文件安装。覆盖升级不会清除 `ux0:/data/bbkemu/` 下的游戏、配置与存档。
 
@@ -220,7 +222,7 @@ export PATH="$VITASDK/bin:$PATH"
 ./scripts/build-vita.sh
 ```
 
-构建完成后，安装包默认按 `Makefile` 中的 `APP_VER` 输出为 `crates/bbkemu-vita/vita/BBKEmu-Vita-v0.80.vpk`。
+构建完成后，安装包默认按 `Makefile` 中的 `APP_VER` 输出为 `crates/bbkemu-vita/vita/BBKEmu-Vita-v0.81.vpk`。
 
 ### 3. 运行宿主端单元测试（无需 PS Vita 真机）
 

@@ -304,7 +304,8 @@ fn soft_exit_invalidates_old_state_and_returns_to_browser() {
     assert!(s.menu_page == MenuPage::Games);
     assert!(read_save(&dir.0, "A.gam", "a4980", true).is_none());
     let bytes = read_save(&dir.0, "A.gam", "a4980", false).unwrap();
-    assert_eq!(bytes[7], 0x42, "battery save is flash[..0x8000], not its last sector");
+    assert_eq!(bytes[7], 0x42, "low Flash filesystem window (0x00000..0x0D000) is preserved");
+    assert_eq!(bytes[0xD007], 0x99, "high Flash filesystem window (0x1F8000..0x200000) is preserved");
 }
 
 #[test]
@@ -347,7 +348,7 @@ fn action_rows_ignore_left_right_and_idle_back_has_own_description() {
         }
     }
     let idle = settings_rows(&s.cfg, false);
-    assert_eq!(idle.last().unwrap().desc, ui_text::SETTING_DESCS[14]);
+    assert_eq!(idle.last().unwrap().desc, *ui_text::SETTING_DESCS.last().unwrap());
     s.prev_menu_buttons = 0;
     handle_settings_input(&mut s, SCE_CTRL_CIRCLE);
     assert!(s.menu_page == MenuPage::Games);
@@ -1080,4 +1081,38 @@ fn menu_scene_key_tracks_navigation_toast_and_save_mutations() {
         menu_scene_key(&s, 3500),
         "save mutation bumps probe epoch and invalidates menu cache key"
     );
+}
+
+#[test]
+fn settings_display_core_switches_live_emulator_refresh_engine_via_pad_and_touch() {
+    use bbkemu_core::lcd::LcdRefreshMode;
+
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    s.menu_open = true;
+    s.menu_page = MenuPage::Settings;
+    s.settings_index = SET_DISPLAY_CORE;
+
+    assert_eq!(s.cfg.display_core, config::DisplayCore::Classic);
+    assert_eq!(s.emu.lcd_refresh_mode(), LcdRefreshMode::ClassicLcd);
+    let k_before = menu_scene_key(&s, 1000);
+
+    // D-pad Right switches to Virtual Double-Buffer VSync immediately.
+    handle_settings_input(&mut s, SCE_CTRL_RIGHT);
+    assert_eq!(s.cfg.display_core, config::DisplayCore::VirtualVSync);
+    assert_eq!(s.emu.lcd_refresh_mode(), LcdRefreshMode::VirtualDoubleBuffer);
+    assert_ne!(k_before, menu_scene_key(&s, 1000), "display_core change must update menu scene key");
+
+    // Touching the 13th choice card (`SET_KEYBOARD`, row 6 col 0 of the 7x2 grid) must hit cleanly.
+    let card12_x = ui::RAIL_W + 40;
+    let card12_y = 58 + 6 * (44 + 8) + 20;
+    assert_eq!(ui::Ui::grid_field_at(card12_x, card12_y, SETTING_LABELS.len()), Some(SET_KEYBOARD));
+    assert!(handle_menu_touch(&mut s, card12_x, card12_y));
+    assert_eq!(s.settings_index, SET_KEYBOARD);
+
+    // Restoring a snapshot must preserve the user's selected display_core on the live emulator.
+    save_progress(&mut s).unwrap();
+    s.emu.set_lcd_refresh_mode(LcdRefreshMode::ClassicLcd);
+    assert!(try_load_state(&mut s));
+    assert_eq!(s.emu.lcd_refresh_mode(), LcdRefreshMode::VirtualDoubleBuffer);
 }

@@ -8,6 +8,10 @@ pub const RAM_SIZE: usize = 0x8000; // 32 KiB
 pub const FLASH_SIZE: usize = 0x200000; // 2 MiB
 pub const ROM8_SIZE: usize = 0x200000; // 2 MiB (font ROM)
 pub const ROME_SIZE: usize = 0x200000; // 2 MiB (OS ROM)
+/// Size of the persisted battery-backed Flash filesystem image (`84 KiB`):
+/// - `[0x00000..0x0D000]`: low Flash sectors (`0x200000..0x20CFFF`, including FAT directory at `0x208020..0x208FFF`)
+/// - `[0x0D000..0x15000]`: high Flash sectors (`0x3F8000..0x3FFFFF`)
+pub const BATTERY_SRAM_LEN: usize = 0x15000;
 
 /// Hardware register addresses
 pub mod registers {
@@ -166,12 +170,12 @@ pub struct Memory {
     flash_cmd: FlashCmd,
     flash_cycles: u8,
     /// Physical flash writes since power-on (command cycles included).
-    ///
-    /// A game that saves to SRAM issues a handful per save; a mis-parsed command
-    /// sequence can turn into a block erase (128 KiB of `fill`) per frame, which
-    /// is invisible in the CPU cycle count but expensive on a real CPU. The HUD
-    /// shows the per-frame delta so that case is measurable on hardware.
     pub(crate) flash_writes: u64,
+    /// Upper 4 KiB-aligned Flash offset (`0x00D000..=0x1F8000`) occupied by the loaded `.gam` image.
+    gam_flash_end: usize,
+    /// Set by [`Memory::load_battery_sram`] so the immediately following [`Memory::reset_game`]
+    /// preserves the newly seeded Flash filesystem windows without leaking stale Flash across games.
+    battery_sram_seeded: bool,
     /// Timer counters
     timer_counters: [u32; 5],
     /// Pending, signature-verified game/firmware bitmap compatibility call.
@@ -190,6 +194,10 @@ pub struct Memory {
     /// True when an interrupt source is currently pending while `FLAG_I` masks it;
     /// lets `CLI`/`PLP`/`RTI` inside `run_fast_batch` break immediately once `I` clears.
     pub(crate) irq_masked_pending: bool,
+    /// Monotonic count of guest store operations targeting physical LCD VRAM (`0x0401..=0x1000`).
+    pub(crate) vram_write_ops: u32,
+    /// Monotonic count of guest stores to physical LCD VRAM (`0x0401..=0x1000`) that altered a byte.
+    pub(crate) vram_mutation_ops: u32,
 }
 
 impl Default for Memory {
@@ -209,6 +217,8 @@ impl Memory {
             flash_cmd: FlashCmd::Normal,
             flash_cycles: 0,
             flash_writes: 0,
+            gam_flash_end: 0x1F8000,
+            battery_sram_seeded: false,
             timer_counters: [0; 5],
             picture_read: None,
             picture_read_enabled: false,
@@ -217,15 +227,23 @@ impl Memory {
             write_pages: [0; 256],
             batch_break: false,
             irq_masked_pending: false,
+            vram_write_ops: 0,
+            vram_mutation_ops: 0,
         };
         memory.refresh_pages();
         memory
     }
 
-    /// Reset a game session while retaining firmware and the persisted SRAM window.
+    /// Reset a game session while retaining firmware and the persisted Flash filesystem windows.
     pub(crate) fn reset_game(&mut self) {
         self.ram.fill(0);
-        self.flash[0x8000..].fill(0xFF);
+        if self.battery_sram_seeded {
+            self.battery_sram_seeded = false;
+            self.flash[0x008000..0x008020].fill(0xFF);
+        } else {
+            self.flash[0x008000..].fill(0xFF);
+        }
+        self.gam_flash_end = 0x1F8000;
         self.bank_switch = BankSwitch::new();
         self.flash_cmd = FlashCmd::Normal;
         self.flash_cycles = 0;
@@ -234,7 +252,63 @@ impl Memory {
         self.picture_read_enabled = false;
         self.batch_break = false;
         self.irq_masked_pending = false;
+        self.vram_write_ops = 0;
+        self.vram_mutation_ops = 0;
         self.refresh_pages();
+    }
+
+    /// Record the end offset in `self.flash` of the currently loaded `.gam` cartridge image.
+    pub(crate) fn set_gam_flash_end(&mut self, end: usize) {
+        self.gam_flash_end = ((end + 0xFFF) & !0xFFF).clamp(0x00D000, 0x1F8000);
+    }
+
+    /// Seed the persisted battery-backed Flash windows before [`crate::Emulator::load_gam`].
+    ///
+    /// Accepts complete `84 KiB` (`BATTERY_SRAM_LEN`) images plus any optional trailing
+    /// `(u16_le sector_index, [u8; 4096])` overflow sectors in `0x00D000..0x1F8000`.
+    /// Torn `32 KiB` (`0x8000`) partial dumps from pre-v0.81 builds (which lacked the
+    /// `0x208000` FAT directory sector due to the `+0x8000` write shift) are ignored so
+    /// games can initialize a clean, self-consistent Flash filesystem.
+    pub fn load_battery_sram(&mut self, data: &[u8]) {
+        self.flash.fill(0xFF);
+        if data.len() >= BATTERY_SRAM_LEN && (data.len() - BATTERY_SRAM_LEN).is_multiple_of(0x1002) {
+            self.flash[0x000000..0x00D000].copy_from_slice(&data[0x00000..0x0D000]);
+            self.flash[0x008000..0x008020].fill(0xFF);
+            self.flash[0x1F8000..0x200000].copy_from_slice(&data[0x0D000..0x15000]);
+            let mut cursor = BATTERY_SRAM_LEN;
+            while cursor + 0x1002 <= data.len() {
+                let sec_idx = u16::from_le_bytes([data[cursor], data[cursor + 1]]) as usize;
+                let sec_off = sec_idx << 12;
+                if (0x00D000..0x1F8000).contains(&sec_off) {
+                    self.flash[sec_off..sec_off + 0x1000]
+                        .copy_from_slice(&data[cursor + 2..cursor + 0x1002]);
+                }
+                cursor += 0x1002;
+            }
+            self.battery_sram_seeded = true;
+        } else {
+            self.battery_sram_seeded = false;
+        }
+        self.refresh_pages();
+    }
+
+    /// Export the battery-backed Flash windows (`[0x000000..0x00D000]` with the 32-byte
+    /// synthetic cartridge header masked to `0xFF`, `[0x1F8000..0x200000]`, plus any
+    /// modified 4 KiB sectors in `gam_flash_end..0x1F8000`).
+    pub fn export_battery_sram(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BATTERY_SRAM_LEN);
+        out.extend_from_slice(&self.flash[0x000000..0x00D000]);
+        out[0x008000..0x008020].fill(0xFF);
+        out.extend_from_slice(&self.flash[0x1F8000..0x200000]);
+        let scan_start = self.gam_flash_end.clamp(0x00D000, 0x1F8000);
+        for sec in (scan_start..0x1F8000).step_by(0x1000) {
+            let slice = &self.flash[sec..sec + 0x1000];
+            if slice.iter().any(|&b| b != 0xFF) {
+                out.extend_from_slice(&((sec >> 12) as u16).to_le_bytes());
+                out.extend_from_slice(slice);
+            }
+        }
+        out
     }
 
     pub(crate) fn timer_counters(&self) -> [u32; 5] {
@@ -326,7 +400,18 @@ impl Memory {
     pub fn write(&mut self, addr: u16, val: u8) {
         let base = unsafe { *self.write_pages.get_unchecked((addr >> 8) as usize) };
         if base != 0 {
-            unsafe { *(base as *mut u8).add((addr & 0xFF) as usize) = val };
+            let ptr = unsafe { (base as *mut u8).add((addr & 0xFF) as usize) };
+            let phys = (ptr as usize).wrapping_sub(self.ram_ptr);
+            if phys.wrapping_sub(0x0401) < 0x0C00 {
+                self.vram_write_ops = self.vram_write_ops.wrapping_add(1);
+                let old = unsafe { *ptr };
+                if old != val {
+                    self.vram_mutation_ops = self.vram_mutation_ops.wrapping_add(1);
+                    unsafe { *ptr = val };
+                }
+                return;
+            }
+            unsafe { *ptr = val };
             return;
         }
         if addr < 0x0100 {
@@ -363,6 +448,12 @@ impl Memory {
 
     /// Write to RAM with special handling
     fn write_ram(&mut self, addr: u16, val: u8) {
+        if (0x0401..=0x0FFF).contains(&addr) {
+            self.vram_write_ops = self.vram_write_ops.wrapping_add(1);
+            if self.ram[addr as usize] != val {
+                self.vram_mutation_ops = self.vram_mutation_ops.wrapping_add(1);
+            }
+        }
         self.ram[addr as usize] = val;
 
         // Disable audio channels when writing to PB register
@@ -491,7 +582,6 @@ impl Memory {
         }
         let ram = self.ram.as_ptr() as usize;
         let flash = self.flash.as_ptr() as usize;
-        let save_window = 0x200000 + (FLASH_SIZE as u32 - 0x8000);
         let flash_direct = matches!(self.flash_cmd, FlashCmd::Normal | FlashCmd::ByteProgram);
         let phys = self.bank_switch.banks[bank] << 12;
         let p0 = bank << 4;
@@ -525,7 +615,7 @@ impl Memory {
             }
         } else if (0x200000..0x400000).contains(&phys) {
             self.write_pages[p0..p0 + 16].fill(0);
-            if flash_direct && phys < save_window {
+            if flash_direct {
                 let base = flash + (phys - 0x200000) as usize;
                 for i in 0..16 {
                     self.read_pages[p0 + i] = base + (i << 8);
@@ -672,6 +762,12 @@ impl Memory {
             } else {
                 val
             };
+            if (0x0401..=0x1000).contains(&addr) {
+                self.vram_write_ops = self.vram_write_ops.wrapping_add(1);
+                if self.ram[addr as usize] != val {
+                    self.vram_mutation_ops = self.vram_mutation_ops.wrapping_add(1);
+                }
+            }
             self.ram[addr as usize] = val;
             if (addr == registers::SYSCON as u32 && (val & 0x08) != 0)
                 || addr == registers::IER as u32
@@ -691,15 +787,7 @@ impl Memory {
     fn read_flash(&self, addr: u32) -> u8 {
         match self.flash_cmd {
             FlashCmd::Normal | FlashCmd::ByteProgram => {
-                // For save area (last 32KiB), rotate to front
-                // Otherwise, read directly
-                let actual_addr = if addr >= FLASH_SIZE as u32 - 0x8000 {
-                    // Save area: rotate last 32KiB to front
-                    (addr + 0x8000) % FLASH_SIZE as u32
-                } else {
-                    addr
-                };
-                self.flash[actual_addr as usize]
+                self.flash[(addr as usize) & (FLASH_SIZE - 1)]
             }
             // Software ID and CFI query share the same info table
             FlashCmd::SoftwareId | FlashCmd::CfiQuery => {
@@ -776,9 +864,7 @@ impl Memory {
                 if self.flash_cmd == FlashCmd::ByteProgram {
                     self.flash_cmd = FlashCmd::Normal;
                     self.flash_cycles = 0;
-                    // Rotate last 32KiB to the front for save
-                    let addr = (addr + 0x8000) % FLASH_SIZE as u32;
-                    self.flash[addr as usize] = val;
+                    self.flash[(addr as usize) & (FLASH_SIZE - 1)] = val;
                 } else if addr == 0x5555 && val == 0xAA {
                     self.flash_cycles += 1;
                 }
@@ -791,23 +877,14 @@ impl Memory {
                         self.flash.fill(0xFF);
                     }
                     0x30 => {
-                        // Sector-Erase
-                        let addr = (addr + 0x8000) % FLASH_SIZE as u32;
-                        let sector = addr & 0x1FF000;
-                        for i in 0..0x1000 {
-                            self.flash[(sector + i) as usize] = 0xFF;
-                        }
+                        // 4 KiB Sector-Erase
+                        let sector = (addr as usize) & 0x1FF000;
+                        self.flash[sector..sector + 0x1000].fill(0xFF);
                     }
                     0x50 => {
-                        // Block-Erase
-                        let addr = ((addr & 0x1F0000) + 0x8000) % FLASH_SIZE as u32;
-                        for i in 0..0x8000 {
-                            self.flash[(addr + i) as usize] = 0xFF;
-                        }
-                        let addr2 = (addr + 0x8000) % FLASH_SIZE as u32;
-                        for i in 0..0x8000 {
-                            self.flash[(addr2 + i) as usize] = 0xFF;
-                        }
+                        // 64 KiB Block-Erase
+                        let block = (addr as usize) & 0x1F0000;
+                        self.flash[block..block + 0x10000].fill(0xFF);
                     }
                     _ => {}
                 }
@@ -1155,6 +1232,70 @@ mod tests {
                 assert_eq!(fast, slow, "bank {bank} offset {offset:#x}");
             }
         }
+    }
+
+    #[test]
+    fn flash_program_and_sector_erase_do_not_corrupt_cartridge_code_and_round_trip_sram() {
+        let mut mem = Memory::new();
+        mem.init();
+        // Cartridge executable sits at 0x00D000..0x025000 (phys 0x20D000..0x225000).
+        mem.flash[0x00D000..0x015000].fill(0xEA); // NOPs
+        mem.set_gam_flash_end(0x025000);
+        mem.refresh_pages();
+
+        let issue_flash_byte = |m: &mut Memory, raw_addr: u32, val: u8| {
+            m.write_physical(0x205555, 0xAA);
+            m.write_physical(0x202AAA, 0x55);
+            m.write_physical(0x205555, 0xA0);
+            m.write_physical(0x200000 + raw_addr, val);
+        };
+        let issue_sector_erase = |m: &mut Memory, raw_addr: u32| {
+            m.write_physical(0x205555, 0xAA);
+            m.write_physical(0x202AAA, 0x55);
+            m.write_physical(0x205555, 0x80);
+            m.write_physical(0x205555, 0xAA);
+            m.write_physical(0x202AAA, 0x55);
+            m.write_physical(0x200000 + raw_addr, 0x30);
+        };
+
+        // Erase & program OS filesystem sectors 0x005000, 0x0080FF, 0x00B000, and 0x1FF000:
+        issue_sector_erase(&mut mem, 0x005000);
+        issue_sector_erase(&mut mem, 0x00B000);
+        issue_flash_byte(&mut mem, 0x005000, 0xC0);
+        issue_flash_byte(&mut mem, 0x0080FF, 0x03);
+        issue_flash_byte(&mut mem, 0x00BFF0, 0x02);
+        issue_flash_byte(&mut mem, 0x1FF123, 0x5A);
+        // Also program one overflow save sector above the .gam end (0x1F0000):
+        issue_flash_byte(&mut mem, 0x1F0004, 0x7E);
+
+        // Cartridge code at 0x00D000 and 0x013000 MUST remain 100% untouched (0xEA):
+        assert!(mem.flash[0x00D000..0x015000].iter().all(|&b| b == 0xEA));
+        // Readback through both read_physical and banked fast-page reads must match:
+        assert_eq!(mem.read_physical(0x205000), 0xC0);
+        assert_eq!(mem.read_physical(0x2080FF), 0x03);
+        assert_eq!(mem.read_physical(0x20BFF0), 0x02);
+        assert_eq!(mem.read_physical(0x3FF123), 0x5A);
+        mem.set_bank(5, 0x205);
+        assert_eq!(mem.read(0x5000), 0xC0);
+        mem.set_bank(5, 0x3FF);
+        assert_eq!(mem.read(0x5123), 0x5A);
+
+        // Export battery SRAM and round-trip into a fresh Memory:
+        let sram = mem.export_battery_sram();
+        assert_eq!(sram.len(), BATTERY_SRAM_LEN + 0x1002);
+        let mut mem2 = Memory::new();
+        mem2.load_battery_sram(&sram);
+        mem2.reset_game();
+        assert_eq!(mem2.read_physical(0x205000), 0xC0);
+        assert_eq!(mem2.read_physical(0x2080FF), 0x03);
+        assert_eq!(mem2.read_physical(0x20BFF0), 0x02);
+        assert_eq!(mem2.read_physical(0x3FF123), 0x5A);
+        assert_eq!(mem2.read_physical(0x3F0004), 0x7E);
+
+        // Torn 32 KiB legacy dump is ignored cleanly:
+        let mut mem3 = Memory::new();
+        mem3.load_battery_sram(&vec![0x11; 0x8000]);
+        assert!(mem3.flash.iter().all(|&b| b == 0xFF));
     }
 
     #[test]

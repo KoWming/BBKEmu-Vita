@@ -170,6 +170,62 @@ impl ScreenFilter {
     }
 }
 
+/// Which LCD refresh core drives the emulated 159x96 panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DisplayCore {
+    /// Original single-buffer BBK LCD scanning core (`SYSCON` Halt 2-frame latch
+    /// + 4-slice sub-frame duty).
+    #[default]
+    Classic,
+    /// Virtual Double-Buffer VSync Frame Presenter (tear-free, flash-free
+    /// modern OLED/LCD refresh).
+    VirtualVSync,
+}
+
+impl DisplayCore {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" | "legacy" | "lcd" | "original" => Some(Self::Classic),
+            "vsync" | "vdb" | "virtual_vsync" | "double_buffer" | "modern" | "oled" => {
+                Some(Self::VirtualVSync)
+            }
+            _ => None,
+        }
+    }
+
+    /// 写进 config.txt 的键值（英文，稳定）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::VirtualVSync => "vsync",
+        }
+    }
+
+    /// 设置页上显示的中文名。
+    pub const ALL: [Self; 2] = [Self::Classic, Self::VirtualVSync];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Classic => "原版液晶",
+            Self::VirtualVSync => "虚拟双缓冲",
+        }
+    }
+
+    pub fn to_core(&self) -> bbkemu_core::lcd::LcdRefreshMode {
+        use bbkemu_core::lcd::LcdRefreshMode;
+        match self {
+            Self::Classic => LcdRefreshMode::ClassicLcd,
+            Self::VirtualVSync => LcdRefreshMode::VirtualDoubleBuffer,
+        }
+    }
+
+    pub fn cycle(&self, delta: i32) -> Self {
+        let all = Self::ALL;
+        let pos = all.iter().position(|c| c == self).unwrap_or(0) as i32;
+        all[(pos + delta).rem_euclid(all.len() as i32) as usize]
+    }
+}
+
 /// Which BBK model to emulate.
 ///
 /// The desktop build takes this from `--model`; on Vita there is no command
@@ -263,6 +319,8 @@ pub struct Config {
     pub model: ModelKind,
     /// How the panel is upscaled to the screen
     pub render: ScreenFilter,
+    /// Which LCD refresh core drives the emulated panel (`Classic` vs `VirtualVSync`)
+    pub display_core: DisplayCore,
     /// Landscape orientation (rotates the 159x96 LCD 90 degrees)
     pub landscape: bool,
     /// Show the touch keyboard overlay on boot
@@ -300,6 +358,7 @@ impl Default for Config {
             cheats: false,
             model: ModelKind::Auto,
             render: ScreenFilter::Sharp,
+            display_core: DisplayCore::Classic,
             landscape: true,
             keyboard_on_boot: true,
             diagnostics: false,
@@ -372,6 +431,11 @@ impl Config {
                         cfg.render = f;
                     }
                 }
+                "display_core" => {
+                    if let Some(dc) = DisplayCore::parse(value) {
+                        cfg.display_core = dc;
+                    }
+                }
                 "landscape" => cfg.landscape = value == "1" || value.eq_ignore_ascii_case("true"),
                 "keyboard_on_boot" => {
                     cfg.keyboard_on_boot = value == "1" || value.eq_ignore_ascii_case("true")
@@ -407,7 +471,7 @@ impl Config {
     /// The exact file body written by `save`, exposed so tests can round-trip it.
     pub fn to_text(&self) -> String {
         format!(
-            "cfg_version={}\ntheme={}\nskin={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\nlandscape={}\nkeyboard_on_boot={}\ndiagnostics={}\nscale={}\nlast_game={}\n",
+            "cfg_version={}\ntheme={}\nskin={}\nghosting={}\ncpu_rate={}\ntimer_rate={}\nkey_repeat={}\ncheats={}\nmodel={}\nrender={}\ndisplay_core={}\nlandscape={}\nkeyboard_on_boot={}\ndiagnostics={}\nscale={}\nlast_game={}\n",
             CONFIG_VERSION,
             self.theme.name(),
             self.skin.name(),
@@ -418,6 +482,7 @@ impl Config {
             if self.cheats { 1 } else { 0 },
             self.model.name(),
             self.render.name(),
+            self.display_core.name(),
             if self.landscape { 1 } else { 0 },
             if self.keyboard_on_boot { 1 } else { 0 },
             if self.diagnostics { 1 } else { 0 },
@@ -496,5 +561,26 @@ mod audit_tests {
         assert_eq!(Config::parse(&cfg.to_text()).skin, Skin::Aurora);
         // an old config without the key still parses
         assert_eq!(Config::parse("theme=blue\nscale=4").skin, Skin::Paper);
+    }
+
+    #[test]
+    fn display_core_defaults_to_classic_and_round_trips() {
+        assert_eq!(Config::default().display_core, DisplayCore::Classic);
+        assert_eq!(Config::parse("display_core=nope").display_core, DisplayCore::Classic);
+        for alias in ["vsync", "vdb", "double_buffer", "modern", "oled"] {
+            assert_eq!(
+                Config::parse(&format!("display_core={alias}")).display_core,
+                DisplayCore::VirtualVSync
+            );
+        }
+        for dc in DisplayCore::ALL {
+            assert_eq!(
+                Config::parse(&format!("display_core={}", dc.name())).display_core,
+                dc
+            );
+        }
+        let mut cfg = Config::default();
+        cfg.display_core = DisplayCore::VirtualVSync;
+        assert_eq!(Config::parse(&cfg.to_text()).display_core, DisplayCore::VirtualVSync);
     }
 }

@@ -9,11 +9,11 @@
 # Usage:
 #   export VITASDK=$HOME/vitasdk; export PATH=$VITASDK/bin:$PATH
 #   RUST_LIB='/path/to/libbbkemu_vita.a' make          # eboot.bin
-#   RUST_LIB='/path/to/libbbkemu_vita.a' make vpk      # BBKEmu-Vita-v0.80.vpk
+#   RUST_LIB='/path/to/libbbkemu_vita.a' make vpk      # BBKEmu-Vita-v0.81.vpk
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.80
+APP_VER  := 00.81
 RELEASE_VER ?= v$(shell echo "$(APP_VER)" | awk -F. '{printf "%d.%s", $$1+0, $$2}')
 VPK_NAME ?= BBKEmu-Vita-$(RELEASE_VER).vpk
 

@@ -294,12 +294,13 @@ const CHIP_H: i32 = 28;
 const CHIP_R: i32 = 14;
 const CHIP_PAD: i32 = 12;
 
-/// Settings 6x2 card grid + description/session banner.
-const GRID_CARD_H: i32 = 50;
+/// Settings 7x2 card grid (up to 14 choice rows) + description/session banner.
+const MAX_SETTINGS_CARDS: usize = 14;
+const GRID_CARD_H: i32 = 44;
 const GRID_GAP_X: i32 = 14;
-const GRID_GAP_Y: i32 = 9;
-const DESC_BANNER_Y: i32 = CONTENT_TOP + 6 * (GRID_CARD_H + GRID_GAP_Y) + 4;
-const DESC_BANNER_H: i32 = 50;
+const GRID_GAP_Y: i32 = 8;
+const DESC_BANNER_Y: i32 = CONTENT_TOP + 7 * (GRID_CARD_H + GRID_GAP_Y) + 6;
+const DESC_BANNER_H: i32 = 48;
 
 /// Save 4-card vertical stack.
 const SAVE_CARD_H: i32 = 96;
@@ -1350,12 +1351,12 @@ impl Ui {
             draw_text(fb, nx, (TOP_H - 16) / 2, note, sk.text_dim, 2);
         }
 
-        // 6x2 Setting Value Cards (up to 12 choice rows).
+        // 7x2 Setting Value Cards (up to 14 choice rows).
         let gx = RAIL_W + 18;
         let right = SCREEN_WIDTH as i32 - PAD;
         let col_w = (right - gx - GRID_GAP_X) / 2;
 
-        for (idx, row) in rows.iter().take(12).enumerate() {
+        for (idx, row) in rows.iter().take(MAX_SETTINGS_CARDS).enumerate() {
             if row.options.is_empty() {
                 break;
             }
@@ -1373,7 +1374,7 @@ impl Ui {
 
             let mut lx = fx + 14;
             if is_sel {
-                fill_round(fb, lx, fy + 16, 4, 18, [2; 4], sk.sel_chip_ink);
+                fill_round(fb, lx, fy + (GRID_CARD_H - 18) / 2, 4, 18, [2; 4], sk.sel_chip_ink);
                 lx += 10;
             }
             let lbl_ink = if is_sel { sk.on_sel } else { sk.text_main };
@@ -1714,7 +1715,7 @@ impl Ui {
         if y < CONTENT_TOP {
             return None;
         }
-        for idx in 0..choice_rows.min(12) {
+        for idx in 0..choice_rows.min(MAX_SETTINGS_CARDS) {
             let col = (idx % 2) as i32;
             let line = (idx / 2) as i32;
             let fx = gx + col * (col_w + GRID_GAP_X);

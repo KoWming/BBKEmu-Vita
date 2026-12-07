@@ -28,14 +28,15 @@ pub const SETTINGS_DETAIL_TITLE: &str = "选项说明";
 pub const SETTINGS_VALUES_TITLE: &str = "可选值";
 
 /// 每个设置项的说明，序号与 `lib.rs` 的 `SET_*` 常量一致；
-/// 最后两项是动作行（重新开始游戏 / 返回），不取值。
-pub const SETTING_DESCS: [&str; 15] = [
+/// 最后三项是动作行（退出游戏 / 重新开始游戏 / 返回），不取值。
+pub const SETTING_DESCS: [&str; 16] = [
     "整数倍放大液晶屏，上限由屏幕方向决定。倍数越大，画面占的地方越多。",
     "液晶屏的配色。灰、绿、蓝、黄四套取自真机与实拍照片的取色。",
     "界面的皮肤。甲板是经典的深色仪表盘，纸面是浅色印刷风，磷光复刻机器的荧光屏，极光是柔和的冷色玻璃。只改菜单，不影响游戏画面。",
     "液晶缓释余晖强度。连续光学曲线配合帧内多扫采样，消除清屏闪烁并呈现柔和拖影。",
     "横屏把画面侧放九十度，贴合掌机的握法；竖屏保留机器的原始朝向。",
     "放大时像素边缘的处理。柔和对边界做亚像素过渡，锐利保留纯方块，点阵模拟真机像素暗缝。",
+    "原版保留真机直扫采样；虚拟双缓冲整帧绘完同步上屏，零白闪无撕裂。",
     "选择模拟的机型。自动会按是否找到 4988 的系统 ROM 来决定。",
     "模拟 CPU 的时钟倍率。调快可以快进慢节奏的过场，调慢更容易操作。",
     "定时器的时钟倍率。与主频分开调节，用来对齐游戏里的计时。",
@@ -190,9 +191,9 @@ pub const NOTE_READY: &str = "按×启动游戏，按□管理即时存档";
 pub const SLOT_MATRIX_TITLE: &str = "即时快照槽位";
 pub const SLOT_HAS_DATA: &str = "有档";
 pub const SLOT_EMPTY_SHORT: &str = "空";
-pub const SRAM_SYNCED: &str = "SRAM 32KB 已存";
+pub const SRAM_SYNCED: &str = "SRAM 84KB 已存";
 pub const SRAM_NONE: &str = "SRAM 无记录";
-pub const SRAM_GUARD_LABEL: &str = "32KB 电池 SRAM";
+pub const SRAM_GUARD_LABEL: &str = "84KB 电池 SRAM";
 pub const SRAM_GUARD_ACTIVE: &str = "崩溃安全保护已启用";
 pub const CARD_RAW_FILE: &str = "原始文件名";
 pub const CARD_FILE_SIZE: &str = "卡带体积";
