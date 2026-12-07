@@ -259,7 +259,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--font", default=DEFAULT_FONT)
     ap.add_argument("--latin", default=DEFAULT_LATIN)
-    ap.add_argument("--games", default=str(REPO.parent.parent / "BBK_ROM_GAMES/games"))
+    ap.add_argument(
+        "--games",
+        default="",
+        help="optional directory of .gam files whose filenames add extra CJK glyphs",
+    )
     ap.add_argument(
         "--no-title-atlas",
         action="store_true",
@@ -279,7 +283,8 @@ def main() -> int:
     base = gb2312_level1()
     seen_base = set(base)
     extras = [c for c in EXTRA if c not in seen_base]
-    wanted = chars_from_sources(SRC_DIR) + chars_from_games(pathlib.Path(args.games))
+    game_chars = chars_from_games(pathlib.Path(args.games)) if args.games else []
+    wanted = chars_from_sources(SRC_DIR) + game_chars
     chars = base + extras + [c for c in wanted if c not in seen_base and c not in extras]
     # de-duplicate, keep the first occurrence order, then sort by codepoint
     seen: set[str] = set()
@@ -303,7 +308,7 @@ def main() -> int:
         OUT_TITLE_BIN.write_bytes(b"")
         OUT_TITLE_LATIN.write_bytes(b"")
     else:
-        title_chars = sorted(set(chars_from_sources(SRC_DIR)) | set(chars_from_games(pathlib.Path(args.games))))
+        title_chars = sorted(set(chars_from_sources(SRC_DIR)) | set(game_chars))
         title_chars = [c for c in title_chars if ord(c) > 0x7F]
         title_font = ImageFont.truetype(str(font_path), TITLE_CJK_SIZE)
         title_blob, title_index = build_atlas(title_font, title_chars, TITLE_W)

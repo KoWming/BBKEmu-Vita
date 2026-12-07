@@ -120,27 +120,24 @@ impl Skin {
 }
 
 /// How the 159x96 panel is blown up to the 960x544 screen.
-///
-/// Only the two block modes are left: smoothing the upscale (bilinear or a
-/// blended cell border) was tried in v0.24 and dropped after real use — at five
-/// times magnification it reads as out of focus on a 1-bit panel, which is
-/// exactly what the hardware never looked like.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ScreenFilter {
+    /// Sharp-bilinear sub-pixel edge anti-aliasing: keeps pixel cores crisp
+    /// while smoothly blending 1-px boundaries between neighbouring dots.
+    Soft,
     /// Plain nearest neighbour: hard blocks.
     #[default]
     Sharp,
-    /// Nearest neighbour with dark segment gaps drawn between the dots.
+    /// Nearest neighbour with subtle FSTN segment gaps drawn between the dots.
     Dots,
 }
 
 impl ScreenFilter {
     fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "soft" | "smooth" | "bilinear" | "linear" => Some(Self::Soft),
             "sharp" | "nearest" | "normal" => Some(Self::Sharp),
             "dots" | "dot" | "grid" => Some(Self::Dots),
-            // Retired modes: keep loading so an old config.txt stays valid.
-            "linear" | "bilinear" | "smooth" | "soft" => Some(Self::Sharp),
             _ => None,
         }
     }
@@ -148,6 +145,7 @@ impl ScreenFilter {
     /// 写进 config.txt 的键值（保持英文，兼容旧存档）。
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Soft => "soft",
             Self::Sharp => "sharp",
             Self::Dots => "dots",
         }
@@ -155,10 +153,11 @@ impl ScreenFilter {
 
     /// 设置页上显示的中文名。
     /// Every filter, in the order the settings page cycles them.
-    pub const ALL: [Self; 2] = [Self::Sharp, Self::Dots];
+    pub const ALL: [Self; 3] = [Self::Soft, Self::Sharp, Self::Dots];
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Soft => "柔和",
             Self::Sharp => "锐利",
             Self::Dots => "点阵",
         }
@@ -293,19 +292,19 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: UiTheme::Grey,
-            skin: Skin::Deck,
-            ghosting: 2,
-            cpu_rate: 1.0,
-            timer_rate: 1.0,
+            skin: Skin::Paper,
+            ghosting: 0,
+            cpu_rate: 1.5,
+            timer_rate: 1.5,
             key_repeat_ms: DEFAULT_KEY_REPEAT_MS,
             cheats: false,
             model: ModelKind::Auto,
             render: ScreenFilter::Sharp,
             landscape: true,
-            keyboard_on_boot: false,
+            keyboard_on_boot: true,
             diagnostics: false,
             last_game: String::new(),
-            scale: 5,
+            scale: 3,
         }
     }
 }
@@ -342,7 +341,7 @@ impl Config {
                     } else if value.eq_ignore_ascii_case("false") {
                         0
                     } else {
-                        value.parse::<u8>().unwrap_or(2).min(3)
+                        value.parse::<u8>().unwrap_or(0).min(3)
                     }
                 }
                 "cpu_rate" => {
@@ -440,8 +439,8 @@ mod audit_tests {
     fn nonfinite_rates_and_oversized_scale_are_rejected() {
         for value in ["NaN", "inf", "-inf"] {
             let cfg = Config::parse(&format!("cpu_rate={value}\ntimer_rate={value}\nscale=6\nlandscape=0"));
-            assert_eq!(cfg.cpu_rate, 1.0);
-            assert_eq!(cfg.timer_rate, 1.0);
+            assert_eq!(cfg.cpu_rate, 1.5);
+            assert_eq!(cfg.timer_rate, 1.5);
             assert_eq!(cfg.scale, 3);
         }
         assert_eq!(Config::parse("scale=6\nlandscape=1").scale, 5);
@@ -482,10 +481,10 @@ mod audit_tests {
     }
 
     #[test]
-    fn skin_defaults_to_deck_and_round_trips() {
-        assert_eq!(Config::default().skin, Skin::Deck);
+    fn skin_defaults_to_paper_and_round_trips() {
+        assert_eq!(Config::default().skin, Skin::Paper);
         // unknown value keeps the default rather than guessing
-        assert_eq!(Config::parse("skin=nope").skin, Skin::Deck);
+        assert_eq!(Config::parse("skin=nope").skin, Skin::Paper);
         // lcd is an accepted alias for pocket
         assert_eq!(Config::parse("skin=lcd").skin, Skin::Pocket);
         for skin in Skin::ALL {
@@ -496,6 +495,6 @@ mod audit_tests {
         cfg.skin = Skin::Aurora;
         assert_eq!(Config::parse(&cfg.to_text()).skin, Skin::Aurora);
         // an old config without the key still parses
-        assert_eq!(Config::parse("theme=blue\nscale=4").skin, Skin::Deck);
+        assert_eq!(Config::parse("theme=blue\nscale=4").skin, Skin::Paper);
     }
 }

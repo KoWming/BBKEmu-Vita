@@ -6,6 +6,7 @@
 #include <psp2/touch.h>
 #include <psp2/gxm.h>
 #include <psp2/audioout.h>
+#include <psp2/appmgr.h>
 
 _Static_assert(sizeof(SceCtrlData) == 32, "SceCtrlData size");
 _Static_assert(offsetof(SceCtrlData, buttons) == 8, "SceCtrlData buttons");
@@ -25,3 +26,7 @@ _Static_assert(SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR == 0x98000000u, "BGR888 format"
 _Static_assert(SCE_GXM_TEXTURE_FILTER_LINEAR == 1, "linear texture filter");
 _Static_assert(SCE_AUDIO_OUT_MODE_MONO == 0, "PCM16 mono mode");
 _Static_assert(SCE_AUDIO_OUT_MODE_STEREO == 1, "PCM16 stereo mode");
+_Static_assert(SCE_CTRL_INTERCEPTED == 0x00010000u, "PS button / intercepted flag");
+_Static_assert(sizeof(SceAppMgrAppState) == 128, "SceAppMgrAppState size");
+_Static_assert(offsetof(SceAppMgrAppState, isSystemUiOverlaid) == 8, "isSystemUiOverlaid offset");
+_Static_assert(sizeof(SceAppMgrSystemEvent) == 64, "SceAppMgrSystemEvent size");

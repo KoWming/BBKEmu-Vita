@@ -6,6 +6,7 @@ use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 
 const MAGIC: &[u8; 6] = b"BBKSV1";
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_save(game: &str, payload: &[u8]) -> Vec<u8> {
     let name = game.as_bytes();
     let mut out = Vec::with_capacity(10 + name.len() + payload.len());
@@ -123,7 +124,9 @@ fn write_owned(path: &Path, game: &str, payload: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    atomic_write(path, &encode_save(game, payload))
+    let name = game.as_bytes();
+    let len_le = (name.len() as u32).to_le_bytes();
+    atomic_write_parts(path, &[MAGIC, &len_le, name, payload])
 }
 
 /// Crash-safe file replacement that remains safe even on PSVita, where
@@ -137,11 +140,39 @@ fn write_owned(path: &Path, game: &str, payload: &[u8]) -> io::Result<()> {
 /// 3. Rename `<path>.tmp` into `<path>`. If that fails, restore `<path>.bak`.
 /// 4. Remove `<path>.bak` once `<path>` is in place.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_parts(path, &[bytes])
+}
+
+fn atomic_write_parts(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    atomic_write_with(path, 8 * 1024, |w| {
+        for part in parts {
+            if !part.is_empty() {
+                w.write_all(part)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn atomic_write_with<F>(path: &Path, capacity: usize, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>,
+{
     let tmp = tmp_path(path);
     let bak = bak_path(path);
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let file = fs::File::create(&tmp)?;
+    let mut writer = io::BufWriter::with_capacity(capacity, file);
+    if let Err(err) = write_fn(&mut writer).and_then(|()| writer.flush()) {
+        drop(writer);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     drop(file);
 
     let had_prev = path.is_file();
@@ -167,9 +198,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Unprogrammed NOR flash is filled with `0xFF`. A battery SRAM slice only
+/// holds a real in-game save once at least one byte differs from `0xFF`.
+pub(crate) fn sram_has_content(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().any(|&b| b != 0xFF)
+}
+
 pub(crate) fn read_save(root: &Path, game: &str, model: &str, snapshot: bool) -> Option<Vec<u8>> {
     let limit = if snapshot { SNAPSHOT_LIMIT } else { SRAM_LIMIT };
-    read_owned(save_path(root, game, model, snapshot), game, limit)
+    let data = read_owned(save_path(root, game, model, snapshot), game, limit)?;
+    if !snapshot && !sram_has_content(&data) {
+        return None;
+    }
+    Some(data)
 }
 
 pub(crate) fn write_save(root: &Path, game: &str, model: &str, snapshot: bool, payload: &[u8]) -> io::Result<()> {
@@ -181,9 +222,80 @@ pub(crate) fn read_snapshot(root: &Path, game: &str, model: &str, slot: Option<u
     read_owned(snapshot_path(root, game, model, slot), game, SNAPSHOT_LIMIT)
 }
 
-/// Write one manual save slot.
+/// Read only the leading `max_payload` payload bytes of a snapshot file (e.g.
+/// ~4.1 KiB to decode the 159x96 LCD preview without reading the 2 MiB flash).
+pub(crate) fn read_snapshot_prefix(
+    root: &Path,
+    game: &str,
+    model: &str,
+    slot: Option<u8>,
+    max_payload: usize,
+) -> Option<Vec<u8>> {
+    fn try_prefix(path: &Path, game: &str, max_payload: usize) -> ReadStatus {
+        let Ok(file) = fs::File::open(path) else {
+            return ReadStatus::MissingOrCorrupt;
+        };
+        let header = 10usize.saturating_add(game.len());
+        let cap = header.saturating_add(max_payload);
+        let mut bytes = Vec::with_capacity(cap);
+        if file.take(cap as u64).read_to_end(&mut bytes).is_err() {
+            return ReadStatus::MissingOrCorrupt;
+        }
+        let Some((owner, payload)) = decode_save(&bytes) else {
+            return ReadStatus::MissingOrCorrupt;
+        };
+        if owner != game {
+            return ReadStatus::MissingOrCorrupt;
+        }
+        if payload.is_empty() {
+            ReadStatus::Tombstone
+        } else {
+            ReadStatus::Payload(payload.to_vec())
+        }
+    }
+
+    let path = snapshot_path(root, game, model, slot);
+    match try_prefix(&path, game, max_payload) {
+        ReadStatus::Payload(data) => Some(data),
+        ReadStatus::Tombstone => None,
+        ReadStatus::MissingOrCorrupt => match try_prefix(&bak_path(&path), game, max_payload) {
+            ReadStatus::Payload(data) => Some(data),
+            ReadStatus::Tombstone | ReadStatus::MissingOrCorrupt => None,
+        },
+    }
+}
+
+/// Write one manual or automatic save slot from an in-memory slice.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_snapshot(root: &Path, game: &str, model: &str, slot: Option<u8>, payload: &[u8]) -> io::Result<()> {
     write_owned(&snapshot_path(root, game, model, slot), game, payload)
+}
+
+/// Stream a snapshot payload directly into `<slot>.tmp` via a 64 KiB
+/// `BufWriter` and atomically swap it into place, avoiding intermediate 2 MiB
+/// heap allocations on PSVita.
+pub(crate) fn write_snapshot_with<F>(
+    root: &Path,
+    game: &str,
+    model: &str,
+    slot: Option<u8>,
+    write_payload: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>,
+{
+    let path = snapshot_path(root, game, model, slot);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = game.as_bytes();
+    let len_le = (name.len() as u32).to_le_bytes();
+    atomic_write_with(&path, 64 * 1024, |w| {
+        w.write_all(MAGIC)?;
+        w.write_all(&len_le)?;
+        w.write_all(name)?;
+        write_payload(w)
+    })
 }
 
 /// Which save files one title owns: the battery-backed SRAM, the automatic
@@ -202,31 +314,62 @@ impl SaveSlots {
     }
 }
 
-fn slot_present(path: &Path) -> bool {
-    path.is_file() || bak_path(path).is_file()
+fn envelope_header_len(game: &str) -> u64 {
+    (10 + game.len()) as u64
 }
 
-/// Cheap probe: stats the files instead of reading them. The list badge runs
-/// it for every row on screen, and decoding whole snapshots to answer it would
-/// mean megabytes of ux0 traffic per menu frame.
+/// Reported byte size of `path` when present as a regular file, falling back
+/// to `path.bak` only when `path` itself is absent (crash mid-rename). When
+/// `path` holds an intentional 0-byte tombstone (`len == header_len`), its own
+/// length is returned so stale `.bak` files are never resurrected.
+fn active_file_len(path: &Path) -> Option<u64> {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.is_file() {
+            return Some(meta.len());
+        }
+    }
+    let bak = fs::metadata(bak_path(path)).ok()?;
+    bak.is_file().then_some(bak.len())
+}
+
+fn slot_has_payload(path: &Path, game: &str) -> bool {
+    active_file_len(path).is_some_and(|len| len > envelope_header_len(game))
+}
+
+fn battery_slot_present(root: &Path, game: &str, model: &str) -> bool {
+    let path = save_path(root, game, model, false);
+    if !slot_has_payload(&path, game) {
+        return false;
+    }
+    // Ignore blank all-0xFF `.sram` files left by pre-v0.79 builds when a game
+    // exited via BRK without ever writing to battery flash.
+    read_save(root, game, model, false).is_some()
+}
+
+/// Cheap probe: stats the files instead of reading them (and verifies non-0xFF
+/// content once per session when a `.sram` file is present). Empty-payload
+/// tombstones (`len <= 10 + game.len()`, e.g. 49 B after BRK) and blank `0xFF`
+/// flash dumps are treated as empty.
 pub(crate) fn save_slots(root: &Path, game: &str, model: &str) -> SaveSlots {
     SaveSlots {
-        battery: slot_present(&save_path(root, game, model, false)),
-        auto: slot_present(&snapshot_path(root, game, model, None)),
-        manual: [1u8, 2, 3].map(|slot| slot_present(&snapshot_path(root, game, model, Some(slot)))),
+        battery: battery_slot_present(root, game, model),
+        auto: slot_has_payload(&snapshot_path(root, game, model, None), game),
+        manual: [1u8, 2, 3].map(|slot| {
+            slot_has_payload(&snapshot_path(root, game, model, Some(slot)), game)
+        }),
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn save_exists(root: &Path, game: &str, model: &str) -> bool {
     save_slots(root, game, model).any()
 }
 
 /// Envelope size of a slot, shown by the save menu. `None` when nothing has
-/// been written there yet.
+/// been written there yet or when the slot holds a 0-payload tombstone.
 pub(crate) fn snapshot_size(root: &Path, game: &str, model: &str, slot: Option<u8>) -> Option<u64> {
     let path = snapshot_path(root, game, model, slot);
-    let meta = fs::metadata(&path).or_else(|_| fs::metadata(bak_path(&path))).ok()?;
-    meta.is_file().then_some(meta.len())
+    active_file_len(&path).filter(|&len| len > envelope_header_len(game))
 }
 
 #[cfg(test)]
@@ -376,5 +519,31 @@ pub(crate) mod tests {
         fs::copy(&state_primary, bak_path(&state_primary)).unwrap();
         write_save(&dir.0, "A.gam", "a4980", true, b"").unwrap();
         assert_eq!(read_save(&dir.0, "A.gam", "a4980", true), None);
+        assert!(!save_slots(&dir.0, "A.gam", "a4980").auto);
+        assert_eq!(snapshot_size(&dir.0, "A.gam", "a4980", None), None);
+    }
+
+    #[test]
+    fn tombstone_49b_is_never_reported_as_occupied_auto_slot() {
+        let dir = TempDir::new();
+        let game = "ux0:/data/bbkemu/games/飞行特训.gam";
+        write_save(&dir.0, game, "a4980", true, b"").unwrap();
+        let raw_len = fs::metadata(save_path(&dir.0, game, "a4980", true)).unwrap().len();
+        assert_eq!(raw_len, 49, "header-only tombstone matches exact 49 B on disk");
+        assert_eq!(read_snapshot(&dir.0, game, "a4980", None), None);
+        assert_eq!(snapshot_size(&dir.0, game, "a4980", None), None);
+        assert!(!save_slots(&dir.0, game, "a4980").auto);
+        assert!(!save_exists(&dir.0, game, "a4980"));
+    }
+
+    #[test]
+    fn blank_0xff_sram_file_is_not_reported_as_saved() {
+        let dir = TempDir::new();
+        let game = "ux0:/data/bbkemu/games/跳蛋.gam";
+        // Simulate pre-v0.79 unconditional 32 KiB 0xFF SRAM dump.
+        write_save(&dir.0, game, "a4980", false, &vec![0xFF; 0x8000]).unwrap();
+        assert_eq!(read_save(&dir.0, game, "a4980", false), None);
+        assert_eq!(save_slots(&dir.0, game, "a4980"), SaveSlots::default());
+        assert!(!save_exists(&dir.0, game, "a4980"));
     }
 }

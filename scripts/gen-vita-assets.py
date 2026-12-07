@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageFilter
+if TYPE_CHECKING:
+    from PIL import Image
 
 REPO = Path(__file__).resolve().parent.parent
 LOGO = REPO / "res" / "logo.png"
@@ -42,6 +44,8 @@ GLOW = (44, 96, 168)
 
 
 def vertical_gradient(size: tuple[int, int]) -> Image.Image:
+    from PIL import Image
+
     w, h = size
     img = Image.new("RGB", (1, h))
     px = img.load()
@@ -53,6 +57,8 @@ def vertical_gradient(size: tuple[int, int]) -> Image.Image:
 
 def backdrop(size: tuple[int, int], centre_y: float, strength: float) -> Image.Image:
     """Navy gradient with a soft elliptical glow behind the logo."""
+    from PIL import Image, ImageFilter
+
     w, h = size
     base = vertical_gradient(size).convert("RGBA")
 
@@ -70,6 +76,8 @@ def backdrop(size: tuple[int, int], centre_y: float, strength: float) -> Image.I
 
 def fit(img: Image.Image, box: tuple[int, int]) -> Image.Image:
     """Scale to fit inside box, preserving aspect ratio."""
+    from PIL import Image
+
     scale = min(box[0] / img.width, box[1] / img.height)
     return img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
 
@@ -93,7 +101,7 @@ def swoosh(size: tuple[int, int]) -> Image.Image:
     Purely decorative: no text and no logo, so it stays readable when the
     system draws its own panels on top.
     """
-    from PIL import ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter
 
     w, h = size
     layer = Image.new("RGBA", size, (0, 0, 0, 0))
@@ -110,6 +118,8 @@ def swoosh(size: tuple[int, int]) -> Image.Image:
 
 def flatten(img: Image.Image, ground: tuple[int, int, int]) -> Image.Image:
     """Composite an RGBA image onto an opaque colour and drop alpha."""
+    from PIL import Image
+
     if img.mode != "RGBA":
         return img.convert("RGB")
     base = Image.new("RGBA", img.size, ground + (255,))
@@ -118,12 +128,16 @@ def flatten(img: Image.Image, ground: tuple[int, int, int]) -> Image.Image:
 
 def index_opaque(img: Image.Image, ground: tuple[int, int, int], colours: int = 256) -> Image.Image:
     """Opaque indexed PNG-8: what icon0/pic0/bg must be (colour type 3)."""
+    from PIL import Image
+
     return flatten(img, ground).quantize(colors=colours, method=Image.MEDIANCUT,
                                          dither=Image.Dither.FLOYDSTEINBERG)
 
 
 def index_alpha(img: Image.Image, colours: int = 256) -> Image.Image:
     """Indexed PNG-8 that keeps transparency as a tRNS chunk (startup only)."""
+    from PIL import Image
+
     return img.convert("RGBA").quantize(colors=colours, method=Image.FASTOCTREE)
 
 
@@ -135,6 +149,8 @@ def pad_palette(img: Image.Image) -> Image.Image:
 
 
 def build() -> dict[str, Image.Image]:
+    from PIL import Image
+
     logo = content(Image.open(LOGO).convert("RGBA"))
     banner = content(Image.open(BANNER).convert("RGBA"))
 

@@ -1,16 +1,48 @@
-tmp/
-target/
+# Rust / Cargo build outputs
+/target/
+/out/
+/coverage/
+/tmp/
+Cargo.lock
+
+# Editor & agent local metadata
 .claude/
 .codegraph/
-Cargo.lock
+.idea/
+.vscode/
+AGENTS.md
+*.swp
+.DS_Store
+
+# Native dynamic/executable artifacts
 *.dll
 *.so
 *.dylib
 *.exe
 *.pdb
-AGENTS.md
-# Vita build artifacts
-vita/build/
-vita/*.velf
-vita/eboot.bin
-vita/*.vpk
+
+# PS Vita build intermediates & packaged installers
+crates/bbkemu-vita/vita/build/
+crates/bbkemu-vita/vita/*.velf
+crates/bbkemu-vita/vita/eboot.bin
+crates/bbkemu-vita/vita/*.vpk
+*.velf
+eboot.bin
+*.vpk
+
+# Non-distributed game cartridges, dictionary ROMs & runtime saves (NEVER commit)
+*.gam
+*.GAM
+8.BIN
+E.BIN
+8.bin
+e.bin
+*.sram
+*.state
+*.state[0-9]
+*.tmp
+*.bak
+BBK_ROM_GAMES/
+roms/
+games/
+saves/

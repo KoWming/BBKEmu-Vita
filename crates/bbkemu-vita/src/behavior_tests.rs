@@ -23,17 +23,32 @@ pub(super) fn app(root: &Path) -> AppState {
         power_cb: -1,
         sram_flushed_writes: 0,
         sram_last_flush_us: 0,
+        auto_saved_cycles: None,
+        last_auto_save_us: 0,
+        last_user_input_us: 0,
+        prev_system_ui_overlaid: false,
         last_frame_us: 0, frame_dt_us: FRAME_US, lcd_buf: vec![0u16; 159 * 96],
         keyboard_visible: false,
         perf_hud_visible: false,
-        menu_open: false, menu_index: 0, menu_page: MenuPage::Games, settings_index: 0,
-        save_index: 0, save_game: None, save_slots: [None; SAVE_SLOTS],
+        menu_open: false,
+        menu_index: 0,
+        menu_scroll: None,
+        list_scroll_px: 0.0,
+        list_vel_px_s: 0.0,
+        list_touch: ListTouchMode::Idle,
+        menu_page: MenuPage::Games,
+        settings_index: 0,
+        save_index: 1, save_game: None, save_auto_size: None, save_sram_present: false,
+        save_slots: [None; SAVE_SLOTS],
+        save_slot_previews: std::array::from_fn(|_| None),
+        fullscreen_hint_until_ms: 6000,
         fps: 0.0, file_browser: None, prev_buttons: 0, prev_menu_buttons: 0,
         prev_select: false, prev_start: false, quit_hold_since: None,
         running_game: true, frames: 0, probe: ProbeCache::default(), save_dir: root.to_owned(),
         held_key: None, input_blocked: 0, next_key_repeat_us: 0,
         menu_repeat_dir: 0, menu_repeat_next_us: 0,
         prev_touch_down: false, menu_primary: String::new(),
+        menu_can_save: false, menu_resume_label: String::new(), menu_counter: String::new(),
         blit: Box::new(BlitScratch::default()), perf: Perf::default(), clocks: (0, 0),
         overlay_rows: Vec::new(), save_from_game: false,
         frame_shown: Box::new(Shown::default()), front_shown: Box::new(Shown::default()),
@@ -107,7 +122,7 @@ fn square_on_the_list_opens_the_save_page_for_that_game() {
     assert_eq!(state.save_slots, [None; SAVE_SLOTS]);
 
     // A slot written for that title shows up the next time the page opens.
-    slot(b"slot two");
+    slot(b"slot two").unwrap();
     state.menu_page = MenuPage::Games;
     state.prev_menu_buttons = 0;
     handle_menu_input(&mut state, SCE_CTRL_SQUARE, 0);
@@ -355,22 +370,21 @@ fn square_opens_save_page_and_a_slot_round_trips_through_input() {
     let mut s = app(&dir.0);
     open_menu(&mut s);
 
-    // □ opens the page while a machine exists, with nothing selected yet.
+    // □ opens the unified 4-card save page on Manual Slot 1 (card index 1).
     process_input(&mut s, SCE_CTRL_SQUARE, None, 0);
     assert!(matches!(s.menu_page, MenuPage::Save), "square must open the save page");
-    assert_eq!(s.save_index, 0);
+    assert_eq!(s.save_index, 1);
     process_input(&mut s, 0, None, 16_666);
 
-    // Row 0 writes slot 1.
+    // □ on Card 1 writes Manual Slot 1 and keeps the save page open.
     s.emu.cpu.memory_mut().ram[0x1234] = 0x5A;
-    process_input(&mut s, SCE_CTRL_CROSS, None, 33_332);
+    process_input(&mut s, SCE_CTRL_SQUARE, None, 33_332);
     assert!(s.save_slots[0].is_some(), "slot 1 must be reported as occupied");
     assert!(matches!(s.menu_page, MenuPage::Save), "saving stays on the page");
     process_input(&mut s, 0, None, 50_000);
 
-    // Row 1 reads slot 1 back over the live machine.
+    // × on Card 1 reads Manual Slot 1 back over the live machine and resumes play.
     s.emu.cpu.memory_mut().ram[0x1234] = 0x00;
-    s.save_index = 1;
     process_input(&mut s, SCE_CTRL_CROSS, None, 66_666);
     assert_eq!(s.emu.cpu.memory().ram[0x1234], 0x5A, "slot must restore RAM");
     assert!(!s.menu_open, "a successful load resumes the game");
@@ -388,10 +402,73 @@ fn reading_an_empty_slot_reports_it_and_keeps_the_page_open() {
     process_input(&mut s, SCE_CTRL_CROSS, None, 20_000);
     assert!(s.menu_open && matches!(s.menu_page, MenuPage::Save));
     process_input(&mut s, 0, None, 25_000);
-    // The last row goes back to the list.
-    s.save_index = SAVE_SLOTS * 2;
-    process_input(&mut s, SCE_CTRL_CROSS, None, 30_000);
+    // Circle leaves the save page back to the game list.
+    process_input(&mut s, SCE_CTRL_CIRCLE, None, 30_000);
     assert!(matches!(s.menu_page, MenuPage::Games));
+}
+
+#[test]
+fn auto_slot_card_restores_snapshot_and_refuses_manual_overwrite() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    let game = s.cfg.last_game.clone();
+    s.emu.cpu.memory_mut().ram[0x0222] = 0x9E;
+    save_progress(&mut s).unwrap();
+
+    open_menu(&mut s);
+    process_input(&mut s, SCE_CTRL_SQUARE, None, 0);
+    process_input(&mut s, 0, None, 16_666);
+    assert!(s.save_auto_size.is_some(), "auto snapshot size must be populated");
+
+    // Card 0 (AUTO) refuses □ overwrite without touching manual slots.
+    s.save_index = 0;
+    process_input(&mut s, SCE_CTRL_SQUARE, None, 33_332);
+    assert_eq!(s.save_slots, [None; SAVE_SLOTS]);
+    process_input(&mut s, 0, None, 50_000);
+
+    // × on Card 0 restores the automatic snapshot.
+    s.emu.cpu.memory_mut().ram[0x0222] = 0x00;
+    s.save_game = Some(game);
+    process_input(&mut s, SCE_CTRL_CROSS, None, 66_666);
+    assert_eq!(s.emu.cpu.memory().ram[0x0222], 0x9E);
+    assert!(!s.menu_open);
+}
+
+#[test]
+fn fullscreen_5x_viewport_never_overlaps_bottom_hint_bar() {
+    let (_ox, oy, _dw, dh) = lcd_rect_for(true, 5, false);
+    let bezel_bottom = oy + dh + 4;
+    let (_bx, bar_y, _bw, _bh) = ui::Ui::fullscreen_bar_rect();
+    assert!(
+        bezel_bottom + 6 <= bar_y,
+        "5x LCD bezel bottom ({bezel_bottom}) must leave clean clearance above bar ({bar_y})"
+    );
+    let (_pox, poy, _pdw, pdh) = lcd_rect_for(false, 3, false);
+    assert!(poy + pdh + 4 <= bar_y, "3x portrait bezel must also clear bottom hint bar");
+}
+
+#[test]
+fn docked_keyboard_shortcut_card_toggles_keyboard_and_opens_saves() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    s.keyboard_visible = true;
+    let (rx, ry, rw, rh) = input_map::TOP_RIGHT_CARD_RECT;
+
+    // Top-left quadrant of shortcut card: [SELECT] 隐藏键盘
+    assert!(handle_game_touch(&mut s, rx + 20, ry + 18, 2000));
+    assert!(!s.keyboard_visible);
+    assert_eq!(s.fullscreen_hint_until_ms, 6000);
+
+    // Bottom-left quadrant of shortcut card when keyboard visible: [□] 即时存档
+    s.keyboard_visible = true;
+    assert!(handle_game_touch(&mut s, rx + 20, ry + rh - 18, 2500));
+    assert!(s.menu_open && s.menu_page == MenuPage::Save);
+
+    // Bottom-right quadrant: [L+R] 帧率窗
+    s.menu_open = false;
+    assert!(!s.perf_hud_visible);
+    assert!(handle_game_touch(&mut s, rx + rw - 20, ry + rh - 18, 3000));
+    assert!(s.perf_hud_visible);
 }
 
 #[test]
@@ -639,4 +716,368 @@ fn lr_chord_toggles_perf_hud_without_leaking_shoulder_keys() {
     process_input(&mut state, lr, None, 233_334);
     assert!(state.perf_hud_visible);
     assert_eq!(state.menu_index, 5);
+}
+
+#[test]
+fn soft_exit_tombstone_shows_auto_slot_as_empty_on_save_page_and_home() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    let game = format!("{GAMES_DIR}/飞行特训.gam");
+    s.cfg.last_game = game.clone();
+    save_progress(&mut s).unwrap();
+    assert!(persistence::snapshot_size(&dir.0, &game, "a4980", None).unwrap() > 2_000_000);
+
+    // Guest executes BRK (in-game 退出) -> quit_game writes 49 B tombstone.
+    s.emu.cpu.memory_mut().flash[0xD500] = 0x00;
+    s.emu.run_frame();
+    assert!(!s.emu.is_running());
+    quit_game(&mut s);
+
+    // Simulate restarting the emulator and opening the Save page for 飞行特训.gam.
+    let mut restarted = app(&dir.0);
+    restarted.running_game = false;
+    restarted.menu_open = true;
+    restarted.file_browser = Some(FileBrowser {
+        cwd: GAMES_DIR.to_string(),
+        entries: vec![FileEntry { name: "飞行特训.gam".into(), is_dir: false, size: 65_536 }],
+    });
+    restarted.menu_index = 0;
+
+    let layout = restarted.save_layout(&game);
+    assert!(!layout.auto, "49 B BRK tombstone must never mark AUTO as occupied");
+
+    open_save_page(&mut restarted);
+    assert_eq!(restarted.save_auto_size, None, "49 B tombstone must report None size");
+    let cards = save_cards(false, false, restarted.save_auto_size, restarted.save_slots);
+    assert!(!cards[0].occupied, "AUTO card must render as 空闲, not 已存");
+    assert_eq!(cards[0].size_text, ui_text::SAVE_EMPTY_SIZE);
+}
+
+#[test]
+fn ps_button_livearea_exit_and_menu_open_persist_restorable_auto_snapshot() {
+    let dir = TempDir::new();
+    let game = format!("{GAMES_DIR}/飞行特训.gam");
+
+    // 1. Direct exit while game is actively running: PS button pressed -> LiveArea peel kills app.
+    {
+        let mut s = app(&dir.0);
+        s.cfg.last_game = game.clone();
+        s.emu.run_frame();
+        s.emu.cpu.set_a(0x7C);
+        s.emu.cpu.memory_mut().ram[0x0333] = 0xAB;
+
+        let overlaid = handle_system_lifecycle(
+            &mut s,
+            true, // SCE_CTRL_INTERCEPTED (PS button)
+            AppLifecycle::default(),
+            false,
+            false,
+            false,
+        );
+        assert!(overlaid, "PS button interception must pause gameplay under system UI");
+        // Drop `s` without calling `bbkemu_vita_shutdown()`, matching LiveArea card peel.
+    }
+
+    let mut boot1 = app(&dir.0);
+    boot1.cfg.last_game = game.clone();
+    assert!(boot1.save_layout(&game).auto, "LiveArea exit must leave a valid AUTO save");
+    assert!(persistence::snapshot_size(&dir.0, &game, "a4980", None).unwrap() > 2_000_000);
+    assert!(try_load_state(&mut boot1), "AUTO snapshot from PS button exit must load cleanly");
+    assert_eq!(boot1.emu.cpu.a(), 0x7C);
+    assert_eq!(boot1.emu.cpu.memory().ram[0x0333], 0xAB);
+
+    // 2. SceAppMgr ON_DEACTIVATE updates AUTO after further play.
+    boot1.emu.run_frame();
+    boot1.emu.cpu.memory_mut().ram[0x0333] = 0xCD;
+    let _ = handle_system_lifecycle(
+        &mut boot1,
+        false,
+        AppLifecycle { ui_overlaid: true, deactivated: true, ..AppLifecycle::default() },
+        false,
+        false,
+        false,
+    );
+
+    let mut boot2 = app(&dir.0);
+    boot2.cfg.last_game = game.clone();
+    assert!(try_load_state(&mut boot2));
+    assert_eq!(boot2.emu.cpu.memory().ram[0x0333], 0xCD);
+
+    // 3. Pressing START (open_menu) updates AUTO immediately as promised by UI subtitle.
+    boot2.emu.run_frame();
+    boot2.emu.cpu.memory_mut().ram[0x0333] = 0xEF;
+    open_menu(&mut boot2);
+    boot2.save_game = Some(game.clone());
+    refresh_save_slots(&mut boot2);
+    assert!(boot2.save_auto_size.is_some(), "open_menu must immediately populate AUTO snapshot");
+
+    let mut boot3 = app(&dir.0);
+    boot3.cfg.last_game = game;
+    assert!(try_load_state(&mut boot3));
+    assert_eq!(boot3.emu.cpu.memory().ram[0x0333], 0xEF);
+}
+
+#[test]
+fn save_page_displays_stored_lcd_preview_after_emulator_restart() {
+    let dir = TempDir::new();
+    let game = format!("{GAMES_DIR}/黑暗之心.gam");
+
+    // Draw a distinctive pattern into VRAM and exit via PS button / LiveArea.
+    let mut expected_lcd = vec![0u16; 159 * 96];
+    {
+        let mut s = app(&dir.0);
+        s.cfg.last_game = game.clone();
+        for idx in 0x0400..=0x1000 {
+            s.emu.cpu.memory_mut().ram[idx] = ((idx * 53 + 11) & 0xFF) as u8;
+        }
+        s.emu.set_lcd_orientation(core_orientation(true));
+        s.emu.set_lcd_theme(s.cfg.theme.to_lcd_theme());
+        s.emu.render_lcd_with_orientation(&mut expected_lcd, 0);
+        save_progress(&mut s).unwrap();
+    }
+
+    // Restart emulator (running_game == false) and open Save page for 黑暗之心.gam.
+    let mut restarted = app(&dir.0);
+    restarted.running_game = false;
+    restarted.menu_open = true;
+    restarted.file_browser = Some(FileBrowser {
+        cwd: GAMES_DIR.to_string(),
+        entries: vec![FileEntry { name: "黑暗之心.gam".into(), is_dir: false, size: 131_072 }],
+    });
+    restarted.menu_index = 0;
+
+    open_save_page(&mut restarted);
+    assert_eq!(restarted.save_index, 0, "occupied AUTO card is selected by default");
+    let auto_preview = restarted.save_slot_previews[0]
+        .as_ref()
+        .expect("AUTO snapshot must populate 159x96 LCD preview even when game is not loaded");
+    assert_eq!(auto_preview, &expected_lcd);
+    assert!(restarted.save_slot_previews[1].is_none(), "empty S01 has no snapshot preview");
+
+    // Compose the Save page and verify pixels inside the preview viewport are painted
+    // with the LCD palette rather than flat empty menu_bg.
+    compose_menu(&mut restarted);
+    let rx = SCREEN_WIDTH as i32 - 284 + 14;
+    let px = rx + (256 - 238) / 2;
+    let py = 54 + 32;
+    let mut lit_or_lcd_bg = 0usize;
+    let menu_bg = restarted.ui.skin.menu_bg;
+    for y in py..py + 144 {
+        for x in px..px + 238 {
+            if restarted.frame_fb[y as usize * SCREEN_WIDTH + x as usize] != menu_bg {
+                lit_or_lcd_bg += 1;
+            }
+        }
+    }
+    assert_eq!(lit_or_lcd_bg, 238 * 144, "entire 238x144 preview viewport must show saved LCD");
+}
+
+#[test]
+fn touch_swipe_scrolls_game_list_with_inertia_without_false_tap() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    s.running_game = false;
+    s.menu_open = true;
+    let entries: Vec<FileEntry> = (0..152)
+        .map(|i| FileEntry { name: format!("G{i:03}.gam"), is_dir: false, size: 65_536 })
+        .collect();
+    s.file_browser = Some(FileBrowser { cwd: GAMES_DIR.to_string(), entries });
+    s.menu_index = 0;
+
+    // Swipe finger upward across the list (`y = 380 -> 140` over 6 frames = 240 px = 6 rows).
+    let x = 260;
+    let mut t = 1_000_000u64;
+    update_menu_touch(&mut s, Some((x, 380)), false, t);
+    let mut prev_down = true;
+    for step in 1..=6 {
+        t += 16_667;
+        let y = 380 - step * 40;
+        update_menu_touch(&mut s, Some((x, y)), prev_down, t);
+        prev_down = true;
+    }
+    t += 10_000;
+    update_menu_touch(&mut s, None, true, t);
+
+    assert_eq!(s.menu_index, 0, "swiping the list must not accidentally select or launch a row");
+    let after_drag = s.menu_scroll.expect("swipe must establish explicit scroll offset");
+    assert!(after_drag >= 5, "expected >= 5 rows scrolled during drag, got {after_drag}");
+
+    // Let kinetic inertia coast for 20 idle frames and confirm it advances further smoothly.
+    for _ in 0..20 {
+        t += 16_667;
+        update_menu_touch(&mut s, None, false, t);
+    }
+    let after_coast = s.menu_scroll.unwrap();
+    assert!(
+        after_coast > after_drag,
+        "flick inertia must continue scrolling ({after_drag} -> {after_coast})"
+    );
+
+    // Wait until coasting settles, then tap visible row 2 and verify it selects `after_settle + 2`
+    // without jumping the scroll viewport!
+    s.list_vel_px_s = 0.0;
+    let settled_first = s.menu_scroll.unwrap();
+    let tap_y = 58 + 2 * ui::ROW_HEIGHT + ui::ROW_HEIGHT / 2;
+    t += 16_667;
+    update_menu_touch(&mut s, Some((x, tap_y)), false, t);
+    t += 16_667;
+    update_menu_touch(&mut s, None, true, t);
+    assert_eq!(s.menu_index, settled_first + 2, "tap after scroll must select tapped row");
+    assert_eq!(s.menu_scroll, Some(settled_first), "tapping a row must not jump the viewport");
+}
+
+#[test]
+fn touch_scrollbar_drag_scrubs_full_152_game_list_top_to_bottom() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    s.running_game = false;
+    s.menu_open = true;
+    let entries: Vec<FileEntry> = (0..152)
+        .map(|i| FileEntry { name: format!("G{i:03}.gam"), is_dir: false, size: 65_536 })
+        .collect();
+    s.file_browser = Some(FileBrowser { cwd: GAMES_DIR.to_string(), entries });
+    s.menu_index = 0;
+
+    let sb_x = 624; // directly on the scrollbar track
+    assert!(ui::Ui::list_scrollbar_hit(sb_x, 70, 152));
+    let (track_top, track_h, _thumb_top, thumb_h) = ui::Ui::list_scrollbar_metrics(152, 0.0).unwrap();
+
+    // Grab top thumb and drag all the way to the bottom of the track.
+    let mut t = 2_000_000u64;
+    update_menu_touch(&mut s, Some((sb_x, track_top + thumb_h / 2)), false, t);
+    assert!(matches!(s.list_touch, ListTouchMode::ScrollbarDrag { .. }));
+
+    t += 16_667;
+    update_menu_touch(&mut s, Some((sb_x, track_top + track_h / 2)), true, t);
+    let mid_first = s.menu_scroll.unwrap();
+    assert!((60..=82).contains(&mid_first), "mid-track drag should land near middle, got {mid_first}");
+
+    t += 16_667;
+    update_menu_touch(&mut s, Some((sb_x, track_top + track_h)), true, t);
+    let max_first = 152 - ui::list_rows();
+    assert_eq!(s.menu_scroll, Some(max_first), "bottom of scrollbar must reach row {max_first}");
+
+    // Drag back to top of track -> reaches row 0.
+    t += 16_667;
+    update_menu_touch(&mut s, Some((sb_x, track_top)), true, t);
+    assert_eq!(s.menu_scroll, Some(0), "top of scrollbar must return to row 0");
+
+    t += 16_667;
+    update_menu_touch(&mut s, None, true, t);
+    assert_eq!(s.list_touch, ListTouchMode::Idle);
+    assert_eq!(s.menu_index, 0, "dragging scrollbar must never accidentally activate a game");
+}
+
+#[test]
+fn in_game_exit_without_battery_write_never_marks_game_list_as_saved() {
+    let dir = TempDir::new();
+    let game = format!("{GAMES_DIR}/跳蛋.gam");
+    let browser = FileBrowser {
+        cwd: GAMES_DIR.to_string(),
+        entries: vec![FileEntry { name: "跳蛋.gam".into(), is_dir: false, size: 49_152 }],
+    };
+
+    // 1. Even if AUTO was previously saved via START menu, exiting via in-game 退出 (BRK)
+    //    without any real battery SRAM write must leave the game completely unsaved.
+    let mut s = app(&dir.0);
+    s.cfg.last_game = game.clone();
+    open_menu(&mut s);
+    assert!(s.save_layout(&game).auto, "START menu creates AUTO snapshot while running");
+    s.menu_open = false;
+
+    // Guest executes BRK (in-game 退出 key) with untouched 0xFF battery flash.
+    s.emu.cpu.memory_mut().flash[0xD500] = 0x00;
+    s.emu.run_frame();
+    assert!(!s.emu.is_running());
+    quit_game(&mut s);
+
+    let items = browser_items(&mut s, &browser);
+    assert!(!items[0].saved, "in-game BRK exit with blank SRAM must NOT mark list row 已存");
+    let panel = info_panel(&mut s, &browser);
+    assert!(!panel.sram_present, "blank 0xFF flash must show SRAM 无记录");
+    assert_eq!(panel.slot_occupied, Some([false, false, false, false]));
+    assert_eq!(save_field(&mut s, &browser), ui_text::SAVE_MISSING);
+
+    // 2. Also verify legacy pre-v0.79 32 KiB 0xFF `.sram` files already on disk are ignored.
+    write_save(&dir.0, &game, "a4980", false, &vec![0xFF; 0x8000]).unwrap();
+    s.forget_save_probe();
+    assert!(
+        !browser_items(&mut s, &browser)[0].saved,
+        "legacy all-0xFF .sram file must not trigger false 已存 badge"
+    );
+}
+
+#[test]
+fn cpu_fault_preserves_existing_auto_snapshot_and_notifies_user() {
+    let dir = TempDir::new();
+    let game = format!("{GAMES_DIR}/黑暗之心.gam");
+
+    let mut s = app(&dir.0);
+    s.cfg.last_game = game.clone();
+    s.emu.cpu.memory_mut().ram[0x0333] = 0x77;
+    save_progress(&mut s).unwrap();
+    assert!(
+        persistence::save_slots(&dir.0, &game, "a4980").auto,
+        "initial AUTO snapshot is saved"
+    );
+
+    // Mutate RAM to a corrupted value and jump into an unimplemented 6502 opcode (0x93 -> 0 cycles).
+    s.emu.cpu.memory_mut().ram[0x0333] = 0xDE;
+    s.emu.cpu.memory_mut().ram[0x0400] = 0x93;
+    s.emu.cpu.set_pc(0x0400);
+    s.emu.run_frame();
+    assert!(!s.emu.is_running());
+    assert_eq!(
+        s.emu.stop_reason(),
+        bbkemu_core::emulator::StopReason::CpuFault {
+            pc: 0x0400,
+            opcode: 0x93
+        }
+    );
+
+    quit_game(&mut s);
+    assert_eq!(s.ui.message_text(), Some(ui_text::MSG_CPU_FAULT));
+    assert!(
+        persistence::save_slots(&dir.0, &game, "a4980").auto,
+        "CPU fault must NOT overwrite or tombstone the prior valid AUTO snapshot"
+    );
+
+    let mut recovered = app(&dir.0);
+    recovered.cfg.last_game = game;
+    assert!(try_load_state(&mut recovered));
+    assert_eq!(
+        recovered.emu.cpu.memory().ram[0x0333],
+        0x77,
+        "preserved AUTO snapshot restores pre-fault machine state"
+    );
+}
+
+#[test]
+fn menu_scene_key_tracks_navigation_toast_and_save_mutations() {
+    let dir = TempDir::new();
+    let mut s = app(&dir.0);
+    s.menu_open = true;
+
+    let k0 = menu_scene_key(&s, 1000);
+    assert_eq!(k0, menu_scene_key(&s, 1016), "idle menu frame must keep identical cache key");
+
+    s.menu_index = 2;
+    let k_nav = menu_scene_key(&s, 1016);
+    assert_ne!(k0, k_nav, "selection change invalidates menu cache key");
+
+    s.ui.set_message(ui_text::MSG_LOADED, 1000);
+    let k_toast = menu_scene_key(&s, 1500);
+    assert_ne!(k_nav, k_toast, "visible toast invalidates menu cache key");
+    assert_eq!(
+        k_nav,
+        menu_scene_key(&s, 3500),
+        "expired toast returns to base menu cache key"
+    );
+
+    s.forget_save_probe();
+    assert_ne!(
+        k_nav,
+        menu_scene_key(&s, 3500),
+        "save mutation bumps probe epoch and invalidates menu cache key"
+    );
 }

@@ -13,8 +13,8 @@
 use super::*;
 use crate::input::BbkKey;
 
-const GAMES: &str = "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/games";
-const ROMS: &str = "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/roms/4980";
+const DEFAULT_GAMES: &str = "tmp/bbk_game";
+const DEFAULT_ROMS: &str = "system/bbkemu/a4980";
 const FRAMES: u32 = 3600;
 
 fn machine(game: &[u8], rom8: &[u8], rome: &[u8], reference: bool) -> Emulator {
@@ -61,9 +61,11 @@ fn drive(emu: &mut Emulator, frame: u32) {
 
 #[test]
 fn real_games_run_identically_on_both_cores() {
+    let roms_dir = std::env::var("BBK_ROM_DIR").unwrap_or_else(|_| DEFAULT_ROMS.to_string());
+    let games_dir = std::env::var("BBK_GAME_DIR").unwrap_or_else(|_| DEFAULT_GAMES.to_string());
     let (Ok(rom8), Ok(rome)) = (
-        std::fs::read(format!("{ROMS}/8.BIN")),
-        std::fs::read(format!("{ROMS}/E.BIN")),
+        std::fs::read(format!("{roms_dir}/8.BIN")),
+        std::fs::read(format!("{roms_dir}/E.BIN")),
     ) else {
         eprintln!("lockstep: firmware not present, skipped");
         return;
@@ -71,7 +73,7 @@ fn real_games_run_identically_on_both_cores() {
     let mut total = 0u64;
     let mut games = 0;
     for name in ["七剑.gam", "魔塔.gam", "伏魔记.gam", "五子棋.gam"] {
-        let Ok(game) = std::fs::read(format!("{GAMES}/{name}")) else {
+        let Ok(game) = std::fs::read(format!("{games_dir}/{name}")) else {
             eprintln!("lockstep: {name} not present, skipped");
             continue;
         };

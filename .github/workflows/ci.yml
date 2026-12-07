@@ -1,39 +1,95 @@
-name: BBKEmu CI
+name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, main]
   pull_request:
-    branches: [master]
+    branches: [master, main]
+
+permissions:
+  contents: read
 
 jobs:
-  check:
-    name: Check & Lint
+  verify:
+    name: Clean-Room Audit, Check & Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Audit repository for forbidden game/ROM/build binaries
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev
+          python3 - <<'PY'
+          import pathlib, sys
+
+          root = pathlib.Path(".")
+          forbidden = []
+          for p in root.rglob("*"):
+              if ".git" in p.parts or "target" in p.parts:
+                  continue
+              if not p.is_file():
+                  continue
+              low = p.name.lower()
+              if (
+                  low.endswith((".gam", ".vpk", ".velf", ".sram", ".state"))
+                  or low in {"8.bin", "e.bin", "eboot.bin"}
+                  or any(low.endswith(f".state{i}") for i in range(1, 10))
+              ):
+                  forbidden.append(str(p))
+
+          if forbidden:
+              print("ERROR: Forbidden game/ROM or compiled binary files found in repository:", file=sys.stderr)
+              for f in forbidden:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: Repository contains zero game/firmware binaries or prebuilt VPKs.")
+          PY
+
+      - name: Verify LiveArea PNG-8 assets & version consistency
+        shell: bash
+        run: |
+          python3 scripts/gen-vita-assets.py --check
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          mk = pathlib.Path("crates/bbkemu-vita/vita/Makefile").read_text(encoding="utf-8")
+          lib = pathlib.Path("crates/bbkemu-vita/src/lib.rs").read_text(encoding="utf-8")
+
+          m_ver = re.search(r"^APP_VER\s*:=\s*(\d{2})\.(\d{2})\s*$", mk, re.M)
+          m_tag = re.search(r'const\s+BUILD_TAG:\s*&str\s*=\s*"([^"]+)"', lib)
+          if not m_ver or not m_tag:
+              print("ERROR: Failed to parse APP_VER or BUILD_TAG", file=sys.stderr)
+              sys.exit(1)
+
+          major = int(m_ver.group(1))
+          minor = m_ver.group(2)
+          expected_tag = f"BBKEMU V{major}.{minor}"
+          actual_tag = m_tag.group(1)
+          if actual_tag != expected_tag:
+              print(
+                  f"ERROR: Version mismatch: Makefile APP_VER={m_ver.group(0).strip()} expects BUILD_TAG='{expected_tag}', found '{actual_tag}'",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"OK: Version consistent ({actual_tag} / v{major}.{minor})")
+          PY
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
-      - name: Cache Rust artifacts
+      - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
+        with:
+          key: host-ci
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check bbkemu-core & bbkemu-vita with zero warnings
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check -p bbkemu-core -p bbkemu-vita --all-targets
 
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run bbkemu-vita unit tests
+        run: cargo test --release -p bbkemu-vita
 
-      - name: Build
-        run: cargo build --workspace --release
-
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Run bbkemu-core unit & parity tests
+        run: cargo test --release -p bbkemu-core

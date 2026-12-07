@@ -24,6 +24,7 @@ mod persistence;
 mod behavior_tests;
 #[cfg(test)]
 mod perf_tests;
+mod sprites;
 mod text;
 mod ui;
 mod vita;
@@ -57,7 +58,7 @@ const FRAME_US: u64 = 16_667;
 const EMULATED_FRAME_US: u32 = 16_667;
 /// Shown as a boot banner for the first seconds so a stale install (old
 /// eboot.bin left by the installer) is immediately obvious on screen.
-const BUILD_TAG: &str = "BBKEMU V0.73";
+const BUILD_TAG: &str = "BBKEMU V0.80";
 /// Audio pump: 256-frame blocks at 44100 Hz (~5.8 ms each, 4x fewer syscalls
 /// and mutex wakeups than 64-frame blocks while keeping low latency).
 const AUDIO_BLOCK_FRAMES: usize = 256;
@@ -84,6 +85,8 @@ struct ProbeCache {
     /// details card. Only the rows on screen are ever probed, so this stays a
     /// page-sized map.
     saves: HashMap<String, persistence::SaveSlots>,
+    /// Monotonic generation bumped whenever save/SRAM state changes on disk.
+    epoch: u64,
     /// Number of stat syscalls issued, so a test can prove the render loop
     /// does not repeat them.
     #[cfg(test)]
@@ -123,6 +126,7 @@ impl ProbeCache {
     /// firmware never does.
     fn forget_save(&mut self) {
         self.saves.clear();
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -152,6 +156,14 @@ struct AppState {
     sram_flushed_writes: u64,
     /// Timestamp of the last battery SRAM flush (rate-limits auto-flushes).
     sram_last_flush_us: u64,
+    /// Guest CPU cycle count already persisted in the automatic `.state` slot.
+    auto_saved_cycles: Option<u64>,
+    /// Timestamp of the last automatic snapshot write.
+    last_auto_save_us: u64,
+    /// Timestamp of the last physical button or touch input during play.
+    last_user_input_us: u64,
+    /// Whether PSVita System UI / PS-button interception was active last frame.
+    prev_system_ui_overlaid: bool,
     last_frame_us: u64,
     /// Measured frame period, fed to the LCD ghosting model so the trail
     /// fades over a fixed number of milliseconds rather than frames.
@@ -168,6 +180,15 @@ struct AppState {
     perf_hud_visible: bool,
     menu_open: bool,
     menu_index: usize,
+    /// Explicit top visible row of the game list when scrolled via touch swipe
+    /// or scrollbar drag (`None` follows `menu_index` via `ui::list_window`).
+    menu_scroll: Option<usize>,
+    /// Sub-row continuous pixel scroll offset (`0.0 ..= max_first * ROW_HEIGHT`).
+    list_scroll_px: f32,
+    /// Kinetic coasting velocity in pixels/sec after a touch flick on the list.
+    list_vel_px_s: f32,
+    /// Active multi-frame touch gesture on the Home game list / scrollbar.
+    list_touch: ListTouchMode,
     /// Which page the START menu shows.
     menu_page: MenuPage,
     /// Selected row on the settings page.
@@ -177,10 +198,21 @@ struct AppState {
     /// Title the save page acts on: the running game, or the row highlighted
     /// in the list. `None` only when nothing is loaded and no row is chosen.
     save_game: Option<String>,
+    /// Envelope size of the automatic snapshot (`None` = empty), refreshed
+    /// alongside `save_slots` when the save page opens or writes.
+    save_auto_size: Option<u64>,
+    /// Whether battery SRAM (`sram.bin`) exists for `save_game`.
+    save_sram_present: bool,
     /// Envelope size of each manual save slot (`None` = empty), refreshed when
     /// the page opens or a slot is written. Reading three files every frame for
     /// a status line would be needless I/O on ux0.
     save_slots: [Option<u64>; SAVE_SLOTS],
+    /// Decoded 159x96 RGB565 LCD preview for each save card (`AUTO` + `S01..S03`),
+    /// populated once in `refresh_save_slots` from the leading ~4.2 KiB of each snapshot.
+    save_slot_previews: [Option<Vec<u16>>; SAVE_CARDS],
+    /// Wall-clock deadline (in ms) until which the non-overlapping fullscreen
+    /// hardware hint bar stays visible; auto-fades afterwards and wakes on tap.
+    fullscreen_hint_until_ms: u64,
     /// Smoothed frames per second, shown in the menu footer.
     fps: f64,
     file_browser: Option<FileBrowser>,
@@ -204,6 +236,9 @@ struct AppState {
     /// Primary pill label drawn on the games page last frame; the touch hit
     /// test needs it before the next compose can rebuild the panel.
     menu_primary: String,
+    menu_can_save: bool,
+    menu_resume_label: String,
+    menu_counter: String,
     /// Scratch rows for the LCD upscale, reused instead of re-allocated.
     blit: Box<BlitScratch>,
     /// Per-stage frame cost, shown by the diagnostics HUD.
@@ -320,13 +355,17 @@ fn plan_rows(
             }
             let (lw, lh) = lcd_dims(now.landscape);
             let (_, oy, _, _) = lcd_rect_for(now.landscape, now.scale as u8, now.keyboard);
-            let scale = effective_scale(now.landscape, now.scale as u8, now.keyboard) as i32;
-            let seams = matches!(now.render, ScreenFilter::Dots) && scale >= 3;
+            let scale_u = effective_scale(now.landscape, now.scale as u8, now.keyboard);
+            let scale = scale_u as i32;
+            let edge = blit_edge_for(now.render, scale_u);
+            let seams = edge != BlitEdge::Plain;
+            let sym_soft = edge == BlitEdge::Soft && scale_u >= 3;
             for y in 0..lh {
                 let line = y * lw..(y + 1) * lw;
                 if lcd[line.clone()] != shown.lcd[line] {
                     let first = if seams { y.saturating_sub(1) } else { y } as i32;
-                    mark(oy + first * scale, oy + (y as i32 + 1) * scale);
+                    let last = if sym_soft { (y + 1).min(lh - 1) } else { y } as i32;
+                    mark(oy + first * scale, oy + (last + 1) * scale);
                 }
             }
             Some(rows)
@@ -462,6 +501,26 @@ impl Perf {
 
 }
 
+/// Multi-frame touch gesture state for the Home game list & scrollbar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ListTouchMode {
+    #[default]
+    Idle,
+    /// Finger went down inside the game list viewport; taps on release unless
+    /// vertical movement crosses the drag threshold (or caught an active flick).
+    ListGesture {
+        start_x: i32,
+        start_y: i32,
+        last_y: i32,
+        last_move_us: u64,
+        dragging: bool,
+    },
+    /// Finger grabbed the scrollbar thumb or track; maps Y directly to scroll position.
+    ScrollbarDrag {
+        grab_offset_y: i32,
+    },
+}
+
 /// The START menu has three pages: the game list, the settings panel and the
 /// save slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,8 +530,9 @@ enum MenuPage {
     Save,
 }
 
-/// Manual save slots offered by the save page.
+/// Manual save slots offered by the save page (cards 1..=3; card 0 is Auto).
 const SAVE_SLOTS: usize = 3;
+const SAVE_CARDS: usize = SAVE_SLOTS + 1;
 
 struct FileBrowser {
     cwd: String,
@@ -557,6 +617,10 @@ fn app_new() -> Option<Box<AppState>> {
         power_cb,
         sram_flushed_writes: 0,
         sram_last_flush_us: now_us,
+        auto_saved_cycles: None,
+        last_auto_save_us: now_us,
+        last_user_input_us: now_us,
+        prev_system_ui_overlaid: false,
         last_frame_us: now_us,
         frame_dt_us: FRAME_US,
         lcd_buf: vec![0; 159 * 96],
@@ -564,11 +628,19 @@ fn app_new() -> Option<Box<AppState>> {
         perf_hud_visible: false,
         menu_open: false,
         menu_index: 0,
+        menu_scroll: None,
+        list_scroll_px: 0.0,
+        list_vel_px_s: 0.0,
+        list_touch: ListTouchMode::Idle,
         menu_page: MenuPage::Games,
         settings_index: 0,
-        save_index: 0,
+        save_index: 1,
         save_game: None,
+        save_auto_size: None,
+        save_sram_present: false,
         save_slots: [None; SAVE_SLOTS],
+        save_slot_previews: std::array::from_fn(|_| None),
+        fullscreen_hint_until_ms: 6000,
         fps: 0.0,
         file_browser: None,
         prev_buttons: 0,
@@ -587,6 +659,9 @@ fn app_new() -> Option<Box<AppState>> {
         menu_repeat_next_us: 0,
         prev_touch_down: false,
         menu_primary: String::new(),
+        menu_can_save: false,
+        menu_resume_label: String::new(),
+        menu_counter: String::new(),
         blit: Box::new(BlitScratch::default()),
         overlay_rows: Vec::new(),
         save_from_game: false,
@@ -688,17 +763,40 @@ fn load_game(state: &mut AppState, path: &str) -> Result<(), String> {
     emu.load_gam(&data).map_err(|e| ui_text::load_failed(&e.to_string()))?;
     if state.cfg.cheats { load_cheats(&mut emu, path); }
     state.emu = emu;
+    let loaded_us = now_micros();
     state.sram_flushed_writes = state.emu.flash_write_count();
-    state.sram_last_flush_us = now_micros();
+    state.sram_last_flush_us = loaded_us;
+    state.auto_saved_cycles = None;
+    state.last_auto_save_us = loaded_us;
+    state.last_user_input_us = loaded_us;
     state.held_key = None;
     state.keyboard_visible = state.cfg.keyboard_on_boot;
     state.cfg.last_game = path.to_string();
+    state.ui.active_game_title = game_basename(path);
+    state.fullscreen_hint_until_ms = (now_micros() / 1000).saturating_add(4000);
     state.cfg.save();
     state.forget_save_probe();
     state.running_game = true;
     state.menu_open = false;
     state.file_browser = None;
     Ok(())
+}
+
+/// Persist the 32 KiB battery SRAM window only when at least one byte differs
+/// from erased `0xFF` flash; otherwise invalidate any stale `.sram` file.
+fn persist_battery_sram(
+    root: &Path,
+    game: &str,
+    model: &str,
+    sram: &[u8],
+) -> std::io::Result<()> {
+    if persistence::sram_has_content(sram) {
+        write_save(root, game, model, false, sram)
+    } else if persistence::save_path(root, game, model, false).exists() {
+        write_save(root, game, model, false, &[])
+    } else {
+        Ok(())
+    }
 }
 
 /// Flush the 32 KiB battery SRAM window if the guest has written to flash
@@ -714,34 +812,59 @@ fn flush_sram_if_dirty(state: &mut AppState, now_us: u64) -> std::io::Result<()>
     let game = &state.cfg.last_game;
     let model = state.emu.model().id;
     let flash = &state.emu.cpu.memory().flash;
-    write_save(&state.save_dir, game, model, false, &flash[..0x8000])?;
+    persist_battery_sram(&state.save_dir, game, model, &flash[..0x8000])?;
     state.sram_flushed_writes = writes;
     state.sram_last_flush_us = now_us;
     state.forget_save_probe();
     Ok(())
 }
 
-/// Persist the flash save area + a full save state.
+/// Persist the flash save area + a full save state via streaming buffered I/O.
 fn save_progress(state: &mut AppState) -> std::io::Result<()> {
-    if !state.running_game { return Ok(()); }
+    if !state.running_game || state.cfg.last_game.is_empty() { return Ok(()); }
     let game = &state.cfg.last_game;
     // Use the actual machine model, not a newly edited config selection.
     let model = state.emu.model().id;
     let flash = &state.emu.cpu.memory().flash;
-    write_save(&state.save_dir, game, model, false, &flash[..0x8000])?;
-    let bytes = if state.emu.is_running() {
-        state.emu.save_state().try_to_bytes()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
-    } else {
-        Vec::new()
-    };
-    // Empty envelope invalidates any old resumable state after BRK. Merely
-    // skipping a write would resurrect a much older play session next time.
-    write_save(&state.save_dir, game, model, true, &bytes)?;
+    persist_battery_sram(&state.save_dir, game, model, &flash[..0x8000])?;
+    if state.emu.is_running() {
+        persistence::write_snapshot_with(&state.save_dir, game, model, None, |w| {
+            state
+                .emu
+                .write_save_state(w)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        })?;
+    } else if matches!(
+        state.emu.stop_reason(),
+        bbkemu_core::emulator::StopReason::CpuFault { .. }
+    ) {
+        // Abnormal 6502 opcode fault: keep any existing valid AUTO snapshot
+        // intact rather than overwriting it with a 0-byte BRK tombstone.
+    } else if persistence::save_path(&state.save_dir, game, model, true).exists() {
+        // Clean BRK exit: empty envelope invalidates any old resumable state.
+        write_save(&state.save_dir, game, model, true, &[])?;
+    }
+    let now = now_micros();
     state.sram_flushed_writes = state.emu.flash_write_count();
-    state.sram_last_flush_us = now_micros();
+    state.sram_last_flush_us = now;
+    state.last_auto_save_us = now;
+    state.auto_saved_cycles = state.emu.is_running().then(|| state.emu.cpu.cycles());
     state.forget_save_probe();
     Ok(())
+}
+
+/// Write an automatic snapshot for a live running game unless the exact same
+/// guest CPU cycle and flash state are already synced on disk.
+fn save_auto_checkpoint(state: &mut AppState) -> std::io::Result<()> {
+    if !state.running_game || !state.emu.is_running() || state.cfg.last_game.is_empty() {
+        return Ok(());
+    }
+    let cycles = state.emu.cpu.cycles();
+    let flash_dirty = state.emu.flash_write_count() != state.sram_flushed_writes;
+    if state.auto_saved_cycles == Some(cycles) && !flash_dirty {
+        return Ok(());
+    }
+    save_progress(state)
 }
 
 /// Unload the running game and go back to the list, keeping the save.
@@ -752,12 +875,21 @@ fn quit_game(state: &mut AppState) {
     if !state.running_game {
         return;
     }
+    let faulted = matches!(
+        state.emu.stop_reason(),
+        bbkemu_core::emulator::StopReason::CpuFault { .. }
+    );
     let saved = save_progress(state);
     state.running_game = false;
     state.keyboard_visible = false;
+    state.ui.active_game_title.clear();
     release_game_key(state);
     open_menu(state);
-    let msg = match saved { Ok(()) => ui_text::MSG_EXITED.to_string(), Err(e) => format!("存档失败: {e}") };
+    let msg = match saved {
+        Ok(()) if faulted => ui_text::MSG_CPU_FAULT.to_string(),
+        Ok(()) => ui_text::MSG_EXITED.to_string(),
+        Err(e) => format!("存档失败: {e}"),
+    };
     state.ui.set_message(&msg, now_micros() / 1000);
 }
 
@@ -772,6 +904,7 @@ fn try_load_state(state: &mut AppState) -> bool {
     };
     if !state_data.runtime.running || state.emu.load_save_state(&state_data).is_err() { return false; }
     after_restore(state);
+    state.auto_saved_cycles = Some(state.emu.cpu.cycles());
     true
 }
 
@@ -783,6 +916,7 @@ fn try_load_state(state: &mut AppState) -> bool {
 fn after_restore(state: &mut AppState) {
     state.emu.key_up();
     state.held_key = None;
+    state.auto_saved_cycles = None;
     state.emu.set_cpu_rate(state.cfg.cpu_rate);
     state.emu.set_timer_rate(state.cfg.timer_rate);
     state.emu.set_key_repeat_interval(0); // paced by the frame loop, see below
@@ -795,16 +929,61 @@ fn after_restore(state: &mut AppState) {
 // Manual save slots
 // ---------------------------------------------------------------------------
 
-/// Refresh the size of each slot. Called when the save page opens and after a
-/// write, never from the frame loop.
+fn game_basename(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn game_clean_stem(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn decode_slot_preview(
+    root: &Path,
+    game: &str,
+    model: &str,
+    slot: Option<u8>,
+    theme: bbkemu_core::lcd::LcdTheme,
+) -> Option<Vec<u16>> {
+    let prefix = persistence::read_snapshot_prefix(
+        root,
+        game,
+        model,
+        slot,
+        bbkemu_core::save::LCD_PREVIEW_PREFIX_BYTES,
+    )?;
+    let ram = bbkemu_core::save::SaveState::extract_ram_prefix(&prefix)?;
+    let mut buf = vec![0u16; 159 * 96];
+    bbkemu_core::emulator::render_ram_lcd_rgb565(ram, theme, &mut buf).then_some(buf)
+}
+
+/// Refresh the size and 159x96 LCD thumbnail of each slot. Called when the save
+/// page opens and after a write, never from the frame loop.
 fn refresh_save_slots(state: &mut AppState) {
     let Some(game) = state.save_game.clone() else {
+        state.save_auto_size = None;
+        state.save_sram_present = false;
         state.save_slots = [None; SAVE_SLOTS];
+        state.save_slot_previews = std::array::from_fn(|_| None);
         return;
     };
     let model = save_page_model(state, &game);
+    let theme = state.cfg.theme.to_lcd_theme();
+    state.save_auto_size = persistence::snapshot_size(&state.save_dir, &game, model, None);
+    state.save_sram_present = persistence::save_slots(&state.save_dir, &game, model).battery;
+    state.save_slot_previews[0] = state
+        .save_auto_size
+        .and_then(|_| decode_slot_preview(&state.save_dir, &game, model, None, theme));
     for (i, slot) in state.save_slots.iter_mut().enumerate() {
-        *slot = persistence::snapshot_size(&state.save_dir, &game, model, Some((i + 1) as u8));
+        let slot_num = Some((i + 1) as u8);
+        *slot = persistence::snapshot_size(&state.save_dir, &game, model, slot_num);
+        state.save_slot_previews[i + 1] =
+            slot.and_then(|_| decode_slot_preview(&state.save_dir, &game, model, slot_num, theme));
     }
 }
 
@@ -837,6 +1016,10 @@ fn highlighted_game(state: &AppState) -> Option<String> {
 /// running when the list is closed. Saving needs that machine; reading a slot
 /// starts the game first.
 fn open_save_page(state: &mut AppState) {
+    open_save_page_at(state, None);
+}
+
+fn open_save_page_at(state: &mut AppState, preferred_card: Option<usize>) {
     let target = highlighted_game(state).or_else(|| {
         (state.running_game && !state.cfg.last_game.is_empty()).then(|| state.cfg.last_game.clone())
     });
@@ -844,10 +1027,24 @@ fn open_save_page(state: &mut AppState) {
         state.ui.set_message(ui_text::MSG_NO_GAME, now_micros() / 1000);
         return;
     };
+    let can_save = state.running_game && state.cfg.last_game == target;
     state.save_game = Some(target);
     refresh_save_slots(state);
     state.menu_page = MenuPage::Save;
-    state.save_index = 0;
+    state.save_index = preferred_card.map(|i| i.min(SAVE_CARDS - 1)).unwrap_or_else(|| {
+        if can_save {
+            1
+        } else if state.save_auto_size.is_some() {
+            0
+        } else {
+            state
+                .save_slots
+                .iter()
+                .position(|s| s.is_some())
+                .map(|i| i + 1)
+                .unwrap_or(1)
+        }
+    });
 }
 
 /// Snapshot the running machine into one manual slot.
@@ -871,13 +1068,20 @@ fn save_to_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
     }
     let game = state.cfg.last_game.clone();
     let model = state.emu.model().id;
-    let bytes = state.emu.save_state().try_to_bytes()
-        .map_err(|e| format!("存档失败: {e}"))?;
-    let flash = state.emu.cpu.memory().flash[..0x8000].to_vec();
-    write_save(&state.save_dir, &game, model, false, &flash)
-        .map_err(|e| format!("存档失败: {e}"))?;
-    persistence::write_snapshot(&state.save_dir, &game, model, Some(slot), &bytes)
-        .map_err(|e| format!("存档失败: {e}"))?;
+    persist_battery_sram(
+        &state.save_dir,
+        &game,
+        model,
+        &state.emu.cpu.memory().flash[..0x8000],
+    )
+    .map_err(|e| format!("存档失败: {e}"))?;
+    persistence::write_snapshot_with(&state.save_dir, &game, model, Some(slot), |w| {
+        state
+            .emu
+            .write_save_state(w)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    })
+    .map_err(|e| format!("存档失败: {e}"))?;
     state.sram_flushed_writes = state.emu.flash_write_count();
     state.sram_last_flush_us = now_micros();
     state.forget_save_probe();
@@ -910,6 +1114,31 @@ fn load_from_slot(state: &mut AppState, slot: u8) -> Result<String, String> {
         .map_err(|e| format!("存档不兼容: {e}"))?;
     after_restore(state);
     Ok(ui_text::loaded_message(slot as usize))
+}
+
+/// Restore the automatic snapshot (`slot = None`) into the running machine.
+fn load_from_auto_slot(state: &mut AppState) -> Result<String, String> {
+    let Some(game) = state.save_game.clone() else {
+        return Err(ui_text::MSG_NO_GAME.to_string());
+    };
+    let model = save_page_model(state, &game).to_string();
+    let Some(bytes) = persistence::read_snapshot(&state.save_dir, &game, &model, None) else {
+        return Err(ui_text::MSG_AUTO_EMPTY.to_string());
+    };
+    let data = SaveState::from_bytes(&bytes).map_err(|e| format!("存档损坏: {e}"))?;
+    if !data.runtime.running {
+        return Err(ui_text::MSG_GAME_OVER.to_string());
+    }
+    if !state.running_game || state.cfg.last_game != game {
+        load_game(state, &game)?;
+    }
+    state
+        .emu
+        .load_save_state(&data)
+        .map_err(|e| format!("存档不兼容: {e}"))?;
+    after_restore(state);
+    state.auto_saved_cycles = Some(state.emu.cpu.cycles());
+    Ok(ui_text::MSG_AUTO_LOADED.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +1209,49 @@ fn set_cheats_enabled(state: &mut AppState, enabled: bool) {
 // Main loop
 // ---------------------------------------------------------------------------
 
+/// Handle PSVita power sleep/wake, PS-button input interception, and
+/// `SceAppMgr` LiveArea / System UI transitions. Returns `true` while System UI
+/// overlays the app so gameplay and audio stay paused until focus returns.
+fn handle_system_lifecycle(
+    state: &mut AppState,
+    intercepted: bool,
+    lc: AppLifecycle,
+    power_suspended: bool,
+    power_resumed: bool,
+    clock_jumped: bool,
+) -> bool {
+    let ui_overlaid = intercepted || lc.ui_overlaid;
+    let overlay_entered = ui_overlaid && !state.prev_system_ui_overlaid;
+    state.prev_system_ui_overlaid = ui_overlaid;
+
+    if power_suspended || lc.deactivated || lc.quit_requested || overlay_entered {
+        release_game_key(state);
+        state.audio_paused.store(true, Ordering::Release);
+        state.audio_ring.clear();
+        if power_suspended || lc.quit_requested {
+            if let Some(ref gpu) = state.gpu {
+                gpu.wait_idle();
+            }
+        }
+        // Persist live AUTO snapshot immediately on PS-button / LiveArea entry,
+        // before peeling the LiveArea card can hard-terminate the process.
+        let _ = save_auto_checkpoint(state);
+        let _ = flush_sram_if_dirty(state, now_micros());
+    }
+    if lc.quit_requested {
+        unsafe {
+            QUIT_REQUESTED = true;
+        }
+    }
+    if power_resumed || lc.resumed || clock_jumped {
+        state.clocks = request_max_clocks();
+        state.audio_ring.clear();
+        state.next_key_repeat_us = 0;
+        state.menu_repeat_next_us = 0;
+    }
+    ui_overlaid
+}
+
 /// One composited frame: emulate (if running), draw UI overlays, flip.
 fn run_frame(state: &mut AppState) {
     let now_us = now_micros();
@@ -991,42 +1263,49 @@ fn run_frame(state: &mut AppState) {
         state.fps = if state.fps <= 0.0 { inst } else { state.fps * 0.9 + inst * 0.1 };
     }
 
-    // --- Input -----------------------------------------------------------
+    // --- Input & System Lifecycle ----------------------------------------
     diag_mark("input");
     let mut ctrl = SceCtrlData::default();
     let _ = ctrl_peek_buffer_positive(&mut ctrl);
-    let buttons = ctrl.buttons;
+    let intercepted = (ctrl.buttons & SCE_CTRL_INTERCEPTED) != 0;
+    let buttons = ctrl.buttons & !SCE_CTRL_INTERCEPTED;
     let mut touch_key = None;
-    // Handle Vita sleep/wake notifications and long wall-clock jumps.
     let (power_suspended, power_resumed) = poll_power_events();
+    let app_lc = poll_app_lifecycle();
     let clock_jumped =
         state.last_frame_us != 0 && now_us.saturating_sub(state.last_frame_us) > 500_000;
-    if power_suspended {
-        state.audio_paused.store(true, Ordering::Release);
-        state.audio_ring.clear();
-        if let Some(ref gpu) = state.gpu {
-            gpu.wait_idle();
-        }
-        let _ = save_progress(state);
-    }
-    if power_resumed || clock_jumped {
-        state.clocks = request_max_clocks();
-        state.audio_ring.clear();
-        state.next_key_repeat_us = 0;
-        state.menu_repeat_next_us = 0;
-    }
+    let ui_overlaid = handle_system_lifecycle(
+        state,
+        intercepted,
+        app_lc,
+        power_suspended,
+        power_resumed,
+        clock_jumped,
+    );
 
-    let mut menu_tap: Option<(i32, i32)> = None;
+    let mut game_tap: Option<(i32, i32)> = None;
     let mut touch = SceTouchData::default();
-    let touched = touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0 && touch.report_num > 0;
-    if touched && !state.prev_touch_down {
+    let touched = !ui_overlaid
+        && touch_get_touch_info(&mut touch, SCE_TOUCH_PORT_FRONT) > 0
+        && touch.report_num > 0;
+    if buttons != 0 || touched {
+        state.last_user_input_us = now_us;
+    }
+    let touch_pos = touched.then(|| {
         let x = touch.report[0].x.max(0) as i32 * SCREEN_WIDTH as i32 / 1920;
         let y = touch.report[0].y.max(0) as i32 * SCREEN_HEIGHT as i32 / 1088;
-        if state.menu_open {
-            menu_tap = Some((x, y));
+        (x, y)
+    });
+    if let Some((x, y)) = touch_pos {
+        if !state.prev_touch_down && !state.menu_open && state.running_game {
+            game_tap = Some((x, y));
         }
     }
-    if state.keyboard_visible && !state.menu_open {
+    let mut shortcut_consumed = false;
+    if let Some((x, y)) = game_tap {
+        shortcut_consumed = handle_game_touch(state, x, y, now_us / 1000);
+    }
+    if state.keyboard_visible && !state.menu_open && !shortcut_consumed {
         if touched && touch.report_num > 0 {
             touch_key = map_touch(
                 &state.touch_keys,
@@ -1035,16 +1314,17 @@ fn run_frame(state: &mut AppState) {
             );
         }
     }
+    let prev_touch_down = state.prev_touch_down;
     state.prev_touch_down = touched;
-    if let Some((x, y)) = menu_tap {
-        handle_menu_touch(state, x, y);
+    if !ui_overlaid {
+        update_menu_touch(state, touch_pos, prev_touch_down, now_us);
+        process_input(state, buttons, touch_key, now_us);
     }
-    process_input(state, buttons, touch_key, now_us);
     let t_emulate = now_micros();
     state.perf.input += (t_emulate - now_us) as u32;
 
     // --- Emulation --------------------------------------------------------
-    if state.running_game && !state.menu_open {
+    if state.running_game && !state.menu_open && !ui_overlaid {
         diag_mark("emulate");
         if state.frames % 60 == 0 {
             power_tick_disable_auto_suspend();
@@ -1077,13 +1357,32 @@ fn run_frame(state: &mut AppState) {
     state.perf.emulate += (t_audio - t_emulate) as u32;
 
     // --- Audio ------------------------------------------------------------
-    let paused = !state.running_game || state.menu_open;
+    let paused = !state.running_game || state.menu_open || ui_overlaid;
     if state.audio_paused.swap(paused, Ordering::AcqRel) != paused { state.audio_ring.clear(); }
-    if state.running_game && !state.menu_open {
+    let mut audio_playing = false;
+    if state.running_game && !state.menu_open && !ui_overlaid {
         diag_mark("audio");
         if state.emu.audio.mix_samples_i16_stereo(&mut *state.audio_scratch) {
             state.audio_ring.push_stereo(&state.audio_scratch[..]);
+            audio_playing = true;
         }
+    }
+
+    // Silent-idle background checkpoint: when a game is settled with no input
+    // for >= 4s, silent audio, and >= 20s since the last checkpoint, refresh
+    // the AUTO snapshot proactively so sudden power loss or force-kill cannot
+    // lose progress even without opening the menu.
+    if state.running_game
+        && state.emu.is_running()
+        && !state.menu_open
+        && !ui_overlaid
+        && !audio_playing
+        && buttons == 0
+        && !touched
+        && now_us.saturating_sub(state.last_user_input_us) >= 4_000_000
+        && now_us.saturating_sub(state.last_auto_save_us) >= 20_000_000
+    {
+        let _ = save_auto_checkpoint(state);
     }
 
     let t_render = now_micros();
@@ -1091,24 +1390,16 @@ fn run_frame(state: &mut AppState) {
 
     // --- Render + Present -------------------------------------------------
     let _ = t_render;
-    if let Some(mut gpu) = state.gpu.take() {
-        render_and_present_gpu(state, &mut gpu, now_us / 1000);
+    let wait_spent_us = if let Some(mut gpu) = state.gpu.take() {
+        let w = render_and_present_gpu(state, &mut gpu, now_us / 1000);
         state.gpu = Some(gpu);
+        w
     } else {
         diag_mark("render");
         let spans = render_and_plan(state);
         let t_present = now_micros();
         diag_mark("present");
 
-        // Order matters. sceDisplaySetFrameBuf(NEXTFRAME) installs the buffer at
-        // the *next* vblank, so the sequence has to be
-        //     paint -> hand over -> wait for the hand-over -> flip
-        // Waiting before handing over (what this used to do) makes the display
-        // latch the buffer one vblank late, which leaves the painter drawing into
-        // the buffer that is currently being scanned out: the LCD then shimmers
-        // exactly as reported. Painting, presenting and only then flipping keeps
-        // the write target off-screen in both semantics (NEXTFRAME on hardware,
-        // immediate switch on emulators).
         let fb = SceDisplayFrameBuf {
             p_base: state.frame_fb.scanout_spans(spans.as_ref()),
             pitch: SCREEN_WIDTH as u32,
@@ -1124,21 +1415,26 @@ fn run_frame(state: &mut AppState) {
         if display_result >= 0 {
             display_wait_vblank_start();
             let t_vblank = now_micros();
-            state.perf.wait += (t_vblank - t_wait) as u32;
+            let w = t_vblank.saturating_sub(t_wait);
+            state.perf.wait += w as u32;
             // Only recycle the old front buffer after successful presentation.
             std::mem::swap(&mut state.frame_fb, &mut state.fb_front);
             std::mem::swap(&mut state.frame_shown, &mut state.front_shown);
-        } else if state.frames % 60 == 0 {
-            let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
+            w
+        } else {
+            if state.frames % 60 == 0 {
+                let _ = fs::write("ux0:/data/bbkemu/display_error.txt", format!("sceDisplaySetFrameBuf: {display_result:#010x}\n"));
+            }
+            0
         }
-    }
+    };
 
-    // Frame limiter. On hardware `sceDisplayWaitVblankStart` already paces the
-    // loop, so this normally does nothing; it matters on Vita3K and any other
-    // host where vblank returns early, because an unthrottled loop re-renders
-    // the LCD far faster than 60 Hz and reads as flicker.
+    // Software fallback limiter ONLY when vblank returned without blocking
+    // (`wait_spent_us < 1_000`, e.g. Vita3K with vsync off). On real 59.94 Hz
+    // Vita hardware (`16,683 us`), calling `sceKernelDelayThread` after vblank
+    // adds ~300 us kernel wakeup slack and causes periodic missed vblanks.
     let elapsed = now_micros().saturating_sub(now_us);
-    if elapsed < FRAME_US {
+    if wait_spent_us < 1_000 && elapsed + 500 < FRAME_US {
         delay_micros((FRAME_US - elapsed) as u32);
     }
     let frame_total = if power_suspended || power_resumed || clock_jumped {
@@ -1245,6 +1541,9 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
             if state.menu_open && state.running_game {
                 state.menu_open = false;
                 state.file_browser = None;
+                if !state.keyboard_visible {
+                    state.fullscreen_hint_until_ms = (now_us / 1000).saturating_add(4000);
+                }
             } else { open_menu(state); }
             state.input_blocked |= buttons;
         } else if state.menu_open {
@@ -1260,7 +1559,12 @@ fn process_input(state: &mut AppState, buttons: CtrlButtons, touch: Option<BbkKe
             open_save_from_game(state);
             state.input_blocked |= buttons;
         } else if state.running_game {
-            if select_edge { state.keyboard_visible = !state.keyboard_visible; }
+            if select_edge {
+                state.keyboard_visible = !state.keyboard_visible;
+                if !state.keyboard_visible {
+                    state.fullscreen_hint_until_ms = (now_us / 1000).saturating_add(4000);
+                }
+            }
             state.input_blocked &= buttons;
             let key = state.buttons.map_buttons(buttons & !state.input_blocked & !SCE_CTRL_SQUARE)
                 .or(if state.keyboard_visible { touch } else { None });
@@ -1306,7 +1610,7 @@ fn open_save_from_game(state: &mut AppState) {
     state.save_game = Some(state.cfg.last_game.clone());
     refresh_save_slots(state);
     state.menu_page = MenuPage::Save;
-    state.save_index = 0;
+    state.save_index = 1;
     state.save_from_game = true;
 }
 
@@ -1316,12 +1620,16 @@ fn leave_save_page(state: &mut AppState) {
     if state.save_from_game && state.running_game {
         state.menu_open = false;
         state.file_browser = None;
+        if !state.keyboard_visible {
+            state.fullscreen_hint_until_ms = (now_micros() / 1000).saturating_add(4000);
+        }
     }
     state.menu_page = MenuPage::Games;
     state.save_from_game = false;
 }
 
 fn open_menu(state: &mut AppState) {
+    let _ = save_auto_checkpoint(state);
     let _ = flush_sram_if_dirty(state, now_micros());
     release_game_key(state);
     state.save_from_game = false;
@@ -1335,6 +1643,10 @@ fn open_menu(state: &mut AppState) {
     let mut browser = FileBrowser { cwd, entries: Vec::new() };
     refresh_browser(&mut browser);
     state.menu_index = select_in_browser(&browser, &last);
+    state.menu_scroll = None;
+    state.list_scroll_px = 0.0;
+    state.list_vel_px_s = 0.0;
+    state.list_touch = ListTouchMode::Idle;
     state.file_browser = Some(browser);
 }
 
@@ -1381,41 +1693,54 @@ fn browser_row_count(browser: &FileBrowser) -> usize {
 }
 
 fn browser_items(state: &mut AppState, browser: &FileBrowser) -> Vec<MenuEntry> {
-    let mut items = Vec::new();
-    // Path of each row's title, aligned with `items`; directories and the
-    // parent entry have none, so they never get a save badge.
-    let mut titles: Vec<Option<String>> = Vec::new();
-    if browser.cwd != GAMES_DIR {
-        items.push(MenuEntry::new(ui_text::ENTRY_PARENT));
-        titles.push(None);
-    }
-    for e in browser.entries.iter() {
-        // Names are shown verbatim: the embedded 16x16 CJK font covers the
-        // GB2312 range, so "一中传奇.gam" no longer needs a "Game 03" alias.
-        let prefix = if e.is_dir { "[目录] " } else { "" };
-        let label = format!("{prefix}{}", e.name);
-        if e.is_dir {
-            items.push(MenuEntry::new(&label));
-            titles.push(None);
-        } else {
-            // Right-aligned size, like the launcher the layout follows.
-            items.push(MenuEntry::with_value(&label, &ui_text::file_size(e.size)));
-            titles.push(Some(format!("{}/{}", browser.cwd, e.name)));
-        }
-    }
-    if items.is_empty() {
-        items.push(MenuEntry::new(ui_text::NO_GAMES));
-        titles.push(None);
+    let has_parent = browser.cwd != GAMES_DIR;
+    let raw_rows = usize::from(has_parent) + browser.entries.len();
+    if raw_rows == 0 {
+        return vec![MenuEntry::new(ui_text::NO_GAMES)];
     }
 
-    // One stat per badge, so only the rows about to be painted are probed;
-    // scrolling probes the next page instead of all 152 titles at once.
-    let (first, rows) = ui::list_window(items.len(), state.menu_index);
-    for idx in first..first + rows {
-        let Some(Some(title)) = titles.get(idx) else { continue };
-        if state.save_layout(title).any() {
-            items[idx].saved = true;
+    // Only allocate formatted strings and probe saves for the 10 visible rows
+    // on screen; offscreen entries stay zero-allocation placeholders while
+    // preserving total row count and `running` status for header/scrollbar logic.
+    let (first, rows) = ui::list_window_at(raw_rows, state.menu_index, state.menu_scroll);
+    let win_end = first + rows;
+    let mut items = Vec::with_capacity(raw_rows);
+
+    for idx in 0..raw_rows {
+        let on_screen = (first..win_end).contains(&idx);
+        if has_parent && idx == 0 {
+            items.push(if on_screen {
+                MenuEntry::new(ui_text::ENTRY_PARENT)
+            } else {
+                MenuEntry::new("")
+            });
+            continue;
         }
+        let e = &browser.entries[idx - usize::from(has_parent)];
+        if e.is_dir {
+            if on_screen {
+                let label = format!("[目录] {}", e.name);
+                items.push(MenuEntry::new(&label));
+            } else {
+                items.push(MenuEntry::new(""));
+            }
+            continue;
+        }
+        let is_running = state.running_game
+            && state.cfg.last_game.len() == browser.cwd.len() + 1 + e.name.len()
+            && state.cfg.last_game.starts_with(&browser.cwd)
+            && state.cfg.last_game.as_bytes()[browser.cwd.len()] == b'/'
+            && state.cfg.last_game.ends_with(&e.name);
+        if !on_screen {
+            items.push(MenuEntry::new("").with_running(is_running));
+            continue;
+        }
+        let full = format!("{}/{}", browser.cwd, e.name);
+        let saved = state.save_layout(&full).any();
+        let mut item = MenuEntry::with_value(&e.name, &ui_text::file_size(e.size))
+            .with_running(is_running);
+        item.saved = saved;
+        items.push(item);
     }
     items
 }
@@ -1426,6 +1751,10 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
     let offset = usize::from(browser.cwd != GAMES_DIR);
     let idx = state.menu_index;
 
+    let resume_banner = state
+        .running_game
+        .then(|| ui_text::resume_game_label(&game_clean_stem(&state.cfg.last_game)));
+
     if offset == 1 && idx == 0 {
         let parent = Path::new(&browser.cwd)
             .parent()
@@ -1435,12 +1764,15 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
             title: ui_text::ENTRY_PARENT.trim_start_matches('.').trim().to_string(),
             fields: vec![(ui_text::FIELD_PATH.to_string(), parent)],
             primary: ui_text::BTN_OPEN.to_string(),
-            empty: None,
+            resume_banner,
+            ..Default::default()
         };
     }
 
     let Some(entry) = browser.entries.get(idx.saturating_sub(offset)) else {
-        return InfoPanel::empty(ui_text::INFO_EMPTY);
+        let mut empty = InfoPanel::empty(ui_text::INFO_EMPTY);
+        empty.resume_banner = resume_banner;
+        return empty;
     };
 
     if entry.is_dir {
@@ -1448,35 +1780,57 @@ fn info_panel(state: &mut AppState, browser: &FileBrowser) -> InfoPanel {
             title: format!("[{}] {}", ui_text::INFO_DIR, entry.name),
             fields: vec![(ui_text::FIELD_PATH.to_string(), browser.cwd.clone())],
             primary: ui_text::BTN_OPEN.to_string(),
-            empty: None,
+            resume_banner,
+            ..Default::default()
         };
     }
 
     let target = format!("{}/{}", browser.cwd, entry.name);
     let layout = state.save_layout(&target);
     let model_id = state.model().id.to_string();
+    let is_running = state.running_game && target == state.cfg.last_game;
+    let preset = format!(
+        "{} · {}{}",
+        ui_text::scale(state.cfg.scale),
+        state.cfg.theme.label(),
+        ui_text::FILTER_SUFFIX
+    );
     InfoPanel {
         title: entry.name.clone(),
         fields: vec![
-            (ui_text::FIELD_MODEL.to_string(), model_id),
-            (
-                ui_text::FIELD_SIZE.to_string(),
-                ui_text::file_size(entry.size),
-            ),
+            (ui_text::CARD_RAW_FILE.to_string(), entry.name.clone()),
+            (ui_text::CARD_FILE_SIZE.to_string(), ui_text::file_size(entry.size)),
+            (ui_text::CARD_DISPLAY_PRESET.to_string(), preset),
+            (ui_text::CARD_FIRMWARE_DIR.to_string(), format!("firmware/{model_id}")),
             (
                 ui_text::FIELD_SAVE.to_string(),
                 ui_text::save_slots_label(layout.auto, layout.manual, layout.battery),
             ),
-            (ui_text::FIELD_PATH.to_string(), browser.cwd.clone()),
         ],
-        primary: ui_text::BTN_START.to_string(),
+        primary: if is_running {
+            ui_text::BTN_CONTINUE.to_string()
+        } else {
+            ui_text::BTN_START.to_string()
+        },
         empty: None,
+        model_tag: format!("GAM · {}", model_id.to_ascii_uppercase()),
+        running: is_running,
+        subtitle: if is_running {
+            ui_text::NOTE_RUNNING.to_string()
+        } else {
+            ui_text::NOTE_READY.to_string()
+        },
+        slot_occupied: Some([
+            layout.auto,
+            layout.manual[0],
+            layout.manual[1],
+            layout.manual[2],
+        ]),
+        sram_present: layout.battery,
+        resume_banner,
+        can_open_saves: true,
     }
 }
-
-/// Rows a single shoulder press skips; matches the list viewport
-/// (`(CONTENT_BOTTOM - CONTENT_TOP) / ROW_H` in the UI layout, 13 rows).
-const LIST_PAGE: usize = 13;
 
 fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons, now_us: u64) {
     if state.menu_page == MenuPage::Settings {
@@ -1514,31 +1868,26 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons, now_us: u64) {
     let confirm = buttons & SCE_CTRL_CROSS != 0;
     let cancel = buttons & SCE_CTRL_CIRCLE != 0;
 
-    let nav = |idx: &mut usize, delta: i32, count: usize| {
-        let total = count as i32;
-        let next = (*idx as i32 + delta).rem_euclid(total.max(1));
-        *idx = next as usize;
-    };
-
     if up && prev & SCE_CTRL_UP == 0 {
-        nav(&mut state.menu_index, -1, item_count);
+        step_menu_selection(state, -1, item_count);
     }
     if down && prev & SCE_CTRL_DOWN == 0 {
-        nav(&mut state.menu_index, 1, item_count);
+        step_menu_selection(state, 1, item_count);
     }
     // 152 titles are too many to walk one press at a time: holding the pad
     // keeps scrolling after a short delay, at the same pace as in-game keys.
     let held_dir = if up { -1 } else if down { 1 } else { 0 };
     if menu_repeat_step(state, held_dir, now_us) {
         state.perf.repeats = state.perf.repeats.saturating_add(1);
-        nav(&mut state.menu_index, held_dir, item_count);
+        step_menu_selection(state, held_dir, item_count);
     }
-    // Shoulders jump a whole page, like the launcher the layout follows.
+    // Shoulders jump a whole page, matching `ui::list_rows()`.
+    let page_step = ui::list_rows() as i32;
     if buttons & SCE_CTRL_LTRIGGER != 0 && prev & SCE_CTRL_LTRIGGER == 0 {
-        nav(&mut state.menu_index, -(LIST_PAGE as i32), item_count);
+        step_menu_selection(state, -page_step, item_count);
     }
     if buttons & SCE_CTRL_RTRIGGER != 0 && prev & SCE_CTRL_RTRIGGER == 0 {
-        nav(&mut state.menu_index, LIST_PAGE as i32, item_count);
+        step_menu_selection(state, page_step, item_count);
     }
     if confirm && prev & SCE_CTRL_CROSS == 0 {
         menu_activate(state);
@@ -1549,8 +1898,47 @@ fn handle_menu_input(state: &mut AppState, buttons: CtrlButtons, now_us: u64) {
         if state.running_game {
             state.menu_open = false;
             state.file_browser = None;
+            if !state.keyboard_visible {
+                state.fullscreen_hint_until_ms = (now_us / 1000).saturating_add(4000);
+            }
         }
     }
+}
+
+fn step_menu_selection(state: &mut AppState, delta: i32, count: usize) {
+    state.list_vel_px_s = 0.0;
+    let visible = ui::list_rows().max(1);
+    if let Some(first) = state.menu_scroll {
+        let rows = count.min(visible);
+        if rows > 0 && !(first..first + rows).contains(&state.menu_index) {
+            state.menu_index = if delta >= 0 {
+                first.min(count.saturating_sub(1))
+            } else {
+                (first + rows - 1).min(count.saturating_sub(1))
+            };
+            return;
+        }
+    }
+    let total = count as i32;
+    state.menu_index = (state.menu_index as i32 + delta).rem_euclid(total.max(1)) as usize;
+    if let Some(mut first) = state.menu_scroll {
+        let max_first = count.saturating_sub(visible);
+        if state.menu_index < first {
+            first = state.menu_index;
+        } else if state.menu_index >= first + visible {
+            first = state.menu_index + 1 - visible;
+        }
+        first = first.min(max_first);
+        state.menu_scroll = Some(first);
+        state.list_scroll_px = (first as i32 * ui::ROW_HEIGHT) as f32;
+    }
+}
+
+fn reset_list_scroll(state: &mut AppState) {
+    state.menu_scroll = None;
+    state.list_scroll_px = 0.0;
+    state.list_vel_px_s = 0.0;
+    state.list_touch = ListTouchMode::Idle;
 }
 
 fn menu_activate(state: &mut AppState) {
@@ -1571,6 +1959,7 @@ fn menu_activate(state: &mut AppState) {
             refresh_browser(browser);
         }
         state.menu_index = 0;
+        reset_list_scroll(state);
         return;
     }
 
@@ -1585,6 +1974,7 @@ fn menu_activate(state: &mut AppState) {
             refresh_browser(browser);
         }
         state.menu_index = 0;
+        reset_list_scroll(state);
     } else {
         let path = target.clone();
         if let Err(e) = load_game(state, &path) {
@@ -1592,6 +1982,259 @@ fn menu_activate(state: &mut AppState) {
         } else {
             let _ = try_load_state(state);
             state.ui.set_message(ui_text::MSG_LOADED, now_micros() / 1000);
+        }
+    }
+}
+
+fn apply_game_shortcut(state: &mut AppState, sc: ui::KbdShortcut, now_ms: u64) {
+    match sc {
+        ui::KbdShortcut::ToggleKeyboard => {
+            release_game_key(state);
+            state.keyboard_visible = !state.keyboard_visible;
+            if !state.keyboard_visible {
+                state.fullscreen_hint_until_ms = now_ms.saturating_add(4000);
+            }
+        }
+        ui::KbdShortcut::OpenMenu => {
+            open_menu(state);
+        }
+        ui::KbdShortcut::OpenSaves => {
+            open_save_from_game(state);
+        }
+        ui::KbdShortcut::TogglePerfHud => {
+            state.perf_hud_visible = !state.perf_hud_visible;
+            if !state.keyboard_visible {
+                state.fullscreen_hint_until_ms = now_ms.saturating_add(4000);
+            }
+        }
+    }
+}
+
+/// Touch on the in-game viewport (top-right docked keyboard shortcut card or
+/// fullscreen bottom hardware hint bar / wake-on-tap).
+fn handle_game_touch(state: &mut AppState, x: i32, y: i32, now_ms: u64) -> bool {
+    if state.keyboard_visible {
+        if let Some(sc) = ui::Ui::kbd_shortcut_at(x, y) {
+            apply_game_shortcut(state, sc, now_ms);
+            return true;
+        }
+        return false;
+    }
+    if now_ms < state.fullscreen_hint_until_ms {
+        if let Some(sc) = ui::Ui::fullscreen_bar_at(x, y) {
+            apply_game_shortcut(state, sc, now_ms);
+            return true;
+        }
+    }
+    state.fullscreen_hint_until_ms = now_ms.saturating_add(4000);
+    true
+}
+
+fn sync_scroll_px_from_window(state: &mut AppState, total: usize) {
+    let max_first = total.saturating_sub(ui::list_rows().max(1));
+    let max_px = (max_first as i32 * ui::ROW_HEIGHT) as f32;
+    if state.menu_scroll.is_none() {
+        let (first, _) = ui::list_window(total, state.menu_index);
+        state.list_scroll_px = (first as i32 * ui::ROW_HEIGHT) as f32;
+    }
+    state.list_scroll_px = state.list_scroll_px.clamp(0.0, max_px);
+}
+
+fn apply_scrollbar_drag(
+    state: &mut AppState,
+    y: i32,
+    grab_offset_y: i32,
+    total: usize,
+    max_scroll_px: f32,
+) {
+    let Some((track_top, track_h, _thumb_top, thumb_h)) = ui::Ui::list_scrollbar_metrics(total, 0.0)
+    else {
+        return;
+    };
+    let span = (track_h - thumb_h).max(1);
+    let new_thumb_top = (y - grab_offset_y).clamp(track_top, track_top + span);
+    let ratio = (new_thumb_top - track_top) as f32 / span as f32;
+    state.list_scroll_px = (ratio * max_scroll_px).clamp(0.0, max_scroll_px);
+    let max_first = total.saturating_sub(ui::list_rows().max(1));
+    let first = (state.list_scroll_px / ui::ROW_HEIGHT as f32).round() as usize;
+    state.menu_scroll = Some(first.min(max_first));
+}
+
+fn activate_or_select_row_at(state: &mut AppState, x: i32, y: i32) -> bool {
+    let Some(row) = ui::Ui::list_row_at(x, y) else {
+        return false;
+    };
+    let Some(browser) = state.file_browser.as_ref() else {
+        return true;
+    };
+    let total = browser_row_count(browser);
+    let (first, rows) = ui::list_window_at(total, state.menu_index, state.menu_scroll);
+    let target = first + row;
+    if target < first + rows && target < total {
+        if state.menu_index == target {
+            menu_activate(state);
+        } else {
+            state.menu_index = target;
+            state.menu_scroll = Some(first);
+            state.list_scroll_px = (first as i32 * ui::ROW_HEIGHT) as f32;
+        }
+    }
+    true
+}
+
+/// Drive multi-frame touch gestures on the menu:
+/// - Vertical finger drag & kinetic flick momentum on the Home game list;
+/// - Direct thumb/track drag on the Home scrollbar;
+/// - Clean single-tap selection/activation for rows, pills, rail, and subpages.
+fn update_menu_touch(
+    state: &mut AppState,
+    touch_pos: Option<(i32, i32)>,
+    prev_down: bool,
+    now_us: u64,
+) {
+    const DRAG_THRESHOLD_PX: i32 = 9;
+    const FLICK_STOP_VEL: f32 = 20.0;
+    const FLICK_MAX_VEL: f32 = 3600.0;
+
+    if !state.menu_open {
+        state.list_touch = ListTouchMode::Idle;
+        state.list_vel_px_s = 0.0;
+        return;
+    }
+    if state.menu_page != MenuPage::Games {
+        state.list_touch = ListTouchMode::Idle;
+        state.list_vel_px_s = 0.0;
+        if let Some((x, y)) = touch_pos.filter(|_| !prev_down) {
+            handle_menu_touch(state, x, y);
+        }
+        return;
+    }
+
+    let total = state.file_browser.as_ref().map_or(0, browser_row_count);
+    let visible = ui::list_rows().max(1);
+    let max_first = total.saturating_sub(visible);
+    let max_scroll_px = (max_first as i32 * ui::ROW_HEIGHT) as f32;
+
+    match (touch_pos, prev_down) {
+        (Some((x, y)), false) => {
+            if ui::Ui::list_scrollbar_hit(x, y, total) {
+                sync_scroll_px_from_window(state, total);
+                state.list_vel_px_s = 0.0;
+                let cur_ratio = if max_scroll_px > 0.0 {
+                    state.list_scroll_px / max_scroll_px
+                } else {
+                    0.0
+                };
+                if let Some((_track_top, _track_h, thumb_top, thumb_h)) =
+                    ui::Ui::list_scrollbar_metrics(total, cur_ratio)
+                {
+                    let grab_offset_y = if (thumb_top - 14..=thumb_top + thumb_h + 14).contains(&y)
+                    {
+                        y - thumb_top
+                    } else {
+                        thumb_h / 2
+                    };
+                    state.list_touch = ListTouchMode::ScrollbarDrag { grab_offset_y };
+                    apply_scrollbar_drag(state, y, grab_offset_y, total, max_scroll_px);
+                }
+            } else if ui::Ui::list_viewport_hit(x, y) {
+                sync_scroll_px_from_window(state, total);
+                let caught_flick = state.list_vel_px_s.abs() > 120.0;
+                state.list_vel_px_s = 0.0;
+                state.list_touch = ListTouchMode::ListGesture {
+                    start_x: x,
+                    start_y: y,
+                    last_y: y,
+                    last_move_us: now_us,
+                    dragging: caught_flick,
+                };
+            } else {
+                state.list_touch = ListTouchMode::Idle;
+                state.list_vel_px_s = 0.0;
+                handle_menu_touch(state, x, y);
+            }
+        }
+        (Some((_x, y)), true) => match state.list_touch {
+            ListTouchMode::ScrollbarDrag { grab_offset_y } => {
+                apply_scrollbar_drag(state, y, grab_offset_y, total, max_scroll_px);
+            }
+            ListTouchMode::ListGesture {
+                start_x,
+                start_y,
+                mut last_y,
+                mut last_move_us,
+                mut dragging,
+            } => {
+                if !dragging && (y - start_y).abs() >= DRAG_THRESHOLD_PX {
+                    dragging = true;
+                    last_y = y;
+                    last_move_us = now_us;
+                } else if dragging && max_scroll_px > 0.0 {
+                    let dy = last_y - y;
+                    if dy != 0 {
+                        let dt_us = now_us.saturating_sub(last_move_us).clamp(4_000, 100_000);
+                        let inst_v = (dy as f32) * 1_000_000.0 / (dt_us as f32);
+                        state.list_vel_px_s = if state.list_vel_px_s == 0.0 {
+                            inst_v
+                        } else {
+                            state.list_vel_px_s * 0.45 + inst_v * 0.55
+                        };
+                        state.list_scroll_px =
+                            (state.list_scroll_px + dy as f32).clamp(0.0, max_scroll_px);
+                        let first = (state.list_scroll_px / ui::ROW_HEIGHT as f32).round() as usize;
+                        state.menu_scroll = Some(first.min(max_first));
+                        last_y = y;
+                        last_move_us = now_us;
+                    } else if now_us.saturating_sub(last_move_us) > 50_000 {
+                        state.list_vel_px_s *= 0.5;
+                    }
+                }
+                state.list_touch = ListTouchMode::ListGesture {
+                    start_x,
+                    start_y,
+                    last_y,
+                    last_move_us,
+                    dragging,
+                };
+            }
+            ListTouchMode::Idle => {}
+        },
+        (None, true) => match std::mem::take(&mut state.list_touch) {
+            ListTouchMode::ListGesture {
+                start_x,
+                start_y,
+                last_move_us,
+                dragging,
+                ..
+            } => {
+                if !dragging {
+                    activate_or_select_row_at(state, start_x, start_y);
+                } else if now_us.saturating_sub(last_move_us) > 65_000 || max_scroll_px <= 0.0 {
+                    state.list_vel_px_s = 0.0;
+                } else {
+                    state.list_vel_px_s =
+                        state.list_vel_px_s.clamp(-FLICK_MAX_VEL, FLICK_MAX_VEL);
+                }
+            }
+            ListTouchMode::ScrollbarDrag { .. } | ListTouchMode::Idle => {
+                state.list_vel_px_s = 0.0;
+            }
+        },
+        (None, false) => {
+            if state.list_vel_px_s.abs() > FLICK_STOP_VEL && max_scroll_px > 0.0 {
+                let dt_s = (state.frame_dt_us.clamp(1_000, 50_000) as f32) * 1e-6;
+                state.list_scroll_px =
+                    (state.list_scroll_px + state.list_vel_px_s * dt_s).clamp(0.0, max_scroll_px);
+                let first = (state.list_scroll_px / ui::ROW_HEIGHT as f32).round() as usize;
+                state.menu_scroll = Some(first.min(max_first));
+                state.list_vel_px_s *= (-6.0 * dt_s).exp();
+                if state.list_vel_px_s.abs() <= FLICK_STOP_VEL
+                    || state.list_scroll_px <= 0.0
+                    || state.list_scroll_px >= max_scroll_px
+                {
+                    state.list_vel_px_s = 0.0;
+                }
+            }
         }
     }
 }
@@ -1610,13 +2253,14 @@ fn handle_menu_touch(state: &mut AppState, x: i32, y: i32) -> bool {
                 state.settings_index = 0;
             }
             _ => {
-                // Keyboard cell: same as SELECT in a game; inside the menu
-                // it just closes the menu if a game is running.
+                // Bottom return/keyboard cell: resume running game with soft keyboard.
                 if state.running_game {
                     state.keyboard_visible = !state.keyboard_visible;
-                }
-                if state.keyboard_visible && state.running_game {
                     state.menu_open = false;
+                    state.file_browser = None;
+                    if !state.keyboard_visible {
+                        state.fullscreen_hint_until_ms = (now_micros() / 1000).saturating_add(4000);
+                    }
                 }
             }
         }
@@ -1625,68 +2269,99 @@ fn handle_menu_touch(state: &mut AppState, x: i32, y: i32) -> bool {
 
     match state.menu_page {
         MenuPage::Games => {
-            if let Some(pill) = ui::Ui::pill_at(x, y, &state.menu_primary) {
+            if state.running_game
+                && !state.menu_resume_label.is_empty()
+                && ui::Ui::header_resume_at(x, y, &state.menu_resume_label, &state.menu_counter)
+            {
+                state.menu_open = false;
+                state.file_browser = None;
+                if !state.keyboard_visible {
+                    state.fullscreen_hint_until_ms = (now_micros() / 1000).saturating_add(4000);
+                }
+                return true;
+            }
+            if state.menu_can_save {
+                if let Some(slot_idx) = ui::Ui::home_slot_at(x, y) {
+                    open_save_page_at(state, Some(slot_idx));
+                    return true;
+                }
+            }
+            if let Some(pill) = ui::Ui::pill_at(x, y, &state.menu_primary, state.menu_can_save) {
                 match pill {
                     ui::Pill::Primary => menu_activate(state),
                     ui::Pill::Settings => {
                         state.menu_page = MenuPage::Settings;
                         state.settings_index = 0;
                     }
+                    ui::Pill::Save => open_save_page(state),
                 }
                 return true;
             }
-            if let Some(row) = ui::Ui::list_row_at(x, y) {
-                let browser = match state.file_browser.as_ref() {
-                    Some(b) => b,
-                    None => return true,
-                };
-                let (first, rows) = ui::list_window(browser_row_count(browser), state.menu_index);
-                let target = first + row;
-                if target < rows + first && target < browser_row_count(browser) {
-                    state.menu_index = target;
-                }
+            if activate_or_select_row_at(state, x, y) {
                 return true;
             }
             false
         }
         MenuPage::Settings => {
+            if ui::Ui::settings_back_at(x, y) {
+                state.menu_page = MenuPage::Games;
+                return true;
+            }
+            if let Some(btn) = ui::Ui::settings_session_at(x, y, state.running_game) {
+                match btn {
+                    ui::SessionBtn::Restart => {
+                        let _ = restart_game(state);
+                    }
+                    ui::SessionBtn::Quit => quit_game(state),
+                }
+                return true;
+            }
             let rows = settings_rows(&state.cfg, state.running_game);
             if rows.is_empty() {
                 return false;
             }
-            // A chip tap on the bottom strip sets that option directly.
-            if let Some(sel) = rows.get(state.settings_index.min(rows.len() - 1)) {
-                if let Some(target) = ui::Ui::optstrip_chip_at(x, y, &sel.label, sel) {
-                    if let Some(cur) = sel.current {
-                        apply_setting_delta(state, state.settings_index.min(rows.len() - 1), target as i32 - cur as i32);
+            let sel_idx = state.settings_index.min(rows.len() - 1);
+            if let Some(sel) = rows.get(sel_idx) {
+                if let Some(hit) = ui::Ui::optstrip_hit_at(x, y, sel) {
+                    match hit {
+                        ui::OptStripHit::Chip(target) => {
+                            if let Some(cur) = sel.current {
+                                apply_setting_delta(state, sel_idx, target as i32 - cur as i32);
+                            }
+                        }
+                        ui::OptStripHit::Prev => apply_setting_delta(state, sel_idx, -1),
+                        ui::OptStripHit::Next => apply_setting_delta(state, sel_idx, 1),
                     }
                     return true;
                 }
             }
-            if let Some(idx) = ui::Ui::grid_field_at(x, y, rows.len()) {
+            if let Some(idx) = ui::Ui::grid_field_at(x, y, SETTING_LABELS.len()) {
                 state.settings_index = idx;
                 return true;
             }
             false
         }
         MenuPage::Save => {
-            let rows = save_rows(
-                state.running_game && state.save_game.is_some(),
-                state.save_slots,
-            );
-            if let Some(idx) = ui::Ui::list_row_at(x, y) {
-                let (first, _rows) = ui::list_window(rows.len(), state.save_index);
-                let target = first + idx;
-                if target < rows.len() {
-                    state.save_index = target;
+            let target = state.save_game.clone().unwrap_or_default();
+            let can_save = state.running_game && state.cfg.last_game == target;
+            let running_other = state.running_game && !can_save;
+            let cards = save_cards(can_save, running_other, state.save_auto_size, state.save_slots);
+            let sel = state.save_index.min(cards.len().saturating_sub(1));
+            let cur_card = cards.get(sel);
+            let can_write = can_save && cur_card.is_some_and(|c| c.writable);
+            let write_occ = cur_card.is_some_and(|c| c.occupied);
+            let can_load = cur_card.is_some_and(|c| c.occupied);
+            if let Some(pill) = ui::Ui::save_pill_at(x, y, can_write, write_occ, can_load) {
+                match pill {
+                    ui::SavePill::Back => leave_save_page(state),
+                    ui::SavePill::Write => execute_save_write(state, sel),
+                    ui::SavePill::Load => execute_save_load(state, sel),
                 }
                 return true;
             }
-            if let Some(row) = rows.get(state.save_index.min(rows.len().saturating_sub(1))) {
-                if ui::Ui::row_action_at(x, y, &row.cta) {
-                    apply_save_row(state, state.save_index.min(rows.len().saturating_sub(1)));
-                    return true;
-                }
+            if let Some(idx) = ui::Ui::save_card_at(x, y, cards.len()) {
+                state.save_index = idx;
+                return true;
             }
             false
         }
@@ -1705,6 +2380,20 @@ fn truncate_chars(s: &str, max: usize) -> String {
 // Rendering
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn fullscreen_bar_visible(state: &AppState, now_ms: u64) -> bool {
+    !state.keyboard_visible && now_ms < state.fullscreen_hint_until_ms
+}
+
+#[inline]
+fn sync_keyboard_hud(state: &mut AppState) {
+    state.ui.fps_hint = if state.fps <= 0.0 || state.fps >= 57.5 {
+        60
+    } else {
+        (state.fps.round() as u32).clamp(1, 60)
+    };
+}
+
 /// Stable cache key for the docked BBK 4988 keyboard background texture.
 fn keyboard_cache_key(state: &AppState, landscape: bool, scale: usize) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1717,15 +2406,100 @@ fn keyboard_cache_key(state: &AppState, landscape: bool, scale: usize) -> u64 {
     mix(&mut h, sk.keyboard_bg as u64);
     mix(&mut h, sk.keyboard_key as u64);
     mix(&mut h, sk.keyboard_key_pressed as u64);
-    mix(&mut h, sk.panel_head as u64);
-    mix(&mut h, sk.line as u64);
+    mix(&mut h, sk.kbd_fn as u64);
+    mix(&mut h, sk.kbd_sys as u64);
+    mix(&mut h, sk.kbd_key_line as u64);
+    mix(&mut h, sk.kbd_act_bg as u64);
+    mix(&mut h, sk.kbd_dir_bg as u64);
     mix(&mut h, sk.primary as u64);
     mix(&mut h, sk.menu_sel as u64);
-    mix(&mut h, sk.track as u64);
     mix(&mut h, sk.accent as u64);
     mix(&mut h, landscape as u64);
     mix(&mut h, scale as u64);
+    mix(&mut h, state.ui.fps_hint as u64);
+    for b in state.ui.active_game_title.bytes() {
+        mix(&mut h, b as u64);
+    }
     mix(&mut h, state.held_key.map_or(0xFF, |k| k as u64));
+    h
+}
+
+/// Content hash covering every state field that can alter `compose_menu`,
+/// `draw_message`, or the diagnostics HUD while `state.menu_open` is true.
+fn menu_scene_key(state: &AppState, now_ms: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_str = |h: &mut u64, s: &str| {
+        mix(h, s.len() as u64);
+        for b in s.bytes() {
+            mix(h, b as u64);
+        }
+    };
+    mix(&mut h, state.menu_page as u64);
+    mix(&mut h, state.cfg.theme as u64);
+    mix(&mut h, state.cfg.skin as u64);
+    mix(&mut h, state.cfg.ghosting as u64);
+    mix(&mut h, state.cfg.cpu_rate.to_bits() as u64);
+    mix(&mut h, state.cfg.timer_rate.to_bits() as u64);
+    mix(&mut h, state.cfg.key_repeat_ms);
+    mix(&mut h, state.cfg.cheats as u64);
+    mix(&mut h, state.cfg.model as u64);
+    mix(&mut h, state.cfg.render as u64);
+    mix(&mut h, state.cfg.landscape as u64);
+    mix(&mut h, state.cfg.keyboard_on_boot as u64);
+    mix(&mut h, state.cfg.diagnostics as u64);
+    mix(&mut h, state.cfg.scale as u64);
+    mix_str(&mut h, &state.cfg.last_game);
+
+    mix(&mut h, state.running_game as u64);
+    mix(&mut h, state.emu.is_running() as u64);
+    mix(&mut h, state.emu.frame_count());
+    mix(&mut h, state.probe.epoch);
+
+    mix(&mut h, state.menu_index as u64);
+    mix(&mut h, state.menu_scroll.unwrap_or(usize::MAX) as u64);
+    mix(&mut h, state.list_scroll_px.to_bits() as u64);
+    mix(
+        &mut h,
+        matches!(state.list_touch, ListTouchMode::ScrollbarDrag { .. }) as u64,
+    );
+    mix(&mut h, state.settings_index as u64);
+    mix(&mut h, state.save_index as u64);
+
+    if let Some(ref sg) = state.save_game {
+        mix_str(&mut h, sg);
+    } else {
+        mix(&mut h, u64::MAX);
+    }
+    mix(&mut h, state.save_auto_size.unwrap_or(u64::MAX));
+    mix(&mut h, state.save_sram_present as u64);
+    for s in state.save_slots {
+        mix(&mut h, s.unwrap_or(u64::MAX));
+    }
+
+    if let Some(ref b) = state.file_browser {
+        mix_str(&mut h, &b.cwd);
+        mix(&mut h, b.entries.len() as u64);
+        let offset = usize::from(b.cwd != GAMES_DIR);
+        if let Some(e) = b.entries.get(state.menu_index.saturating_sub(offset)) {
+            mix_str(&mut h, &e.name);
+            mix(&mut h, e.size);
+        }
+    }
+
+    mix(&mut h, state.perf_hud_visible as u64);
+    if state.perf_hud_visible {
+        mix(&mut h, state.hud_cache.gen);
+    }
+    if let Some(((tx, _, tw, _), tkey)) = state.ui.message_rect_and_key(now_ms) {
+        mix(&mut h, tkey);
+        mix(&mut h, ((tx as u64) << 16) ^ (tw as u64));
+    } else {
+        mix(&mut h, 0);
+    }
     h
 }
 
@@ -1734,27 +2508,34 @@ fn keyboard_cache_key(state: &AppState, landscape: bool, scale: usize) -> u64 {
 /// Steady-state gameplay (both full-screen and with the non-overlapping docked
 /// BBK 4988 keyboard open) uploads only the raw 159x96 RGB565 LCD (~30.5 KiB,
 /// or 0 bytes when unchanged) and lets SGX543MP4 draw the backdrop/bezel (or
-/// cached keyboard housing), scaled LCD quad, and cached HUD/banner overlays.
-/// Menus and toasts reuse the software compositor so every UI widget stays
-/// pixel-identical without duplicating UI rasterization.
-fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u64) {
+/// cached keyboard housing), scaled LCD quad, and cached HUD/banner/toast
+/// overlays. Idle menu frames reuse the cached `ui_tex` with zero CPU redraw.
+fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u64) -> u64 {
     diag_mark("render");
-    if state.menu_open || state.ui.message_visible(now_ms) {
-        let _ = render_and_plan_at(state, now_ms);
-        // Invalidate Dots staging cache because software UI painted `frame_fb`.
-        state.frame_shown.layout = None;
-        state.frame_shown.lcd.clear();
+    if state.menu_open {
+        if state.perf_hud_visible {
+            ensure_hud_cache(state);
+        }
+        let ui_key = menu_scene_key(state, now_ms);
+        let mut uploaded = 0usize;
+        if gpu.ui_needs_upload(ui_key) {
+            let _ = render_and_plan_at(state, now_ms);
+            // Invalidate Dots staging cache because software UI painted `frame_fb`.
+            state.frame_shown.layout = None;
+            state.frame_shown.lcd.clear();
+            uploaded = gpu.upload_ui_cached(&state.frame_fb, ui_key);
+        }
         let t_present = now_micros();
         diag_mark("present");
-        let uploaded = gpu.upload_ui_full(&state.frame_fb);
         gpu.draw_ui_scene();
         let t_wait = now_micros();
         state.perf.written_px += uploaded as u64;
         state.perf.present += (t_wait - t_present) as u32;
         gpu.swap_buffers();
         let t_vblank = now_micros();
-        state.perf.wait += (t_vblank - t_wait) as u32;
-        return;
+        let wait_us = t_vblank.saturating_sub(t_wait);
+        state.perf.wait += wait_us as u32;
+        return wait_us;
     }
 
     let hud_on = state.perf_hud_visible;
@@ -1771,13 +2552,18 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
 
     let landscape = state.cfg.landscape;
     let keyboard = state.keyboard_visible;
+    if keyboard {
+        sync_keyboard_hud(state);
+    }
     let (lw, lh) = lcd_dims(landscape);
     let scale = effective_scale(landscape, state.cfg.scale as u8, keyboard);
     let (ox_i, oy_i, _, _) = lcd_rect_for(landscape, state.cfg.scale as u8, keyboard);
     let ox = ox_i as usize;
     let oy = oy_i as usize;
-    let seams = matches!(state.cfg.render, ScreenFilter::Dots) && scale >= 3;
-    let show_banner = now_ms < 6000;
+    let edge = blit_edge_for(state.cfg.render, scale);
+    let seams = edge != BlitEdge::Plain;
+    let sym_soft = edge == BlitEdge::Soft && scale >= 3;
+    let show_banner = fullscreen_bar_visible(state, now_ms);
 
     let mut use_dots = false;
     let mut uploaded_px = 0usize;
@@ -1795,6 +2581,9 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
                     if y > 0 {
                         dirty_lcd[y - 1] = true;
                     }
+                    if sym_soft && y + 1 < lh {
+                        dirty_lcd[y + 1] = true;
+                    }
                     any_dirty = true;
                 }
             }
@@ -1807,7 +2596,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
                     ox,
                     oy,
                     scale,
-                    true,
+                    edge,
                     Some(&dirty_lcd[..lh]),
                     &mut state.blit,
                 );
@@ -1827,7 +2616,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
                 ox,
                 oy,
                 scale,
-                true,
+                edge,
                 None,
                 &mut state.blit,
             );
@@ -1839,12 +2628,26 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
     let t_chr = now_micros();
     state.perf.blit += (t_chr - t_blt) as u32;
 
-    if show_banner && !gpu.banner_uploaded() {
-        let msg = ui_text::banner(BUILD_TAG);
-        let w = (ui_helpers::text_width(&msg, 2) + 20).max(0) as usize;
-        ui_helpers::fill_rect(&mut state.fb_front, 8, 8, w as i32, 34, 0xFF000000);
-        ui_helpers::draw_text(&mut state.fb_front, 18, 16, &msg, 0xFFFFC857, 2);
-        uploaded_px += gpu.upload_banner_rect(&state.fb_front, 8, 8, w, 34);
+    let banner_key = (state.ui.skin.bar_bg as u64) << 32 | (state.ui.skin.text_dim as u64);
+    if show_banner && gpu.banner_needs_upload(banner_key) {
+        let (bx, by, bw, bh) = ui::Ui::fullscreen_bar_rect();
+        ui_helpers::fill_rect(
+            &mut state.fb_front,
+            bx,
+            by,
+            bw,
+            bh,
+            state.ui.skin.panel_backdrop,
+        );
+        state.ui.draw_fullscreen_bar(&mut state.fb_front);
+        uploaded_px += gpu.upload_banner_rect(
+            &state.fb_front,
+            bx.max(0) as usize,
+            by.max(0) as usize,
+            bw.max(0) as usize,
+            bh.max(0) as usize,
+            banner_key,
+        );
     }
     if hud_on {
         let (hx0, hy0, hx1, hy1) = state.hud_cache.rect;
@@ -1863,6 +2666,28 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
                 rect.2,
                 rect.3,
                 state.hud_cache.gen,
+            );
+        }
+    }
+    let toast_info = state.ui.message_rect_and_key(now_ms);
+    let show_toast = toast_info.is_some();
+    if let Some(((tx, ty, tw, th), toast_key)) = toast_info {
+        let rect = (
+            tx.max(0) as usize,
+            ty.max(0) as usize,
+            tw.max(0) as usize,
+            th.max(0) as usize,
+        );
+        if gpu.toast_needs_upload(toast_key, rect) {
+            ui_helpers::fill_rect(&mut state.fb_front, tx, ty, tw, th, 0x0000_0000);
+            state.ui.draw_message(&mut state.fb_front, now_ms);
+            uploaded_px += gpu.upload_toast_rect(
+                &state.fb_front,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                toast_key,
             );
         }
     }
@@ -1889,6 +2714,10 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
         uploaded_px += gpu.upload_keyboard_scene(&state.fb_front, kbd_key);
     }
     if seams {
+        let mode = match edge {
+            BlitEdge::Soft => 1,
+            _ => 0,
+        };
         if let Some(px) = gpu.upload_dots_dirty(
             &state.frame_fb,
             ox,
@@ -1899,6 +2728,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
             lw,
             lh,
             scale,
+            mode,
         ) {
             uploaded_px += px;
             use_dots = true;
@@ -1910,7 +2740,7 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
 
     gpu.draw_game_scene(
         state.ui.skin.panel_backdrop,
-        state.ui.skin.line,
+        state.ui.skin.line_hi,
         ox_i,
         oy_i,
         lw,
@@ -1920,13 +2750,16 @@ fn render_and_present_gpu(state: &mut AppState, gpu: &mut GpuDisplay, now_ms: u6
         keyboard,
         show_banner,
         hud_on,
+        show_toast,
     );
     let t_wait = now_micros();
     state.perf.written_px += uploaded_px as u64;
     state.perf.present += (t_wait - t_present) as u32;
     gpu.swap_buffers();
     let t_vblank = now_micros();
-    state.perf.wait += (t_vblank - t_wait) as u32;
+    let wait_us = t_vblank.saturating_sub(t_wait);
+    state.perf.wait += wait_us as u32;
+    wait_us
 }
 
 /// Render the current frame into `state.frame_fb` and return the dirty CDRAM
@@ -1978,8 +2811,11 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
     let t1 = now_micros();
     state.perf.decode += (t1 - t0) as u32;
 
+    if state.keyboard_visible {
+        sync_keyboard_hud(state);
+    }
     let layout = frame_layout(state);
-    let transient = now_ms < 6000 || state.ui.message_visible(now_ms);
+    let transient = fullscreen_bar_visible(state, now_ms) || state.ui.message_visible(now_ms);
     let prev_hud = state.frame_shown.hud;
     let hud_compatible = match (hud_on, prev_hud) {
         (false, None) | (true, None) => true,
@@ -2001,7 +2837,9 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
         let scale = effective_scale(now.landscape, now.scale as u8, now.keyboard);
         let ox = ox_i as usize;
         let oy = oy_i as usize;
-        let seams = matches!(now.render, ScreenFilter::Dots) && scale >= 3;
+        let edge = blit_edge_for(now.render, scale);
+        let seams = edge != BlitEdge::Plain;
+        let sym_soft = edge == BlitEdge::Soft && scale >= 3;
 
         let t_blt = now_micros();
         let mut dirty_lcd = [false; 160];
@@ -2012,6 +2850,9 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
                 dirty_lcd[y] = true;
                 if seams && y > 0 {
                     dirty_lcd[y - 1] = true;
+                }
+                if sym_soft && y + 1 < lh {
+                    dirty_lcd[y + 1] = true;
                 }
                 any_dirty = true;
             }
@@ -2027,7 +2868,7 @@ fn render_and_plan_at(state: &mut AppState, now_ms: u64) -> Option<RowSpans> {
                 ox,
                 oy,
                 scale,
-                seams,
+                edge,
                 Some(&dirty_lcd[..lh]),
                 &mut state.blit,
             );
@@ -2117,18 +2958,14 @@ fn render(state: &mut AppState) {
 }
 
 fn draw_transient_overlays(state: &mut AppState, now_ms: u64) {
+    let show_bar = !state.menu_open && fullscreen_bar_visible(state, now_ms);
     let fb = &mut state.frame_fb;
-    // Boot banner: proves which build is running and gives the user a hint
-    // about the controls (the emulator has no on-screen chrome otherwise).
-    if now_ms < 6000 {
-        let msg = ui_text::banner(BUILD_TAG);
-        let w = ui_helpers::text_width(&msg, 2) + 20;
-        ui_helpers::fill_rect(fb, 8, 8, w, 34, 0xFF000000);
-        ui_helpers::draw_text(fb, 18, 16, &msg, 0xFFFFC857, 2);
-        state.overlay_rows.push((4, 46));
+    if show_bar {
+        let (_, by, _, bh) = state.ui.draw_fullscreen_bar(fb);
+        state.overlay_rows.push((by - 2, by + bh + 2));
     }
     if state.ui.message_visible(now_ms) {
-        state.overlay_rows.push((52, 100));
+        state.overlay_rows.push((10, 52));
     }
     state.ui.draw_message(fb, now_ms);
 }
@@ -2234,11 +3071,7 @@ fn compose_menu(state: &mut AppState) {
     // with the mutable borrow of `frame_fb` used for drawing.
     let fps = state.fps;
     let games = matches!(state.menu_page, MenuPage::Games).then(|| {
-        let title = if state.running_game {
-            ui_text::APP_NAME_PAUSED
-        } else {
-            ui_text::APP_NAME
-        };
+        let title = ui_text::HOME_TITLE;
         // The browser is moved out for the duration of the call so the
         // details panel can reach the probe cache through `&mut AppState`.
         let browser = state.file_browser.take();
@@ -2247,23 +3080,60 @@ fn compose_menu(state: &mut AppState) {
             None => (Vec::new(), InfoPanel::empty(ui_text::INFO_EMPTY)),
         };
         state.file_browser = browser;
+        let clamped_idx = state.menu_index.min(items.len().saturating_sub(1));
         state.menu_primary = info.primary.clone();
-        (title.to_string(), items, info, state.menu_index)
+        state.menu_can_save = info.can_open_saves;
+        state.menu_resume_label = info.resume_banner.clone().unwrap_or_default();
+        state.menu_counter = if items.is_empty() {
+            "00 / 00".to_string()
+        } else {
+            format!("{:02} / {:02}", (clamped_idx + 1).min(items.len()), items.len())
+        };
+        (title.to_string(), items, info, clamped_idx)
     });
     let settings = matches!(state.menu_page, MenuPage::Settings).then(|| {
         state.menu_primary.clear();
+        state.menu_can_save = false;
         let rows = settings_rows(&state.cfg, state.running_game);
         let selected = state.settings_index.min(rows.len().saturating_sub(1));
         (rows, selected)
     });
     let saves = matches!(state.menu_page, MenuPage::Save).then(|| {
         state.menu_primary.clear();
+        state.menu_can_save = false;
         let target = state.save_game.clone().unwrap_or_default();
         let can_save = state.running_game && state.cfg.last_game == target;
-        let rows = save_rows(can_save, state.save_slots);
-        let selected = state.save_index.min(rows.len().saturating_sub(1));
+        let running_other = state.running_game && !can_save;
+        let cards = save_cards(can_save, running_other, state.save_auto_size, state.save_slots);
+        let selected = state.save_index.min(cards.len().saturating_sub(1));
         let title = save_page_title(&target);
-        (rows, selected, title)
+        let model_id = save_page_model(state, &target).to_ascii_uppercase();
+        let subtag = format!("{model_id} · {}", ui_text::SAVE_SUBTAG_SUFFIX);
+        let preview = state
+            .save_slot_previews
+            .get(selected)
+            .and_then(|p| p.clone())
+            .or_else(|| {
+                can_save.then(|| {
+                    let mut buf = vec![0u16; 159 * 96];
+                    state.emu.set_lcd_orientation(core_orientation(true));
+                    state.emu.render_lcd_with_orientation(&mut buf, 0);
+                    if !state.cfg.landscape {
+                        state.emu.set_lcd_orientation(core_orientation(false));
+                    }
+                    buf
+                })
+            });
+        (
+            cards,
+            selected,
+            title,
+            subtag,
+            can_save,
+            state.save_sram_present,
+            preview,
+            state.running_game,
+        )
     });
 
     let fb: &mut [u32] = &mut state.frame_fb;
@@ -2277,22 +3147,40 @@ fn compose_menu(state: &mut AppState) {
     );
 
     if let Some((title, items, info, index)) = games {
-        let index = index.min(items.len().saturating_sub(1));
         let hint = ui_text::menu_hint(fps);
-        state.ui.draw_home(fb, &title, &items, index, &info, &hint);
-    } else if let Some((rows, selected)) = settings {
-        state
-            .ui
-            .draw_settings(fb, ui_text::SETTINGS_TITLE, &rows, selected, ui_text::settings_hint());
-    } else if let Some((rows, selected, title)) = saves {
-        state.ui.draw_page(
+        let max_first = items.len().saturating_sub(ui::list_rows().max(1));
+        let max_px = (max_first as i32 * ui::ROW_HEIGHT) as f32;
+        let scroll_ratio = state
+            .menu_scroll
+            .map(|_| if max_px > 0.0 { state.list_scroll_px / max_px } else { 0.0 });
+        let sb_drag = matches!(state.list_touch, ListTouchMode::ScrollbarDrag { .. });
+        state.ui.draw_home_scrolled(
             fb,
             &title,
-            ui_text::SAVE_LIST_TITLE,
-            ui_text::SAVE_DETAIL_TITLE,
-            &rows,
+            &items,
+            index,
+            state.menu_scroll,
+            scroll_ratio,
+            sb_drag,
+            &info,
+            &hint,
+        );
+    } else if let Some((rows, selected)) = settings {
+        let settings_title = format!("{} · {}", ui_text::SETTINGS_TITLE, BUILD_TAG);
+        state
+            .ui
+            .draw_settings(fb, &settings_title, &rows, selected, ui_text::settings_hint());
+    } else if let Some((cards, selected, title, subtag, can_save, sram, preview, running)) = saves {
+        state.ui.draw_saves(
+            fb,
+            &title,
+            &subtag,
+            &cards,
             selected,
-            ui_text::SAVE_HINT,
+            can_save,
+            sram,
+            preview.as_deref(),
+            running,
         );
     }
 }
@@ -2373,6 +3261,14 @@ fn diag_mark(stage: &'static str) {
 // Audio pump thread
 // ---------------------------------------------------------------------------
 
+fn sleep_interruptible(mut rem_us: u32, stop: &AtomicBool) {
+    while rem_us > 0 && !stop.load(Ordering::Acquire) {
+        let step = rem_us.min(10_000);
+        delay_micros(step);
+        rem_us -= step;
+    }
+}
+
 fn spawn_audio_pump(
     initial_port: SceUID,
     ring: Arc<Pcm16Ring>,
@@ -2390,13 +3286,13 @@ fn spawn_audio_pump(
             let mut retry_delay_us = 50_000u32;
             while !stop.load(Ordering::Acquire) {
                 if paused.load(Ordering::Acquire) {
-                    delay_micros(16_000);
+                    sleep_interruptible(16_000, &stop);
                     continue;
                 }
                 if port < 0 {
                     port = audio_out_open_bgm(AUDIO_BLOCK_FRAMES, AUDIO_SAMPLE_RATE);
                     if port < 0 {
-                        delay_micros(retry_delay_us);
+                        sleep_interruptible(retry_delay_us, &stop);
                         retry_delay_us = (retry_delay_us.saturating_mul(2)).min(250_000);
                         continue;
                     }
@@ -2409,7 +3305,7 @@ fn spawn_audio_pump(
                 if unsafe { audio_out_output(port, pcm.as_ptr().cast()) } < 0 {
                     audio_out_release_port(port);
                     port = -1;
-                    delay_micros(retry_delay_us);
+                    sleep_interruptible(retry_delay_us, &stop);
                     retry_delay_us = (retry_delay_us.saturating_mul(2)).min(250_000);
                 } else {
                     retry_delay_us = 50_000;
@@ -2555,6 +3451,10 @@ fn lcd_rect_for(landscape: bool, scale_cfg: u8, keyboard_visible: bool) -> (i32,
     let ox = (crate::vita::SCREEN_WIDTH as i32 - dw).max(0) / 2;
     let oy = if keyboard_visible {
         (input_map::DOCKED_VIEWPORT_H - dh).max(0) / 2
+    } else if dh > 440 {
+        // Leave 8px gap between the 4px outer bezel (y = 8..496 at 5x) and
+        // `ui::FULLSCREEN_BAR_Y` (504..536) so the bottom bar never overlaps.
+        12
     } else {
         (crate::vita::SCREEN_HEIGHT as i32 - dh).max(0) / 2
     };
@@ -2562,6 +3462,7 @@ fn lcd_rect_for(landscape: bool, scale_cfg: u8, keyboard_visible: bool) -> (i32,
 }
 
 /// Full-screen centred panel rect (keyboard hidden).
+#[cfg_attr(not(test), allow(dead_code))]
 fn lcd_rect(landscape: bool, scale_cfg: u8) -> (i32, i32, i32, i32) {
     lcd_rect_for(landscape, scale_cfg, false)
 }
@@ -2732,6 +3633,32 @@ mod layout_tests {
         assert!(b < a, "dot seam {b} is not darker than the plain cell {a}");
     }
 
+    #[test]
+    fn soft_keeps_flat_fields_clean_and_antialiases_edges() {
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Soft, ui::DECK.panel_backdrop);
+        let (ox, oy, dw, dh) = super::lcd_rect(true, 5);
+        let bg_want = rgb565_to_argb(0x7C6D);
+        for y in oy as usize..(oy + dh) as usize {
+            for x in ox as usize..(ox + dw) as usize {
+                assert_eq!(fb[y * SCREEN_WIDTH + x], bg_want, "soft filter must keep flat bg clean");
+            }
+        }
+
+        // Light one dot and verify crisp 4x4 interior + blended 5th-pixel boundary.
+        lcd[30 * 159 + 30] = 0x0881;
+        blit_lcd(&mut fb, &lcd, true, 5, ScreenFilter::Soft, ui::DECK.panel_backdrop);
+        let cx = ox as usize + 30 * 5;
+        let cy = oy as usize + 30 * 5;
+        let fg_want = rgb565_to_argb(0x0881);
+        assert_eq!(fb[(cy + 2) * SCREEN_WIDTH + cx + 2], fg_want, "interior stays crisp ink");
+        let edge_g = rgb(fb[(cy + 2) * SCREEN_WIDTH + cx + 4]).1;
+        let ink_g = rgb(fg_want).1;
+        let bg_g = rgb(bg_want).1;
+        assert!(edge_g > ink_g + 20 && edge_g < bg_g - 20, "boundary {edge_g} must smoothly blend {ink_g}..{bg_g}");
+    }
+
     /// Host-side timing of the upscale. The Vita runs a 444 MHz Cortex-A9, so
     /// treat these numbers as a lower bound: what matters is whether the
     /// slowest mode still fits a 16.6 ms frame.
@@ -2772,7 +3699,7 @@ mod layout_tests {
             }
         }
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
+        for filter in [ScreenFilter::Soft, ScreenFilter::Sharp, ScreenFilter::Dots] {
             let mut best = f64::MAX;
             for _ in 0..5 {
                 blit_lcd(&mut fb, &lcd, true, 5, filter, ui::DECK.panel_backdrop);
@@ -2847,11 +3774,12 @@ pub fn blit_lcd(
 /// does not allocate 9 KiB on every frame (and so the compiler can keep the
 /// scratch rows in registers/L1 instead of re-zeroing them).
 pub struct BlitScratch {
-    /// Converted source row, one entry per LCD column, plus the row beneath it.
+    /// Converted source row, plus the rows above and beneath it.
+    above: [u32; 160],
     src: [u32; 160],
     below: [u32; 160],
-    /// One source cell row expanded to `scale` pixels per cell (fill sweep),
-    /// and the same row painted with the darkened segment seams.
+    /// Expanded horizontal row plus top/bottom blended sub-pixel rows.
+    top_row: [u32; 960],
     row: [u32; 960],
     seam_row: [u32; 960],
 }
@@ -2859,8 +3787,10 @@ pub struct BlitScratch {
 impl Default for BlitScratch {
     fn default() -> Self {
         Self {
+            above: [0; 160],
             src: [0; 160],
             below: [0; 160],
+            top_row: [0; 960],
             row: [0; 960],
             seam_row: [0; 960],
         }
@@ -2877,6 +3807,23 @@ pub fn blit_lcd_into(
     scratch: &mut BlitScratch,
 ) {
     blit_lcd_into_for(fb, lcd, landscape, scale_cfg, false, filter, backdrop, scratch);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlitEdge {
+    Plain,
+    Soft,
+    Dots,
+}
+
+#[inline]
+fn blit_edge_for(filter: ScreenFilter, scale: usize) -> BlitEdge {
+    match filter {
+        ScreenFilter::Sharp => BlitEdge::Plain,
+        ScreenFilter::Soft if scale >= 2 => BlitEdge::Soft,
+        ScreenFilter::Dots if scale >= 3 => BlitEdge::Dots,
+        _ => BlitEdge::Plain,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2897,11 +3844,18 @@ fn blit_lcd_into_for(
     let oy = oy as usize;
 
     fill_backdrop(fb, ox, oy, lw * scale, lh * scale, backdrop);
-
-    match filter {
-        ScreenFilter::Sharp => blit_blocks_dirty(fb, lcd, lw, lh, ox, oy, scale, false, None, scratch),
-        ScreenFilter::Dots => blit_blocks_dirty(fb, lcd, lw, lh, ox, oy, scale, scale >= 3, None, scratch),
-    }
+    blit_blocks_dirty(
+        fb,
+        lcd,
+        lw,
+        lh,
+        ox,
+        oy,
+        scale,
+        blit_edge_for(filter, scale),
+        None,
+        scratch,
+    );
 }
 
 /// Clear only the housing around the panel.
@@ -2941,7 +3895,7 @@ fn blit_blocks_dirty(
     ox: usize,
     oy: usize,
     scale: usize,
-    seams: bool,
+    edge: BlitEdge,
     dirty: Option<&[bool]>,
     scratch: &mut BlitScratch,
 ) {
@@ -2955,7 +3909,7 @@ fn blit_blocks_dirty(
             }
         }
         let src_row = &lcd[y * lw..y * lw + lw];
-        if !seams {
+        if edge == BlitEdge::Plain {
             let row = &mut scratch.row[..row_len];
             match scale {
                 3 => {
@@ -3018,16 +3972,96 @@ fn blit_blocks_dirty(
             scratch.below[..lw].copy_from_slice(&scratch.src[..lw]);
         }
 
-        // Expand the cell row: solid blocks, seams on the segment edge.
-        for x in 0..lw {
-            let body = scratch.src[x];
-            let base = x * scale;
-            let end = base + scale;
-            scratch.row[base..end].fill(body);
-            let right = if x + 1 < lw { scratch.src[x + 1] } else { body };
-            let cell_seam = half_rgb(avg3(body, right, scratch.below[x]));
-            scratch.row[end - 1] = cell_seam;
-            scratch.seam_row[base..end].fill(cell_seam);
+        // Expand the cell row according to `edge`:
+        // - `Soft` (`scale >= 3`): symmetric centered sub-pixel anti-aliasing
+        //   (`25% prev, 100% core..., 25% next` horizontally & vertically),
+        //   producing a smooth 2-px `0% -> 25% -> 75% -> 100%` bevel across
+        //   every horizontal, vertical, and diagonal stroke with zero phase shift.
+        // - `Soft` (`scale == 2`): 1-px `avg2` boundary blend.
+        // - `Dots`: refined 75%-luminance FSTN liquid-crystal segment seams.
+        if edge == BlitEdge::Soft && scale >= 3 {
+            if y > 0 {
+                let prev = &lcd[(y - 1) * lw..(y - 1) * lw + lw];
+                for (dst, px) in scratch.above[..lw].iter_mut().zip(prev) {
+                    *dst = rgb565_to_argb(*px);
+                }
+            } else {
+                scratch.above[..lw].copy_from_slice(&scratch.src[..lw]);
+            }
+            for x in 0..lw {
+                let body = scratch.src[x];
+                let left = if x > 0 { scratch.src[x - 1] } else { body };
+                let right = if x + 1 < lw { scratch.src[x + 1] } else { body };
+                let base = x * scale;
+                let end = base + scale;
+                let row_l = blend_3_1(body, left);
+                let row_r = blend_3_1(body, right);
+                scratch.row[base] = row_l;
+                scratch.row[base + 1..end - 1].fill(body);
+                scratch.row[end - 1] = row_r;
+
+                let up = scratch.above[x];
+                let up_l = if x > 0 { scratch.above[x - 1] } else { up };
+                let up_r = if x + 1 < lw { scratch.above[x + 1] } else { up };
+                scratch.top_row[base] = blend_3_1(row_l, blend_3_1(up, up_l));
+                scratch.top_row[base + 1..end - 1].fill(blend_3_1(body, up));
+                scratch.top_row[end - 1] = blend_3_1(row_r, blend_3_1(up, up_r));
+
+                let dn = scratch.below[x];
+                let dn_l = if x > 0 { scratch.below[x - 1] } else { dn };
+                let dn_r = if x + 1 < lw { scratch.below[x + 1] } else { dn };
+                scratch.seam_row[base] = blend_3_1(row_l, blend_3_1(dn, dn_l));
+                scratch.seam_row[base + 1..end - 1].fill(blend_3_1(body, dn));
+                scratch.seam_row[end - 1] = blend_3_1(row_r, blend_3_1(dn, dn_r));
+            }
+            let top_blend = y > 0;
+            let bot_blend = y + 1 < lh;
+            for sy in 0..scale {
+                let top = (oy + y * scale + sy) * SCREEN_WIDTH + ox;
+                if top + row_len > fb.len() {
+                    break;
+                }
+                let src = if top_blend && sy == 0 {
+                    &scratch.top_row[..row_len]
+                } else if bot_blend && sy == scale - 1 {
+                    &scratch.seam_row[..row_len]
+                } else {
+                    &scratch.row[..row_len]
+                };
+                fb[top..top + row_len].copy_from_slice(src);
+            }
+            continue;
+        }
+
+        match edge {
+            BlitEdge::Soft => {
+                for x in 0..lw {
+                    let body = scratch.src[x];
+                    let base = x * scale;
+                    let end = base + scale;
+                    let right = if x + 1 < lw { scratch.src[x + 1] } else { body };
+                    let below = scratch.below[x];
+                    let diag = if x + 1 < lw { scratch.below[x + 1] } else { below };
+                    scratch.row[base..end - 1].fill(body);
+                    let h_blend = avg2(body, right);
+                    scratch.row[end - 1] = h_blend;
+                    let v_blend = avg2(body, below);
+                    scratch.seam_row[base..end - 1].fill(v_blend);
+                    scratch.seam_row[end - 1] = avg2(h_blend, avg2(below, diag));
+                }
+            }
+            _ => {
+                for x in 0..lw {
+                    let body = scratch.src[x];
+                    let base = x * scale;
+                    let end = base + scale;
+                    scratch.row[base..end].fill(body);
+                    let right = if x + 1 < lw { scratch.src[x + 1] } else { body };
+                    let cell_seam = soft_dot_seam(avg3(body, right, scratch.below[x]));
+                    scratch.row[end - 1] = cell_seam;
+                    scratch.seam_row[base..end].fill(cell_seam);
+                }
+            }
         }
         // A cell's bottom edge picks up the seam ink; the last cell row keeps
         // the plain blocks (there is nothing below it to blend with).
@@ -3071,7 +4105,27 @@ fn avg3(a: u32, b: u32, c: u32) -> u32 {
     0xFF00_0000 | (bl << 16) | (g << 8) | r
 }
 
+/// Exact channel-wise average of two packed ABGR colours (`avg2(c, c) == c`).
+#[inline(always)]
+fn avg2(a: u32, b: u32) -> u32 {
+    0xFF00_0000
+        | (((a & 0x00FE_FEFE) >> 1) + ((b & 0x00FE_FEFE) >> 1) + (a & b & 0x0001_0101))
+}
+
+/// 75% `a` + 25% `b` channel-wise (`blend_3_1(c, c) == c` exact).
+#[inline(always)]
+fn blend_3_1(a: u32, b: u32) -> u32 {
+    avg2(a, avg2(a, b))
+}
+
+/// Subtle 75%-luminance FSTN dot-matrix seam (`c - (c >> 2)` per RGB channel).
+#[inline(always)]
+fn soft_dot_seam(p: u32) -> u32 {
+    p - ((p & 0x00FC_FCFC) >> 2)
+}
+
 /// Halve every RGB channel while keeping full alpha (bit-exact `shade(p, 4, 8)`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn half_rgb(p: u32) -> u32 {
     0xFF00_0000 | ((p & 0x00FE_FEFE) >> 1)
@@ -3082,10 +4136,11 @@ mod preview_tests {
     fn preview_skin() -> crate::ui::SkinPalette {
         let name = std::env::var("BBKEMU_SKIN").unwrap_or_default();
         let skin = match name.trim().to_ascii_lowercase().as_str() {
+            "deck" => crate::config::Skin::Deck,
             "paper" => crate::config::Skin::Paper,
             "pocket" | "lcd" => crate::config::Skin::Pocket,
             "aurora" => crate::config::Skin::Aurora,
-            _ => crate::config::Skin::Deck,
+            _ => Config::default().skin,
         };
         skin.palette()
     }
@@ -3100,8 +4155,10 @@ mod preview_tests {
     /// default is what a fresh install runs.
     fn preview_filter() -> ScreenFilter {
         match std::env::var("BBKEMU_FILTER").ok().as_deref() {
+            Some("sharp") => ScreenFilter::Sharp,
             Some("dots") => ScreenFilter::Dots,
-            _ => ScreenFilter::Sharp,
+            Some("soft") => ScreenFilter::Soft,
+            _ => ScreenFilter::default(),
         }
     }
 
@@ -3142,12 +4199,19 @@ mod preview_tests {
             .ok()
             .map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![1, 4]);
+        let running_row: Option<usize> = std::env::var("BBKEMU_RUNNING")
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok());
         let items: Vec<MenuEntry> = games
             .iter()
             .enumerate()
             .map(|(i, (name, size))| {
-                let entry = MenuEntry::with_value(name, &ui_text::file_size(*size));
-                if badges.contains(&i) { entry.with_save() } else { entry }
+                let mut entry = MenuEntry::with_value(name, &ui_text::file_size(*size))
+                    .with_running(running_row == Some(i));
+                if badges.contains(&i) {
+                    entry.saved = true;
+                }
+                entry
             })
             .collect();
         let selected = std::env::var("BBKEMU_SEL")
@@ -3156,35 +4220,67 @@ mod preview_tests {
             .unwrap_or(3)
             .min(items.len().saturating_sub(1));
         let (title, size) = games.get(selected).cloned().unwrap_or_default();
-        // The 存档 field comes from real files: BBKEMU_SAVES points at a folder
-        // laid out like ux0:/data/bbkemu/saves (defaults to BBKEMU_GAMES, so a
-        // fixture folder can carry both).
         let save_root = std::env::var("BBKEMU_SAVES")
             .ok()
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::var("BBKEMU_GAMES").ok().map(std::path::PathBuf::from))
             .unwrap_or_else(|| std::path::PathBuf::from(GAMES_DIR));
-        let layout = persistence::save_slots(
+        let mut layout = persistence::save_slots(
             &save_root,
             &format!("{GAMES_DIR}/{title}"),
             "a4980",
         );
+        if let Ok(occ) = std::env::var("BBKEMU_SLOT_OCC") {
+            let flags: Vec<bool> = occ.split(',').map(|s| s.trim() == "1").collect();
+            if flags.len() >= 4 {
+                layout.auto = flags[0];
+                layout.manual = [flags[1], flags[2], flags[3]];
+            }
+        }
+        if let Ok(sr) = std::env::var("BBKEMU_SRAM") {
+            layout.battery = sr.trim() == "1";
+        }
+        let sel_running = running_row == Some(selected);
+        let resume_banner = running_row
+            .and_then(|r| games.get(r))
+            .map(|(n, _)| ui_text::resume_game_label(&game_clean_stem(n)));
         let info = InfoPanel {
-            title,
+            title: title.clone(),
             fields: vec![
-                (ui_text::FIELD_MODEL.to_string(), "a4980".to_string()),
-                (ui_text::FIELD_SIZE.to_string(), ui_text::file_size(size)),
+                (ui_text::CARD_RAW_FILE.to_string(), title),
+                (ui_text::CARD_FILE_SIZE.to_string(), ui_text::file_size(size)),
+                (ui_text::CARD_DISPLAY_PRESET.to_string(), "3倍 · 灰滤镜".to_string()),
+                (ui_text::CARD_FIRMWARE_DIR.to_string(), "firmware/a4980".to_string()),
                 (
                     ui_text::FIELD_SAVE.to_string(),
                     ui_text::save_slots_label(layout.auto, layout.manual, layout.battery),
                 ),
-                (ui_text::FIELD_PATH.to_string(), GAMES_DIR.to_string()),
             ],
-            primary: ui_text::BTN_START.to_string(),
+            primary: if sel_running {
+                ui_text::BTN_CONTINUE.to_string()
+            } else {
+                ui_text::BTN_START.to_string()
+            },
             empty: None,
+            model_tag: "GAM · A4980".to_string(),
+            running: sel_running,
+            subtitle: if sel_running {
+                ui_text::NOTE_RUNNING.to_string()
+            } else {
+                ui_text::NOTE_READY.to_string()
+            },
+            slot_occupied: Some([
+                layout.auto,
+                layout.manual[0],
+                layout.manual[1],
+                layout.manual[2],
+            ]),
+            sram_present: layout.battery,
+            resume_banner,
+            can_open_saves: true,
         };
 
-        ui.draw_home(&mut fb, ui_text::APP_NAME, &items, selected, &info, &ui_text::menu_hint(60.0));
+        ui.draw_home(&mut fb, ui_text::HOME_TITLE, &items, selected, &info, &ui_text::menu_hint(60.0));
         write_ppm(&path, &fb);
     }
 
@@ -3249,9 +4345,10 @@ mod preview_tests {
         let mut ui = Ui::new(&touch_keyboard());
         ui.skin = preview_skin();
         ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui.skin.menu_bg);
+        let settings_title = format!("{} · {}", ui_text::SETTINGS_TITLE, BUILD_TAG);
         ui.draw_settings(
             &mut fb,
-            ui_text::SETTINGS_TITLE,
+            &settings_title,
             &rows,
             selected,
             ui_text::settings_hint(),
@@ -3278,23 +4375,68 @@ mod preview_tests {
         // BBKEMU_CAN_SAVE=0 previews the page opened from the list, where the
         // highlighted game is not the running machine.
         let can_save = std::env::var("BBKEMU_CAN_SAVE").ok().as_deref() != Some("0");
-        let rows = save_rows(can_save, slots);
+        let cards = save_cards(can_save, false, Some(2_130_140), slots);
         let selected: usize = std::env::var("BBKEMU_SEL")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(1);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
         let mut ui = Ui::new(&touch_keyboard());
         ui.skin = preview_skin();
+        let mut lcd = vec![0x7C6Du16; 159 * 96];
+        for y in 16..80 {
+            for x in 20..139 {
+                if (x == 20 || x == 138 || y == 16 || y == 79) || ((x + y) % 11 == 0) {
+                    lcd[y * 159 + x] = 0x0881;
+                }
+            }
+        }
+        let mut game_name = "魔塔.gam".to_string();
+        if let (Ok(game_path), Ok(fw_dir)) = (
+            std::env::var("BBKEMU_GAME"),
+            std::env::var("BBKEMU_FIRMWARE"),
+        ) {
+            game_name = game_basename(&game_path);
+            if let Ok(data) = std::fs::read(&game_path) {
+                let mut emu = Emulator::new_boxed(&MODEL_4980);
+                emu.set_fast_step(true);
+                emu.set_lcd_orientation(core_orientation(true));
+                emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::GREY);
+                if let Ok(rom) = std::fs::read(format!("{fw_dir}/8.BIN")) {
+                    emu.cpu.memory_mut().load_rom_8(&rom);
+                }
+                if let Ok(rom) = std::fs::read(format!("{fw_dir}/E.BIN")) {
+                    emu.cpu.memory_mut().load_rom_e(&rom);
+                }
+                if emu.load_gam(&data).is_ok() {
+                    let frames: u64 = std::env::var("BBKEMU_FRAMES")
+                        .ok()
+                        .and_then(|f| f.parse().ok())
+                        .unwrap_or(240);
+                    for f in 0..frames {
+                        if f == 60 || f == 140 {
+                            emu.key_down(BbkKey::Enter);
+                        }
+                        if f == 64 || f == 144 {
+                            emu.key_up();
+                        }
+                        emu.run_frame();
+                    }
+                    emu.render_lcd_with_orientation(&mut lcd, 0);
+                }
+            }
+        }
         ui::fill_rect(&mut fb, 0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, ui.skin.menu_bg);
-        ui.draw_page(
+        ui.draw_saves(
             &mut fb,
-            &save_page_title(&format!("{GAMES_DIR}/释厄传.gam")),
-            ui_text::SAVE_LIST_TITLE,
-            ui_text::SAVE_DETAIL_TITLE,
-            &rows,
+            &save_page_title(&format!("{GAMES_DIR}/{game_name}")),
+            "A4980 · 独立快照",
+            &cards,
             selected,
-            ui_text::SAVE_HINT,
+            can_save,
+            true,
+            Some(lcd.as_slice()),
+            can_save,
         );
         write_ppm(&path, &fb);
     }
@@ -3318,6 +4460,11 @@ mod preview_tests {
         let mut fb = vec![skin.panel_backdrop; SCREEN_WIDTH * SCREEN_HEIGHT];
         let mut ui = Ui::new(&touch_keyboard());
         ui.skin = skin;
+        ui.active_game_title = std::env::var("BBKEMU_GAME")
+            .ok()
+            .map(|p| game_basename(&p))
+            .unwrap_or_else(|| "魔塔.gam".to_string());
+        ui.fps_hint = 60;
         if let Ok(pressed) = std::env::var("BBKEMU_PRESSED") {
             match pressed.as_str() {
                 "enter" => ui.mark_pressed(BbkKey::Enter, true),
@@ -3335,7 +4482,13 @@ mod preview_tests {
                 let mut emu = Emulator::new_boxed(&MODEL_4980);
                 emu.set_fast_step(true);
                 emu.set_lcd_orientation(core_orientation(true));
-                emu.set_lcd_theme(bbkemu_core::lcd::LcdTheme::GREEN);
+                let lcd_theme = match std::env::var("BBKEMU_THEME").ok().as_deref() {
+                    Some("grey") => bbkemu_core::lcd::LcdTheme::GREY,
+                    Some("blue") => bbkemu_core::lcd::LcdTheme::BLUE,
+                    Some("yellow") => bbkemu_core::lcd::LcdTheme::YELLOW,
+                    _ => bbkemu_core::lcd::LcdTheme::GREEN,
+                };
+                emu.set_lcd_theme(lcd_theme);
                 if let Ok(rom) = std::fs::read(format!("{fw_dir}/8.BIN")) {
                     emu.cpu.memory_mut().load_rom_8(&rom);
                 }
@@ -3347,7 +4500,13 @@ mod preview_tests {
                         .ok()
                         .and_then(|f| f.parse().ok())
                         .unwrap_or(240);
-                    for _ in 0..frames {
+                    for f in 0..frames {
+                        if f == 60 || f == 140 {
+                            emu.key_down(BbkKey::Enter);
+                        }
+                        if f == 64 || f == 144 {
+                            emu.key_up();
+                        }
                         emu.run_frame();
                     }
                     emu.render_lcd_with_orientation(&mut lcd, 0);
@@ -3403,7 +4562,13 @@ mod preview_tests {
             .ok()
             .and_then(|f| f.parse().ok())
             .unwrap_or(300);
-        for _ in 0..frames {
+        for f in 0..frames {
+            if f == 60 || f == 140 {
+                emu.key_down(BbkKey::Enter);
+            }
+            if f == 64 || f == 144 {
+                emu.key_up();
+            }
             emu.run_frame();
         }
 
@@ -3416,9 +4581,15 @@ mod preview_tests {
         let mut lcd = vec![0u16; 159 * 96];
         emu.render_lcd_with_orientation(&mut lcd, 0);
         let mut fb = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-        blit_lcd(&mut fb, &lcd, true, scale, preview_filter(), ui::DECK.panel_backdrop);
+        let skin = preview_skin();
+        blit_lcd(&mut fb, &lcd, true, scale, preview_filter(), skin.panel_backdrop);
         let (bx, by, bw, bh) = lcd_rect(true, scale);
-        Ui::new(&touch_keyboard()).draw_bezel(&mut fb, bx, by, bw, bh);
+        let mut ui = Ui::new(&touch_keyboard());
+        ui.skin = skin;
+        ui.draw_bezel(&mut fb, bx, by, bw, bh);
+        if std::env::var("BBKEMU_HINT_BAR").ok().as_deref() == Some("1") {
+            ui.draw_fullscreen_bar(&mut fb);
+        }
         write_ppm(&out_path, &fb);
     }
 
@@ -3515,40 +4686,57 @@ fn save_page_title(game: &str) -> String {
     }
 }
 
-/// Rows of the save page. `can_save` is "the highlighted game is the machine
-/// that is running"; reading does not need that, it can start the game.
-fn save_rows(can_save: bool, slots: [Option<u64>; SAVE_SLOTS]) -> Vec<ui::SettingRow> {
-    use ui::SettingRow as Row;
-    let mut rows = Vec::with_capacity(SAVE_SLOTS * 2 + 1);
+/// Unified 4-card save slots (`AUTO` at 0 + `S01..S03` at 1..=3).
+fn save_cards(
+    can_save: bool,
+    running_other: bool,
+    auto_size: Option<u64>,
+    slots: [Option<u64>; SAVE_SLOTS],
+) -> Vec<ui::SaveCard> {
+    let mut cards = Vec::with_capacity(SAVE_CARDS);
+    cards.push(ui::SaveCard {
+        code: "AUTO".to_string(),
+        title: ui_text::SAVE_AUTO_TITLE.to_string(),
+        badge: ui_text::SAVE_AUTO_BADGE.to_string(),
+        subtitle: if auto_size.is_some() {
+            ui_text::SAVE_AUTO_SUB.to_string()
+        } else {
+            ui_text::SAVE_AUTO_EMPTY_SUB.to_string()
+        },
+        size_text: auto_size
+            .map(ui_text::file_size)
+            .unwrap_or_else(|| ui_text::SAVE_EMPTY_SIZE.to_string()),
+        note: ui_text::SAVE_AUTO_NOTE.to_string(),
+        desc: ui_text::SAVE_AUTO_DESC.to_string(),
+        occupied: auto_size.is_some(),
+        writable: false,
+    });
     for slot in 1..=SAVE_SLOTS {
-        let size = slots[slot - 1];
-        rows.push(Row::action(
-            &ui_text::save_row_label(slot, size.is_some()),
-            ui_text::save_row_desc(slot, size, can_save),
-            ui_text::BTN_SAVE,
-        ));
-        // The read row carries the slot's size on the right: that is the one
-        // piece of information the user needs before overwriting the live
-        // machine with an older picture.
-        let mut load = Row::action(
-            &ui_text::load_row_label(slot),
-            ui_text::load_row_desc(slot, size, can_save),
-            ui_text::BTN_LOAD,
-        );
-        load.value = ui_text::slot_size_label(size);
-        rows.push(load);
+        let sz = slots[slot - 1];
+        cards.push(ui::SaveCard {
+            code: format!("S{slot:02}"),
+            title: ui_text::manual_slot_title(slot),
+            badge: ui_text::manual_slot_badge(slot),
+            subtitle: if sz.is_some() {
+                ui_text::SAVE_SLOT_OCC_SUB.to_string()
+            } else {
+                ui_text::SAVE_SLOT_EMPTY_SUB.to_string()
+            },
+            size_text: sz
+                .map(ui_text::file_size)
+                .unwrap_or_else(|| ui_text::SAVE_EMPTY_SIZE.to_string()),
+            note: ui_text::SAVE_MANUAL_NOTE.to_string(),
+            desc: ui_text::manual_slot_desc(slot, sz, can_save, running_other),
+            occupied: sz.is_some(),
+            writable: true,
+        });
     }
-    rows.push(Row::action(
-        ui_text::BTN_BACK,
-        ui_text::SAVE_BACK_DESC,
-        ui_text::BTN_BACK_LIST,
-    ));
-    rows
+    cards
 }
 
 fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
-    let back = SAVE_SLOTS * 2;
-    let idx = state.save_index.min(back);
+    let max_idx = SAVE_CARDS - 1;
+    let idx = state.save_index.min(max_idx);
     state.save_index = idx;
 
     let prev = state.prev_menu_buttons;
@@ -3564,38 +4752,49 @@ fn handle_save_input(state: &mut AppState, buttons: CtrlButtons) {
         return;
     }
     if edge(SCE_CTRL_DOWN) {
-        state.save_index = (idx + 1).min(back);
+        state.save_index = (idx + 1).min(max_idx);
         return;
     }
-    if !edge(SCE_CTRL_CROSS) {
+    if edge(SCE_CTRL_SQUARE) {
+        execute_save_write(state, idx);
         return;
     }
-    apply_save_row(state, idx);
+    if edge(SCE_CTRL_CROSS) {
+        execute_save_load(state, idx);
+    }
 }
 
-/// Execute the save page row `idx` (paired write/read rows per slot, then
-/// the back row). Shared by the pad path above and the touch path.
-fn apply_save_row(state: &mut AppState, idx: usize) {
-    let back = SAVE_SLOTS * 2;
-    if idx == back {
-        leave_save_page(state);
+fn execute_save_write(state: &mut AppState, idx: usize) {
+    if idx == 0 {
+        state
+            .ui
+            .set_message(ui_text::MSG_AUTO_SLOT_READONLY, now_micros() / 1000);
         return;
     }
+    let slot = idx.min(SAVE_SLOTS) as u8;
+    match save_to_slot(state, slot) {
+        Ok(msg) => state.ui.set_message(&msg, now_micros() / 1000),
+        Err(e) => state
+            .ui
+            .set_message(&truncate_chars(&e, 40), now_micros() / 1000),
+    }
+    refresh_save_slots(state);
+}
 
-    let slot = (idx / 2 + 1) as u8;
-    let reading = idx % 2 == 1;
-    let result = if reading {
-        load_from_slot(state, slot)
+fn execute_save_load(state: &mut AppState, idx: usize) {
+    let result = if idx == 0 {
+        load_from_auto_slot(state)
     } else {
-        save_to_slot(state, slot)
+        load_from_slot(state, idx.min(SAVE_SLOTS) as u8)
     };
     match result {
         Ok(msg) => {
-            // A successful load resumes immediately: the point of reading a
-            // slot is to see that picture, and the menu would hide it.
-            if reading {
-                state.menu_open = false;
-                state.menu_page = MenuPage::Games;
+            state.menu_open = false;
+            state.file_browser = None;
+            state.menu_page = MenuPage::Games;
+            state.save_from_game = false;
+            if !state.keyboard_visible {
+                state.fullscreen_hint_until_ms = (now_micros() / 1000).saturating_add(4000);
             }
             state.ui.set_message(&msg, now_micros() / 1000);
         }
@@ -3790,8 +4989,6 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
     }
     let count = rows.len();
     let back = count - 1;
-    let restart = if state.running_game { Some(count - 2) } else { None };
-    let quit = if state.running_game { Some(count - 3) } else { None };
     let idx = state.settings_index.min(back);
     state.settings_index = idx;
 
@@ -3815,9 +5012,9 @@ fn handle_settings_input(state: &mut AppState, buttons: CtrlButtons) {
         return;
     }
 
-    let delta = if edge(SCE_CTRL_LEFT) {
+    let delta = if edge(SCE_CTRL_LEFT) || edge(SCE_CTRL_LTRIGGER) {
         -1
-    } else if edge(SCE_CTRL_RIGHT) || edge(SCE_CTRL_CROSS) {
+    } else if edge(SCE_CTRL_RIGHT) || edge(SCE_CTRL_RTRIGGER) || edge(SCE_CTRL_CROSS) {
         1
     } else {
         0
@@ -3952,22 +5149,37 @@ mod settings_tests {
 
     #[test]
     fn values_reflect_config() {
+        let fresh = Config::default();
+        let def_rows = settings_rows(&fresh, false);
+        assert_eq!(def_rows[SET_SCALE].value, "3倍");
+        assert_eq!(def_rows[SET_THEME].value, "灰");
+        assert_eq!(def_rows[SET_SKIN].value, "纸面");
+        assert_eq!(def_rows[SET_GHOSTING].value, "关");
+        assert_eq!(def_rows[SET_SCREEN].value, "横屏");
+        assert_eq!(def_rows[SET_RENDER].value, "锐利");
+        assert_eq!(def_rows[SET_MODEL].value, "自动");
+        assert_eq!(def_rows[SET_CPU].value, "1.5倍");
+        assert_eq!(def_rows[SET_TIMER].value, "1.5倍");
+        assert_eq!(def_rows[SET_KEY_REPEAT].value, "120 毫秒");
+        assert_eq!(def_rows[SET_CHEATS].value, "关");
+        assert_eq!(def_rows[SET_KEYBOARD].value, "开");
+
         let mut cfg = Config::default();
         cfg.scale = 4;
-        cfg.ghosting = 0;
+        cfg.ghosting = 2;
         cfg.landscape = false;
         let rows = settings_rows(&cfg, false);
         assert_eq!(rows[SET_SCALE].label, "缩放");
         assert_eq!(rows[SET_SCALE].value, "4倍");
-        assert_eq!(rows[SET_GHOSTING].value, "关");
+        assert_eq!(rows[SET_GHOSTING].value, "中");
         assert_eq!(rows[SET_SCREEN].value, "竖屏");
         assert_eq!(rows[SET_THEME].value, "灰");
-        assert_eq!(rows[SET_CPU].value, "1倍");
+        assert_eq!(rows[SET_CPU].value, "1.5倍");
         assert_eq!(rows[SET_MODEL].value, "自动");
-        assert_eq!(rows[SET_TIMER].value, "1倍");
+        assert_eq!(rows[SET_TIMER].value, "1.5倍");
         assert_eq!(rows[SET_KEY_REPEAT].value, "120 毫秒");
         assert_eq!(rows[SET_CHEATS].value, "关");
-        assert_eq!(rows[SET_KEYBOARD].value, "关");
+        assert_eq!(rows[SET_KEYBOARD].value, "开");
     }
 
     #[test]

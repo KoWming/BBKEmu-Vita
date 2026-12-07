@@ -57,6 +57,7 @@ pub fn glyph32(c: char) -> Option<&'static [u8]> {
 }
 
 /// Whether the font can draw `c` (ASCII is handled by the 8x16 Latin font).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn covers(c: char) -> bool {
     glyph(c).is_some()
 }

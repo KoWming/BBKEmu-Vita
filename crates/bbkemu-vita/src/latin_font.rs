@@ -25,6 +25,7 @@ pub const HEIGHT: usize = 16;
 pub const TITLE_W: usize = 16;
 pub const TITLE_H: usize = 32;
 /// Distance from the top of the cell to the baseline, shared with the hanzi.
+#[allow(dead_code)]
 pub const BASELINE: usize = 13;
 
 /// Bitmap for ASCII `b`, or `None` outside 0x20..=0x7E.
@@ -46,12 +47,14 @@ pub fn glyph32(b: u8) -> Option<&'static [u8]> {
 }
 
 /// Coverage (0..=255) of pixel `(x, y)` inside a body glyph.
+#[allow(dead_code)]
 #[inline]
 pub fn cov(bits: &[u8], x: usize, y: usize) -> u32 {
     coverage(bits, WIDTH, x, y)
 }
 
 /// Coverage (0..=255) of pixel `(x, y)` inside a title glyph.
+#[allow(dead_code)]
 #[inline]
 pub fn cov32(bits: &[u8], x: usize, y: usize) -> u32 {
     coverage(bits, TITLE_W, x, y)

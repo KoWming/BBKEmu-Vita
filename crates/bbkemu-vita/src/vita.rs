@@ -346,6 +346,8 @@ pub const GPU_HUD_TEX_W: usize = 400;
 pub const GPU_HUD_TEX_H: usize = 128;
 pub const GPU_BANNER_TEX_W: usize = SCREEN_WIDTH;
 pub const GPU_BANNER_TEX_H: usize = 56;
+pub const GPU_TOAST_TEX_W: usize = SCREEN_WIDTH;
+pub const GPU_TOAST_TEX_H: usize = 40;
 
 #[cfg(target_os = "vita")]
 mod gpu_impl {
@@ -447,6 +449,7 @@ mod gpu_impl {
     struct DotsTextures {
         bw: usize,
         bh: usize,
+        mode: u8,
         tex: [GpuTex; SLOTS],
         slot_lcd: [Vec<u16>; SLOTS],
         last_lcd: Vec<u16>,
@@ -473,12 +476,18 @@ mod gpu_impl {
 
         banner_tex: [GpuTex; SLOTS],
         banner_slot: usize,
-        banner_uploaded: bool,
+        banner_key: Option<u64>,
         banner_rect: (usize, usize, usize, usize),
+
+        toast_tex: [GpuTex; SLOTS],
+        toast_slot: usize,
+        toast_key: Option<u64>,
+        toast_rect: (usize, usize, usize, usize),
 
         ui_tex: [GpuTex; SLOTS],
         ui_slot: usize,
         kbd_cache_key: Option<u64>,
+        ui_cache_key: Option<u64>,
     }
 
     impl GpuDisplay {
@@ -534,6 +543,20 @@ mod gpu_impl {
                     return None;
                 }
             };
+            let toast_tex = match Self::alloc_triplet(
+                GPU_TOAST_TEX_W as u32,
+                GPU_TOAST_TEX_H as u32,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+            ) {
+                Some(t) => t,
+                None => {
+                    drop(banner_tex);
+                    drop(hud_tex);
+                    drop(lcd_tex);
+                    unsafe { vita2d_fini() };
+                    return None;
+                }
+            };
             let ui_tex = match Self::alloc_triplet(
                 SCREEN_WIDTH as u32,
                 SCREEN_HEIGHT as u32,
@@ -541,6 +564,7 @@ mod gpu_impl {
             ) {
                 Some(t) => t,
                 None => {
+                    drop(toast_tex);
                     drop(banner_tex);
                     drop(hud_tex);
                     drop(lcd_tex);
@@ -561,11 +585,16 @@ mod gpu_impl {
                 hud_rect: (0, 0, 0, 0),
                 banner_tex,
                 banner_slot: 0,
-                banner_uploaded: false,
+                banner_key: None,
                 banner_rect: (0, 0, 0, 0),
+                toast_tex,
+                toast_slot: 0,
+                toast_key: None,
+                toast_rect: (0, 0, 0, 0),
                 ui_tex,
                 ui_slot: 0,
                 kbd_cache_key: None,
+                ui_cache_key: None,
             })
         }
 
@@ -608,6 +637,7 @@ mod gpu_impl {
             lw: usize,
             lh: usize,
             scale: usize,
+            mode: u8,
         ) -> Option<usize> {
             let need_alloc = self.dots.as_ref().is_none_or(|d| d.bw != bw || d.bh != bh);
             if need_alloc {
@@ -624,6 +654,7 @@ mod gpu_impl {
                 self.dots = Some(DotsTextures {
                     bw,
                     bh,
+                    mode,
                     tex,
                     slot_lcd: [Vec::new(), Vec::new(), Vec::new()],
                     last_lcd: Vec::new(),
@@ -631,6 +662,13 @@ mod gpu_impl {
                 });
             }
             let dots = self.dots.as_mut()?;
+            if dots.mode != mode {
+                dots.mode = mode;
+                dots.last_lcd.clear();
+                for s in &mut dots.slot_lcd {
+                    s.clear();
+                }
+            }
             if dots.last_lcd.as_slice() == lcd {
                 return Some(0);
             }
@@ -652,6 +690,9 @@ mod gpu_impl {
                         dirty_lcd[y] = true;
                         if y > 0 {
                             dirty_lcd[y - 1] = true;
+                        }
+                        if mode == 1 && y + 1 < lh {
+                            dirty_lcd[y + 1] = true;
                         }
                     }
                 }
@@ -688,9 +729,9 @@ mod gpu_impl {
             self.hud_gen != Some(gen) || self.hud_rect != (rect.0, rect.1, cw, ch)
         }
 
-        /// Whether the static boot banner has already been uploaded to GPU memory.
-        pub fn banner_uploaded(&self) -> bool {
-            self.banner_uploaded
+        /// Whether the fullscreen hardware hint bar needs upload for `key`.
+        pub fn banner_needs_upload(&self, key: u64) -> bool {
+            self.banner_key != Some(key)
         }
 
         /// Upload the cached diagnostics HUD plate from `fb` once per window tick.
@@ -726,7 +767,7 @@ mod gpu_impl {
             cw * ch
         }
 
-        /// Upload the boot banner strip once and reuse it for its 6-second lifetime.
+        /// Upload the fullscreen bottom hardware hint bar when skin/geometry changes.
         pub fn upload_banner_rect(
             &mut self,
             fb: &[u32],
@@ -734,10 +775,11 @@ mod gpu_impl {
             y: usize,
             w: usize,
             h: usize,
+            key: u64,
         ) -> usize {
             let cw = w.min(GPU_BANNER_TEX_W).min(SCREEN_WIDTH.saturating_sub(x));
             let ch = h.min(GPU_BANNER_TEX_H).min(SCREEN_HEIGHT.saturating_sub(y));
-            if self.banner_uploaded && self.banner_rect == (x, y, cw, ch) {
+            if self.banner_key == Some(key) && self.banner_rect == (x, y, cw, ch) {
                 return 0;
             }
             self.banner_slot = (self.banner_slot + 1) % SLOTS;
@@ -753,8 +795,48 @@ mod gpu_impl {
                     );
                 }
             }
-            self.banner_uploaded = true;
+            self.banner_key = Some(key);
             self.banner_rect = (x, y, cw, ch);
+            cw * ch
+        }
+
+        /// Whether the transient in-game toast capsule needs upload for `key`/`rect`.
+        pub fn toast_needs_upload(&self, key: u64, rect: (usize, usize, usize, usize)) -> bool {
+            let cw = rect.2.min(GPU_TOAST_TEX_W).min(SCREEN_WIDTH.saturating_sub(rect.0));
+            let ch = rect.3.min(GPU_TOAST_TEX_H).min(SCREEN_HEIGHT.saturating_sub(rect.1));
+            self.toast_key != Some(key) || self.toast_rect != (rect.0, rect.1, cw, ch)
+        }
+
+        /// Upload the alpha-masked transient toast capsule into `toast_tex`.
+        pub fn upload_toast_rect(
+            &mut self,
+            fb: &[u32],
+            x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+            key: u64,
+        ) -> usize {
+            let cw = w.min(GPU_TOAST_TEX_W).min(SCREEN_WIDTH.saturating_sub(x));
+            let ch = h.min(GPU_TOAST_TEX_H).min(SCREEN_HEIGHT.saturating_sub(y));
+            if self.toast_key == Some(key) && self.toast_rect == (x, y, cw, ch) {
+                return 0;
+            }
+            self.toast_slot = (self.toast_slot + 1) % SLOTS;
+            let tex = &self.toast_tex[self.toast_slot];
+            let dst_stride = tex.stride_bytes / 4;
+            let dst = tex.data as *mut u32;
+            unsafe {
+                for row in 0..ch {
+                    std::ptr::copy_nonoverlapping(
+                        fb.as_ptr().add((y + row) * SCREEN_WIDTH + x),
+                        dst.add(row * dst_stride),
+                        cw,
+                    );
+                }
+            }
+            self.toast_key = Some(key);
+            self.toast_rect = (x, y, cw, ch);
             cw * ch
         }
 
@@ -763,6 +845,11 @@ mod gpu_impl {
         /// pressing/releasing a key).
         pub fn kbd_needs_upload(&self, key: u64) -> bool {
             self.kbd_cache_key != Some(key)
+        }
+
+        /// Whether the full-screen menu texture needs re-rasterization and upload.
+        pub fn ui_needs_upload(&self, key: u64) -> bool {
+            self.ui_cache_key != Some(key)
         }
 
         /// Upload the docked BBK 4988 keyboard backdrop + bezel into `ui_tex`.
@@ -775,9 +862,20 @@ mod gpu_impl {
             px
         }
 
-        /// Upload a full 960x544 software-composited frame (menu / toast).
+        /// Upload a menu frame into `ui_tex` and associate it with `key`.
+        pub fn upload_ui_cached(&mut self, fb: &[u32], key: u64) -> usize {
+            if self.ui_cache_key == Some(key) {
+                return 0;
+            }
+            let px = self.upload_ui_full(fb);
+            self.ui_cache_key = Some(key);
+            px
+        }
+
+        /// Upload a full 960x544 software-composited frame (menu / fallback).
         pub fn upload_ui_full(&mut self, fb: &[u32]) -> usize {
             self.kbd_cache_key = None;
+            self.ui_cache_key = None;
             self.ui_slot = (self.ui_slot + 1) % SLOTS;
             let tex = &self.ui_tex[self.ui_slot];
             let dst_stride = tex.stride_bytes / 4;
@@ -819,6 +917,7 @@ mod gpu_impl {
             with_keyboard: bool,
             show_banner: bool,
             show_hud: bool,
+            show_toast: bool,
         ) {
             let bw = (lw * scale) as f32;
             let bh = (lh * scale) as f32;
@@ -833,17 +932,17 @@ mod gpu_impl {
                     vita2d_clear_screen();
 
                     // Pixel-exact bezel matching `Ui::draw_bezel`:
-                    // 3 px outer frame in `skin.line`, 2 px gap, 1 px black lip.
-                    vita2d_draw_rectangle(fx - 6.0, fy - 6.0, bw + 12.0, 3.0, bezel_line);
-                    vita2d_draw_rectangle(fx - 6.0, fy + bh + 3.0, bw + 12.0, 3.0, bezel_line);
-                    vita2d_draw_rectangle(fx - 6.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
-                    vita2d_draw_rectangle(fx + bw + 3.0, fy - 3.0, 3.0, bh + 6.0, bezel_line);
+                    // 1 px outer frame in `skin.line_hi`, 3 px dark lip.
+                    vita2d_draw_rectangle(fx - 4.0, fy - 4.0, bw + 8.0, 1.0, bezel_line);
+                    vita2d_draw_rectangle(fx - 4.0, fy + bh + 3.0, bw + 8.0, 1.0, bezel_line);
+                    vita2d_draw_rectangle(fx - 4.0, fy - 3.0, 1.0, bh + 6.0, bezel_line);
+                    vita2d_draw_rectangle(fx + bw + 3.0, fy - 3.0, 1.0, bh + 6.0, bezel_line);
 
-                    let black = 0xFF00_0000u32;
-                    vita2d_draw_rectangle(fx - 1.0, fy - 1.0, bw + 2.0, 1.0, black);
-                    vita2d_draw_rectangle(fx - 1.0, fy + bh, bw + 2.0, 1.0, black);
-                    vita2d_draw_rectangle(fx - 1.0, fy, 1.0, bh, black);
-                    vita2d_draw_rectangle(fx + bw, fy, 1.0, bh, black);
+                    let lip = 0xFF10_0C0Au32;
+                    vita2d_draw_rectangle(fx - 3.0, fy - 3.0, bw + 6.0, 3.0, lip);
+                    vita2d_draw_rectangle(fx - 3.0, fy + bh, bw + 6.0, 3.0, lip);
+                    vita2d_draw_rectangle(fx - 3.0, fy, 3.0, bh, lip);
+                    vita2d_draw_rectangle(fx + bw, fy, 3.0, bh, lip);
                 }
 
                 if use_dots {
@@ -864,7 +963,7 @@ mod gpu_impl {
                     );
                 }
 
-                if show_banner && self.banner_uploaded {
+                if show_banner && self.banner_key.is_some() {
                     let (bx, by, w, h) = self.banner_rect;
                     vita2d_draw_texture_part(
                         self.banner_tex[self.banner_slot].raw,
@@ -882,6 +981,18 @@ mod gpu_impl {
                         self.hud_tex[self.hud_slot].raw,
                         hx as f32,
                         hy as f32,
+                        0.0,
+                        0.0,
+                        w as f32,
+                        h as f32,
+                    );
+                }
+                if show_toast && self.toast_key.is_some() {
+                    let (tx, ty, w, h) = self.toast_rect;
+                    vita2d_draw_texture_part(
+                        self.toast_tex[self.toast_slot].raw,
+                        tx as f32,
+                        ty as f32,
                         0.0,
                         0.0,
                         w as f32,
@@ -933,6 +1044,7 @@ mod gpu_impl {
                 .iter_mut()
                 .chain(self.hud_tex.iter_mut())
                 .chain(self.banner_tex.iter_mut())
+                .chain(self.toast_tex.iter_mut())
                 .chain(self.ui_tex.iter_mut())
             {
                 if !tex.raw.is_null() {
@@ -966,15 +1078,20 @@ mod gpu_impl {
             _lw: usize,
             _lh: usize,
             _scale: usize,
+            _mode: u8,
         ) -> Option<usize> {
             None
         }
         pub fn hud_needs_upload(&self, _gen: u64, _rect: (usize, usize, usize, usize)) -> bool { false }
-        pub fn banner_uploaded(&self) -> bool { true }
+        pub fn banner_needs_upload(&self, _key: u64) -> bool { false }
+        pub fn toast_needs_upload(&self, _key: u64, _rect: (usize, usize, usize, usize)) -> bool { false }
         pub fn upload_hud_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize, _gen: u64) -> usize { 0 }
-        pub fn upload_banner_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize) -> usize { 0 }
+        pub fn upload_banner_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize, _key: u64) -> usize { 0 }
+        pub fn upload_toast_rect(&mut self, _fb: &[u32], _x: usize, _y: usize, _w: usize, _h: usize, _key: u64) -> usize { 0 }
         pub fn kbd_needs_upload(&self, _key: u64) -> bool { false }
+        pub fn ui_needs_upload(&self, _key: u64) -> bool { true }
         pub fn upload_keyboard_scene(&mut self, _fb: &[u32], _key: u64) -> usize { 0 }
+        pub fn upload_ui_cached(&mut self, _fb: &[u32], _key: u64) -> usize { 0 }
         pub fn upload_ui_full(&mut self, _fb: &[u32]) -> usize { 0 }
         #[allow(clippy::too_many_arguments)]
         pub fn draw_game_scene(
@@ -990,6 +1107,7 @@ mod gpu_impl {
             _with_keyboard: bool,
             _show_banner: bool,
             _show_hud: bool,
+            _show_toast: bool,
         ) {}
         pub fn draw_ui_scene(&self) {}
         pub fn swap_buffers(&self) {}
@@ -1015,6 +1133,13 @@ pub const SCE_CTRL_TRIANGLE: c_uint = 1 << 12;
 pub const SCE_CTRL_CIRCLE: c_uint = 1 << 13;
 pub const SCE_CTRL_CROSS: c_uint = 1 << 14;
 pub const SCE_CTRL_SQUARE: c_uint = 1 << 15;
+/// Set by SceCtrl whenever the PS button is pressed or system UI intercepts pad input.
+pub const SCE_CTRL_INTERCEPTED: c_uint = 0x0001_0000;
+
+pub const SCE_APPMGR_SYSTEMEVENT_ON_ACTIVATE: c_int = 0x1000_0001;
+pub const SCE_APPMGR_SYSTEMEVENT_ON_DEACTIVATE: c_int = 0x1000_0002;
+pub const SCE_APPMGR_SYSTEMEVENT_ON_RESUME: c_int = 0x1000_0003;
+pub const SCE_APPMGR_SYSTEMEVENT_REQUEST_QUIT: c_int = 0x2000_0001;
 
 pub const SCE_CTRL_MODE_DIGITAL: c_int = 0;
 pub const SCE_CTRL_MODE_ANALOG: c_int = 1;
@@ -1093,6 +1218,55 @@ pub struct SceTouchReport {
     pub y: i16,
     pub reserved: [u8; 8],
     pub info: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceAppMgrAppState {
+    pub system_event_num: SceUInt32,
+    pub app_event_num: SceUInt32,
+    pub is_system_ui_overlaid: c_int,
+    pub reserved: [u8; 116],
+}
+
+impl Default for SceAppMgrAppState {
+    fn default() -> Self {
+        Self {
+            system_event_num: 0,
+            app_event_num: 0,
+            is_system_ui_overlaid: 0,
+            reserved: [0; 116],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceAppMgrSystemEvent {
+    pub system_event: c_int,
+    pub reserved: [u8; 60],
+}
+
+impl Default for SceAppMgrSystemEvent {
+    fn default() -> Self {
+        Self {
+            system_event: 0,
+            reserved: [0; 60],
+        }
+    }
+}
+
+/// Snapshot of PSVita `SceAppMgr` foreground/overlay lifecycle state for one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppLifecycle {
+    /// Quick Menu, LiveArea transition, or another system dialog overlays the app.
+    pub ui_overlaid: bool,
+    /// App lost foreground focus (e.g. sent to LiveArea card view).
+    pub deactivated: bool,
+    /// App regained focus or resumed from standby.
+    pub resumed: bool,
+    /// System requested graceful app termination.
+    pub quit_requested: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,6 +1348,12 @@ extern "C" {
     fn sceKernelDeleteCallback(cbid: SceUID) -> c_int;
     fn sceKernelCheckCallback() -> c_int;
     fn sceKernelPowerTick(tick_type: c_int) -> c_int;
+    fn _sceAppMgrGetAppState(
+        app_state: *mut SceAppMgrAppState,
+        len: SceSize,
+        version: u32,
+    ) -> c_int;
+    fn sceAppMgrReceiveSystemEvent(system_event: *mut SceAppMgrSystemEvent) -> c_int;
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -1433,6 +1613,51 @@ pub fn unregister_power_callback(cbid: SceUID) {
     #[cfg(not(target_os = "vita"))]
     {
         let _ = cbid;
+    }
+}
+
+/// Poll `SceAppMgr` for System UI overlay state (PS button / Quick Menu /
+/// LiveArea) and drain pending lifecycle events (`ON_DEACTIVATE`, `ON_RESUME`,
+/// `REQUEST_QUIT`).
+pub fn poll_app_lifecycle() -> AppLifecycle {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let mut app_state = SceAppMgrAppState::default();
+        if _sceAppMgrGetAppState(
+            &mut app_state,
+            std::mem::size_of::<SceAppMgrAppState>() as SceSize,
+            0,
+        ) < 0
+        {
+            return AppLifecycle::default();
+        }
+        let mut out = AppLifecycle {
+            ui_overlaid: app_state.is_system_ui_overlaid != 0,
+            ..AppLifecycle::default()
+        };
+        let count = app_state.system_event_num.min(16);
+        for _ in 0..count {
+            let mut ev = SceAppMgrSystemEvent::default();
+            if sceAppMgrReceiveSystemEvent(&mut ev) < 0 {
+                break;
+            }
+            match ev.system_event {
+                SCE_APPMGR_SYSTEMEVENT_ON_DEACTIVATE => out.deactivated = true,
+                SCE_APPMGR_SYSTEMEVENT_ON_ACTIVATE | SCE_APPMGR_SYSTEMEVENT_ON_RESUME => {
+                    out.resumed = true;
+                }
+                SCE_APPMGR_SYSTEMEVENT_REQUEST_QUIT => {
+                    out.deactivated = true;
+                    out.quit_requested = true;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        AppLifecycle::default()
     }
 }
 
@@ -1759,6 +1984,9 @@ mod tests {
         assert_eq!(offset_of!(SceTouchData, report_num), 12);
         assert_eq!(offset_of!(SceTouchData, report), 16);
         assert_eq!(size_of::<SceGxmTexture>(), 16);
+        assert_eq!(size_of::<SceAppMgrAppState>(), 128);
+        assert_eq!(offset_of!(SceAppMgrAppState, is_system_ui_overlaid), 8);
+        assert_eq!(size_of::<SceAppMgrSystemEvent>(), 64);
         #[cfg(target_pointer_width = "32")]
         {
             assert_eq!(size_of::<SceDisplayFrameBuf>(), 24);

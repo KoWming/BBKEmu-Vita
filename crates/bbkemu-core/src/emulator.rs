@@ -19,6 +19,17 @@ use crate::save::SaveState;
 #[path = "graphics_state_tests.rs"]
 mod graphics_state_tests;
 
+/// Reason why the 6502 execution loop stopped (`Emulator::is_running` became `false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// Normal idle state or explicit [`Emulator::stop`] call.
+    None,
+    /// Clean guest program exit via `BRK` (`0x00`).
+    Brk,
+    /// Unrecoverable 6502 fault (invalid/jam opcode returning 0 cycles).
+    CpuFault { pc: u16, opcode: u8 },
+}
+
 /// Main emulator struct
 pub struct Emulator {
     /// 6502 CPU (owns memory)
@@ -45,6 +56,8 @@ pub struct Emulator {
     timer_rate: f32,
     /// Whether the emulator is running
     running: bool,
+    /// Why the emulator most recently stopped running
+    stop_reason: StopReason,
     /// Frame counter
     frame_count: u64,
     /// CPU cycles accumulated toward the next 400-cycle timer tick.
@@ -74,6 +87,16 @@ pub struct Emulator {
     lcd_ram_cache: Box<[u8; 0x0C00]>,
     lcd_ram_valid: bool,
     lcd_pixels: Box<[bool; 159 * 96]>,
+    lcd_duty: Box<[u8; 159 * 96]>,
+    subframe_vram: Box<[[u8; 0x0C00]; 4]>,
+    subframe_count: u8,
+    /// Clean VRAM snapshot captured when the guest enters `SYSCON` Halt (`ram[0x200] & 0x08 != 0`),
+    /// held for up to 2 non-halted frames so multi-frame `Clear -> Draw` passes never flash blank.
+    latched_vram: Box<[u8; 0x0C00]>,
+    last_frame_end_vram: Box<[u8; 0x0C00]>,
+    last_frame_end_valid: bool,
+    latched_valid: bool,
+    latched_age: u8,
     lcd_rgb_cache: Box<[u16; 159 * 96]>,
     lcd_scratch: Box<[u16; 159 * 96]>,
     lcd_rgb_key: Option<(u16, u16, u8, LcdOrientation)>,
@@ -122,6 +145,7 @@ impl Emulator {
             cpu_rate: 1.0,
             timer_rate: 1.0,
             running: false,
+            stop_reason: StopReason::None,
             frame_count: 0,
             timer_cycle_remainder: 0,
             hle_far_calls: Vec::new(),
@@ -132,6 +156,14 @@ impl Emulator {
             lcd_ram_cache: boxed_array(0),
             lcd_ram_valid: false,
             lcd_pixels: boxed_array(false),
+            lcd_duty: boxed_array(0),
+            subframe_vram: boxed_array([0u8; 0x0C00]),
+            subframe_count: 0,
+            latched_vram: boxed_array(0),
+            last_frame_end_vram: boxed_array(0),
+            last_frame_end_valid: false,
+            latched_valid: false,
+            latched_age: 0,
             lcd_rgb_cache: boxed_array(0),
             lcd_scratch: boxed_array(0),
             lcd_rgb_key: None,
@@ -176,6 +208,7 @@ impl Emulator {
         // A new game must not inherit RAM, bank selectors, CPU flags or timers.
         // Keep the SRAM window so frontends can restore it before OS startup.
         self.running = false;
+        self.stop_reason = StopReason::None;
         self.frame_count = 0;
         self.timer_cycle_remainder = 0;
         self.hle_far_calls.clear();
@@ -185,6 +218,10 @@ impl Emulator {
         self.cpu.memory_mut().reset_game();
         self.cpu.memory_mut().init();
         self.lcd_ram_valid = false;
+        self.subframe_count = 0;
+        self.latched_valid = false;
+        self.latched_age = 0;
+        self.last_frame_end_valid = false;
         self.lcd_rgb_key = None;
         self.lcd.clear();
         self.cpu.power_on();
@@ -352,8 +389,25 @@ impl Emulator {
         #[cfg(test)]
         let base_batch = base_batch && self.reference_cpu.is_none();
 
+        let mut next_slice = 0usize;
+        let slice_thresholds = [
+            cycles_per_frame / 4,
+            cycles_per_frame / 2,
+            (cycles_per_frame * 3) / 4,
+            cycles_per_frame,
+        ];
+        let mut frame_saw_halt = false;
+
         while cycles_run < cycles_per_frame && self.running {
             let halted = self.cpu.memory().ram[0x200] & 0x08 != 0;
+            if halted && !frame_saw_halt {
+                let ram = &self.cpu.memory().ram;
+                self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
+                self.latched_vram[0] = ram[0x1000];
+                self.latched_valid = true;
+                self.latched_age = 0;
+                frame_saw_halt = true;
+            }
             let cycles = if halted {
                 400
             } else if base_batch
@@ -406,9 +460,27 @@ impl Emulator {
                 self.step()
             };
             if cycles == 0 {
-                log::error!("CPU made no progress at 0x{:04X}; stopping", self.cpu.pc());
+                let fault_pc = self.cpu.pc();
+                let fault_op = self.cpu.memory().read(fault_pc);
+                log::error!(
+                    "CPU made no progress at 0x{:04X} (opcode 0x{:02X}); stopping",
+                    fault_pc,
+                    fault_op
+                );
+                self.stop_reason = StopReason::CpuFault {
+                    pc: fault_pc,
+                    opcode: fault_op,
+                };
                 self.running = false;
                 break;
+            }
+            if !halted && (self.cpu.memory().ram[0x200] & 0x08 != 0) {
+                let ram = &self.cpu.memory().ram;
+                self.latched_vram.copy_from_slice(&ram[0x0400..0x1000]);
+                self.latched_vram[0] = ram[0x1000];
+                self.latched_valid = true;
+                self.latched_age = 0;
+                frame_saw_halt = true;
             }
             cycles_run += cycles;
             // One instruction is a handful of cycles against a 400-cycle tick,
@@ -425,6 +497,36 @@ impl Emulator {
                 }
                 self.cpu.memory_mut().update_timers(ticks);
             }
+            while next_slice < 4 && cycles_run >= slice_thresholds[next_slice] {
+                let ram = &self.cpu.memory().ram;
+                self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
+                self.subframe_vram[next_slice][0] = ram[0x1000];
+                next_slice += 1;
+            }
+        }
+        if self.running {
+            let ram = &self.cpu.memory().ram;
+            while next_slice < 4 {
+                self.subframe_vram[next_slice].copy_from_slice(&ram[0x0400..0x1000]);
+                self.subframe_vram[next_slice][0] = ram[0x1000];
+                next_slice += 1;
+            }
+            self.subframe_count = 4;
+            if !frame_saw_halt && self.latched_valid {
+                self.latched_age = self.latched_age.saturating_add(1);
+                if self.latched_age > 2 {
+                    self.latched_valid = false;
+                }
+            }
+        } else {
+            self.subframe_count = 0;
+            self.latched_valid = false;
+        }
+        {
+            let ram = &self.cpu.memory().ram;
+            self.last_frame_end_vram.copy_from_slice(&ram[0x0400..0x1000]);
+            self.last_frame_end_vram[0] = ram[0x1000];
+            self.last_frame_end_valid = true;
         }
 
         // Update RTC once per second (every 60 frames)
@@ -477,6 +579,7 @@ impl Emulator {
                     ret_addr
                 );
             }
+            self.stop_reason = StopReason::Brk;
             self.running = false;
             return 1;
         }
@@ -847,12 +950,34 @@ impl Emulator {
         self.lcd.set_frame_dt_us(dt_us);
     }
 
-    /// Decode LCD RAM into `self.lcd_pixels`, skipping work when `ram[0x0400..0x1000]`
-    /// has not changed since the previous decode. Returns `true` if decoded pixels updated.
-    fn decode_lcd_ram_cached(&mut self) -> bool {
+    /// Synchronize `ram[0x400]` mirror and drop frame-latch / sub-frame state if
+    /// host or test code mutated VRAM directly outside `run_frame()`.
+    fn sync_external_vram_mutations(&mut self) {
         self.cpu.memory_mut().ram[0x400] = self.cpu.memory().ram[0x1000];
-        let src = &self.cpu.memory().ram[0x0400..0x1000];
-        if self.lcd_ram_valid && src == &self.lcd_ram_cache[..] {
+        if self.last_frame_end_valid {
+            let live = &self.cpu.memory().ram[0x0400..0x1000];
+            if live != &self.last_frame_end_vram[..] {
+                self.latched_valid = false;
+                self.latched_age = 0;
+                self.subframe_count = 0;
+                self.last_frame_end_valid = false;
+            }
+        }
+    }
+
+    /// Decode LCD RAM into `self.lcd_pixels`, using `latched_vram` when a clean
+    /// `SYSCON` Halt frame is active and skipping work when the source bytes
+    /// have not changed since the previous decode. Returns `true` if updated.
+    fn decode_lcd_ram_cached(&mut self) -> bool {
+        self.sync_external_vram_mutations();
+        let src: &[u8; 0x0C00] = if self.latched_valid {
+            &self.latched_vram
+        } else {
+            self.cpu.memory().ram[0x0400..0x1000]
+                .try_into()
+                .expect("0x0C00 LCD RAM window")
+        };
+        if self.lcd_ram_valid && src[..] == self.lcd_ram_cache[..] {
             return false;
         }
         self.lcd_ram_cache.copy_from_slice(src);
@@ -881,6 +1006,45 @@ impl Emulator {
         true
     }
 
+    /// Build per-pixel sub-frame duty (`0..=4`) when `run_frame` observed
+    /// mid-frame VRAM changes (e.g. a 6502 game clearing VRAM and redrawing
+    /// layers across thousands of cycles). Returns `true` when `self.lcd_duty`
+    /// holds sub-frame duty that differs from binary end-of-frame `lcd_pixels`.
+    fn prepare_subframe_duty(&mut self) -> bool {
+        if self.latched_valid || self.subframe_count < 4 {
+            self.subframe_count = 0;
+            return false;
+        }
+        self.subframe_count = 0;
+        let cur = &self.cpu.memory().ram[0x0400..0x1000];
+        if cur != &self.subframe_vram[3][..] {
+            return false;
+        }
+        let [ref s0, ref s1, ref s2, ref s3] = *self.subframe_vram;
+        if s0 == s3 && s1 == s3 && s2 == s3 {
+            return false;
+        }
+        let duty = &mut *self.lcd_duty;
+        let mut v = 0usize;
+        for j in (-30i32..=65).rev() {
+            let y = if j >= 0 { j } else { -j + 65 } as usize;
+            for i in 1..20 {
+                decode_lcd_duty_byte(duty, y, i * 8, s0[v], s1[v], s2[v], s3[v]);
+                v += 1;
+            }
+            v += 13;
+        }
+        v = 0x13;
+        for j in (-30i32..=64).rev() {
+            let y = if j >= 0 { j } else { -j + 65 } as usize;
+            decode_lcd_duty_byte(duty, y, 0, s0[v], s1[v], s2[v], s3[v]);
+            v += 32;
+        }
+        decode_lcd_duty_byte(duty, 65, 0, s0[0x0bf3], s1[0x0bf3], s2[0x0bf3], s3[0x0bf3]);
+        self.lcd.mark_unsettled();
+        true
+    }
+
     /// Render LCD to boolean buffer (true = foreground, false = background)
     pub fn render_lcd_buffer(&mut self) -> [bool; 159 * 96] {
         self.decode_lcd_ram_cached();
@@ -895,9 +1059,18 @@ impl Emulator {
         let mut theme = self.lcd_theme;
         theme.ghosting = ghosting;
         self.decode_lcd_ram_cached();
+        let use_duty = self.prepare_subframe_duty();
 
         if theme.ghosting > 0 {
-            self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
+            if use_duty {
+                self.lcd.render_with_ghosting_duty(buf, &self.lcd_duty, &theme);
+            } else {
+                self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
+            }
+        } else if use_duty {
+            for (dst, &d) in buf.iter_mut().zip(self.lcd_duty.iter()) {
+                *dst = if d >= 2 { theme.fg } else { theme.bg };
+            }
         } else {
             for (dst, &lit) in buf.iter_mut().zip(self.lcd_pixels.iter()) {
                 *dst = if lit { theme.fg } else { theme.bg };
@@ -909,8 +1082,9 @@ impl Emulator {
     /// the fade length in 60 Hz frames (0 disables the effect).
     pub fn render_lcd_with_orientation(&mut self, buf: &mut [u16], ghosting: u8) {
         let pixels_changed = self.decode_lcd_ram_cached();
+        let use_duty = self.prepare_subframe_duty();
         let key = (self.lcd_theme.bg, self.lcd_theme.fg, ghosting, self.lcd_orientation);
-        if !pixels_changed && self.lcd_rgb_key == Some(key) && (ghosting == 0 || self.lcd.is_settled()) {
+        if !pixels_changed && !use_duty && self.lcd_rgb_key == Some(key) && (ghosting == 0 || self.lcd.is_settled()) {
             buf[..159 * 96].copy_from_slice(&self.lcd_rgb_cache[..]);
             return;
         }
@@ -921,13 +1095,21 @@ impl Emulator {
         match self.lcd_orientation {
             LcdOrientation::Portrait => {
                 if theme.ghosting > 0 {
-                    self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
+                    if use_duty {
+                        self.lcd.render_with_ghosting_duty(buf, &self.lcd_duty, &theme);
+                    } else {
+                        self.lcd.render_with_ghosting(buf, &self.lcd_pixels, &theme);
+                    }
+                } else if use_duty {
+                    for (dst, &d) in buf.iter_mut().zip(self.lcd_duty.iter()) {
+                        *dst = if d >= 2 { theme.fg } else { theme.bg };
+                    }
                 } else {
                     for (dst, &lit) in buf.iter_mut().zip(self.lcd_pixels.iter()) {
                         *dst = if lit { theme.fg } else { theme.bg };
                     }
                 }
-                if ghosting == 0 || self.lcd.is_settled() {
+                if !use_duty && (ghosting == 0 || self.lcd.is_settled()) {
                     self.lcd_rgb_cache.copy_from_slice(&buf[..159 * 96]);
                     self.lcd_rgb_key = Some(key);
                 } else {
@@ -937,7 +1119,15 @@ impl Emulator {
             LcdOrientation::Landscape => {
                 let portrait = &mut *self.lcd_scratch;
                 if theme.ghosting > 0 {
-                    self.lcd.render_with_ghosting(portrait, &self.lcd_pixels, &theme);
+                    if use_duty {
+                        self.lcd.render_with_ghosting_duty(portrait, &self.lcd_duty, &theme);
+                    } else {
+                        self.lcd.render_with_ghosting(portrait, &self.lcd_pixels, &theme);
+                    }
+                } else if use_duty {
+                    for (dst, &d) in portrait.iter_mut().zip(self.lcd_duty.iter()) {
+                        *dst = if d >= 2 { theme.fg } else { theme.bg };
+                    }
                 } else {
                     for (dst, &lit) in portrait.iter_mut().zip(self.lcd_pixels.iter()) {
                         *dst = if lit { theme.fg } else { theme.bg };
@@ -951,7 +1141,7 @@ impl Emulator {
                         buf[x * 96 + col] = portrait[row + x];
                     }
                 }
-                if ghosting == 0 || self.lcd.is_settled() {
+                if !use_duty && (ghosting == 0 || self.lcd.is_settled()) {
                     self.lcd_rgb_cache.copy_from_slice(&buf[..159 * 96]);
                     self.lcd_rgb_key = Some(key);
                 } else {
@@ -971,8 +1161,14 @@ impl Emulator {
         self.running
     }
 
+    /// Reason why the emulator most recently stopped (`Brk`, `CpuFault`, or `None`).
+    pub fn stop_reason(&self) -> StopReason {
+        self.stop_reason
+    }
+
     /// Stop the emulator
     pub fn stop(&mut self) {
+        self.stop_reason = StopReason::None;
         self.running = false;
     }
 
@@ -980,6 +1176,7 @@ impl Emulator {
     /// Used by front ends to resume after stop(), and by tests/headsless
     /// harnesses that program memory directly instead of load_gam().
     pub fn start(&mut self) {
+        self.stop_reason = StopReason::None;
         self.running = true;
     }
 
@@ -1032,6 +1229,54 @@ impl Emulator {
         }
     }
 
+    /// Stream a machine snapshot directly into `writer` without cloning the
+    /// 2 MiB flash or 32 KiB RAM buffers onto the heap. Produces the exact
+    /// same wire bytes as `self.save_state().to_bytes()`.
+    pub fn write_save_state<W: std::io::Write>(&self, writer: W) -> Result<()> {
+        let mem = self.cpu.memory();
+        let state = crate::save::SaveStateRef {
+            version: crate::save::SAVE_STATE_VERSION,
+            ram: &mem.ram,
+            flash: &mem.flash,
+            cpu: crate::save::CpuState {
+                pc: self.cpu.pc(),
+                sp: self.cpu.sp(),
+                a: self.cpu.a(),
+                x: self.cpu.x(),
+                y: self.cpu.y(),
+                status: self.cpu.status(),
+                cycles: self.cpu.cycles(),
+            },
+            bank_switch: crate::save::BankStateRef {
+                banks: &mem.bank_switch.banks,
+                selected: mem.bank_switch.selected(),
+            },
+            bank_sys_d: self.model.bank_sys_d,
+            flash_cmd: mem.flash_cmd(),
+            flash_cycles: mem.flash_cycles(),
+            runtime: crate::save::RuntimeStateRef {
+                running: self.running,
+                frame_count: self.frame_count,
+                timer_cycle_remainder: self.timer_cycle_remainder,
+                timer_counters: mem.timer_counters(),
+                cpu_rate: self.cpu_rate,
+                timer_rate: self.timer_rate,
+                fast_step: self.fast_step,
+                far_calls: self
+                    .hle_far_calls
+                    .iter()
+                    .map(|c| crate::save::FarCallState {
+                        return_pc: c.return_pc,
+                        banks: c.banks,
+                    })
+                    .collect(),
+                input: &self.input,
+                picture_read: mem.picture_read,
+            },
+        };
+        SaveState::write_ref_into(&state, writer)
+    }
+
     /// Load a save state
     pub fn load_save_state(&mut self, state: &SaveState) -> Result<()> {
         state.validate()?;
@@ -1071,7 +1316,12 @@ impl Emulator {
             return_pc: c.return_pc, banks: c.banks,
         }).collect();
         self.input = state.runtime.input.clone();
+        self.stop_reason = StopReason::None;
         self.lcd_ram_valid = false;
+        self.subframe_count = 0;
+        self.latched_valid = false;
+        self.latched_age = 0;
+        self.last_frame_end_valid = false;
         self.lcd_rgb_key = None;
         self.lcd.mark_unsettled();
         Ok(())
@@ -1083,10 +1333,82 @@ impl Emulator {
     }
 }
 
+/// Decode the native 159x96 monochrome LCD directly from a guest RAM slice
+/// (`ram.len() > 0x1000`) into an RGB565 buffer (`159 * 96` pixels) using
+/// `theme.fg` / `theme.bg`, without mutating `ram` or needing a live `Emulator`.
+pub fn render_ram_lcd_rgb565(
+    ram: &[u8],
+    theme: crate::lcd::LcdTheme,
+    out: &mut [u16],
+) -> bool {
+    if ram.len() <= 0x1000 || out.len() < 159 * 96 {
+        return false;
+    }
+    let src = &ram[0x0400..0x1000];
+    let byte0 = ram[0x1000];
+    let mut pixels = [false; 159 * 96];
+    let mut v = 0usize;
+    for j in (-30i32..=65).rev() {
+        let y = if j >= 0 { j } else { -j + 65 } as usize;
+        for i in 1..20 {
+            let b = if v == 0 { byte0 } else { src[v] };
+            decode_lcd_byte(&mut pixels, y, i * 8, b);
+            v += 1;
+        }
+        v += 13;
+    }
+    v = 0x13;
+    for j in (-30i32..=64).rev() {
+        let y = if j >= 0 { j } else { -j + 65 } as usize;
+        let b = if v == 0 { byte0 } else { src[v] };
+        decode_lcd_byte(&mut pixels, y, 0, b);
+        v += 32;
+    }
+    decode_lcd_byte(&mut pixels, 65, 0, src[0x0bf3]);
+    for (dst, &lit) in out[..159 * 96].iter_mut().zip(pixels.iter()) {
+        *dst = if lit { theme.fg } else { theme.bg };
+    }
+    true
+}
+
 fn decode_lcd_byte(pixels: &mut [bool; 159 * 96], y: usize, x: usize, byte: u8) {
     for bit in 0..8 {
         if x + bit < 159 {
             pixels[y * 159 + x + bit] = byte & (1 << (7 - bit)) != 0;
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_lcd_duty_byte(
+    duty: &mut [u8; 159 * 96],
+    y: usize,
+    x: usize,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+) {
+    let row = y * 159 + x;
+    if ((b0 ^ b3) | (b1 ^ b3) | (b2 ^ b3)) == 0 {
+        for bit in 0..8 {
+            if x + bit < 159 {
+                duty[row + bit] = if b3 & (1 << (7 - bit)) != 0 { 4 } else { 0 };
+            }
+        }
+        return;
+    }
+    for bit in 0..8 {
+        if x + bit < 159 {
+            let mask = 1u8 << (7 - bit);
+            duty[row + bit] = if b3 & mask != 0 {
+                // Lit at end of frame: full duty (prevents mid-frame clear+redraw shimmer).
+                4
+            } else {
+                // Cleared at end of frame: retain sub-frame energized slices to
+                // bridge incomplete mid-clear tears smoothly across vblank.
+                u8::from(b0 & mask != 0) + u8::from(b1 & mask != 0) + u8::from(b2 & mask != 0)
+            };
         }
     }
 }
@@ -1109,6 +1431,120 @@ mod lcd_render_tests {
         let mut pixels = [false; 159 * 96];
         decode_lcd_byte(&mut pixels, 0, 152, 0xff);
         assert_eq!(pixels[..159].iter().filter(|pixel| **pixel).count(), 7);
+    }
+
+    #[test]
+    fn subframe_duty_bridges_mid_frame_clear_without_shimmer() {
+        let mut duty = [0u8; 159 * 96];
+        // Completed clear+redraw within one frame (1 -> 0 -> 0 -> 1): full duty 4.
+        decode_lcd_duty_byte(&mut duty, 0, 8, 0x80, 0x00, 0x00, 0x80);
+        assert_eq!(duty[8], 4);
+        // Incomplete mid-clear tear at vblank (1, 1, 1 -> 0): retains duty 3 instead of 0.
+        decode_lcd_duty_byte(&mut duty, 0, 8, 0x80, 0x80, 0x80, 0x00);
+        assert_eq!(duty[8], 3);
+        // Settled blank (0, 0, 0, 0): duty 0.
+        decode_lcd_duty_byte(&mut duty, 0, 8, 0x00, 0x00, 0x00, 0x00);
+        assert_eq!(duty[8], 0);
+    }
+
+    #[test]
+    fn snapshot_ram_prefix_renders_identical_159x96_lcd() {
+        let mut emu = Emulator::new_default();
+        for idx in 0x0400..=0x1000 {
+            emu.cpu.memory_mut().ram[idx] = ((idx * 37 + 19) & 0xFF) as u8;
+        }
+        let snap = emu.save_state().to_bytes();
+        let prefix = &snap[..crate::save::LCD_PREVIEW_PREFIX_BYTES];
+        let ram_prefix = crate::save::SaveState::extract_ram_prefix(prefix)
+            .expect("must extract RAM prefix from snapshot header");
+
+        let theme = crate::lcd::LcdTheme::GREY;
+        emu.set_lcd_theme(theme);
+        emu.set_lcd_orientation(crate::lcd::LcdOrientation::Portrait);
+        let mut expected = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut expected, 0);
+
+        let mut actual = vec![0u16; 159 * 96];
+        assert!(render_ram_lcd_rgb565(ram_prefix, theme, &mut actual));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn halt_latch_eliminates_multiframe_clear_flash_even_with_ghosting_off() {
+        let mut emu = Emulator::new_default();
+        let theme = crate::lcd::LcdTheme::GREY;
+        emu.set_lcd_theme(theme);
+        emu.set_lcd_orientation(crate::lcd::LcdOrientation::Portrait);
+
+        // Frame 1: guest has drawn a full scene (0xFF at 0x0401 -> row 65 cols 16..24)
+        // and sits in SYSCON Halt (ram[0x200] & 0x08 != 0).
+        emu.cpu.memory_mut().ram[0x0401] = 0xFF;
+        emu.cpu.memory_mut().ram[0x0200] = 0x08;
+        // Infinite JMP loop at 0x0350 when woken.
+        emu.cpu.memory_mut().ram[0x0350] = 0x4C;
+        emu.cpu.memory_mut().ram[0x0351] = 0x50;
+        emu.cpu.memory_mut().ram[0x0352] = 0x03;
+        emu.cpu.set_pc(0x0350);
+        emu.start();
+        emu.run_frame();
+
+        let mut frame1 = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut frame1, 0);
+        let px_idx = 65 * 159 + 16;
+        assert_eq!(frame1[px_idx], theme.fg);
+
+        // Frame 2: guest wakes up (SYSCON bit 3 cleared), clears VRAM (0x00), and is
+        // still busy redrawing when the 66,666-cycle vblank arrives (has NOT halted yet).
+        emu.cpu.memory_mut().ram[0x0200] = 0x00;
+        emu.cpu.memory_mut().ram[0x0401] = 0x00;
+        // Sync last_frame_end_vram by simulating the clear happening inside the guest loop:
+        // write `LDA #$00; STA $0401; JMP $0355` at 0x0350.
+        emu.cpu.memory_mut().ram[0x0401] = 0xFF;
+        emu.last_frame_end_vram[1] = 0xFF;
+        emu.cpu.memory_mut().ram[0x0350..0x0358]
+            .copy_from_slice(&[0xA9, 0x00, 0x8D, 0x01, 0x04, 0x4C, 0x55, 0x03]);
+        emu.cpu.set_pc(0x0350);
+        emu.run_frame();
+        assert_eq!(emu.cpu.memory().ram[0x0401], 0x00, "live VRAM is mid-clear blank");
+
+        let mut frame2 = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut frame2, 0);
+        assert_eq!(
+            frame2[px_idx], theme.fg,
+            "Halt latch must hold clean Frame 1 across mid-redraw vblank even when ghosting == 0"
+        );
+
+        // Frame 3: guest finishes drawing new scene (0x0402 = 0xFF, 0x0401 = 0x00) and halts.
+        // `LDA #$FF; STA $0402; LDA #$08; STA $0200; JMP $035A`
+        emu.cpu.memory_mut().ram[0x0350..0x035D].copy_from_slice(&[
+            0xA9, 0xFF, 0x8D, 0x02, 0x04, 0xA9, 0x08, 0x8D, 0x00, 0x02, 0x4C, 0x5A, 0x03,
+        ]);
+        emu.cpu.set_pc(0x0350);
+        emu.run_frame();
+
+        let mut frame3 = vec![0u16; 159 * 96];
+        emu.render_lcd_with_orientation(&mut frame3, 0);
+        assert_eq!(frame3[px_idx], theme.bg, "old sprite cleanly retired at new Halt");
+        assert_eq!(frame3[65 * 159 + 24], theme.fg, "new sprite presented at new Halt");
+    }
+
+    #[test]
+    fn streaming_save_state_matches_to_bytes_bit_for_bit() {
+        let mut emu = Emulator::new_default();
+        emu.cpu.memory_mut().ram[0x0405] = 0xA5;
+        emu.cpu.memory_mut().flash[0x1234] = 0x5A;
+        emu.cpu.set_pc(0x4321);
+        emu.cpu.set_a(0x7E);
+        emu.hle_far_calls.push(HleFarCall {
+            return_pc: 0x5678,
+            banks: [0x20D, 0x20E, 0x20F, 0x210],
+        });
+
+        let expected = emu.save_state().to_bytes();
+        let mut streamed = Vec::with_capacity(expected.len());
+        emu.write_save_state(&mut streamed)
+            .expect("stream save state");
+        assert_eq!(streamed, expected);
     }
 }
 

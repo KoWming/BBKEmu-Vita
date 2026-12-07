@@ -109,72 +109,70 @@ impl LcdTheme {
     }
 }
 
-/// Resolution of the ghosting accumulator. The fade is tracked with 512
-/// steps instead of one step per frame, so the residual image can advance by
-/// fractions of a step every frame and still land on a clean endpoint. With
-/// only ~20 steps (the old `i8` model) each frame of the fade jumped more than
-/// one 5-bit colour level, which reads as a coarse staircase rather than a
-/// smooth decay.
-const GHOST_STEPS: u16 = 512;
+/// Resolution of the liquid-crystal optical state `g` (`0..=1024`).
+///
+/// Using a single continuous state `g` mapped through one unified smoothstep
+/// curve (rather than switching between separate rise/fall LUTs when `lit`
+/// flips) guarantees C0 continuity: a pixel that turns off mid-rise or re-lights
+/// mid-fade never jumps in brightness.
+pub const GHOST_STEPS: u16 = 1024;
 const GHOST_LUT_LEN: usize = GHOST_STEPS as usize + 1;
 
-/// Perceived brightness of a ghosting pixel, in 0..=255.
+/// Unified electro-optic response curve `0..=255` over `0..=GHOST_STEPS`.
 ///
-/// The LCD cell responds asymmetrically: turning on is fast (charge driven),
-/// turning off is a slow discharge. `RISE` therefore eases out (bright
-/// immediately, then settles) and `FALL` eases in (drops quickly, then leaves
-/// a long faint tail), which is what the panel actually looks like.
-const fn build_rise_lut() -> [u8; GHOST_LUT_LEN] {
+/// Blends 50% linear + 50% Hermite smoothstep `t^2 * (3 - 2t)`: bounded slope
+/// everywhere (`0.5..=1.25`), soft inflection near full ink, and gentle
+/// feathering into the LCD background without stalling.
+const fn build_optical_curve() -> [u8; GHOST_LUT_LEN] {
     let mut lut = [0u8; GHOST_LUT_LEN];
     let mut i = 0usize;
     while i < GHOST_LUT_LEN {
-        let f = (i as u32 * 255) / GHOST_STEPS as u32;
-        let inv = 255 - f;
-        lut[i] = (255 - (inv * inv) / 255) as u8;
+        // t in 0..=1024 (10-bit fixed point)
+        let t = i as u64;
+        let t2 = (t * t) >> 10; // t^2 in 0..=1024
+        let smooth = (t2 * (3072 - 2 * t)) >> 10; // t^2 * (3 - 2t) in 0..=1024
+        let mixed = (t + smooth) >> 1; // 0.5*t + 0.5*smooth in 0..=1024
+        lut[i] = ((mixed * 255 + 512) >> 10) as u8;
         i += 1;
     }
     lut
 }
 
-const fn build_fall_lut() -> [u8; GHOST_LUT_LEN] {
-    let mut lut = [0u8; GHOST_LUT_LEN];
-    let mut i = 0usize;
-    while i < GHOST_LUT_LEN {
-        let f = (i as u32 * 255) / GHOST_STEPS as u32;
-        lut[i] = ((f * f) / 255) as u8;
+static GHOST_CURVE: [u8; GHOST_LUT_LEN] = build_optical_curve();
+
+/// Round-to-nearest integer square root for `0..=65025` -> `0..=255`.
+#[inline(always)]
+const fn isqrt_round(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = 255u32;
+    let mut i = 0;
+    while i < 8 {
+        x = (x + n / x) >> 1;
         i += 1;
     }
-    lut
+    if x * x > n {
+        x -= 1;
+    }
+    // Round to nearest integer (`(x + 0.5)^2 = x^2 + x + 0.25`):
+    if n > x * x + x {
+        x + 1
+    } else {
+        x
+    }
 }
 
-static GHOST_RISE: [u8; GHOST_LUT_LEN] = build_rise_lut();
-
-/// Frames a freshly lit dot needs to reach full ink at 60 Hz.
-///
-/// The discharge tail is what the eye reads as ghosting, so it gets the whole
-/// configured span; the charge is quick (a couple of frames) - otherwise new
-/// content would fade in through a haze and the picture would never look
-/// crisp.
-const GHOST_RISE_FRAMES: u64 = 2;
-static GHOST_FALL: [u8; GHOST_LUT_LEN] = build_fall_lut();
-
-/// Expand a 5- or 6-bit colour channel to 8 bits (bit replication).
+/// Exact round-to-nearest expansion of 5-bit (`0..=31`) and 6-bit (`0..=63`)
+/// channels into `0..=255` (`|r8*31 - c5*255| <= 15`, `|g8*63 - c6*255| <= 31`).
 #[inline(always)]
 const fn expand5(v: u16) -> u32 {
-    let c = (v & 0x1F) as u32;
-    (c << 3) | (c >> 2)
+    (((v & 0x1F) as u32) * 255 + 15) / 31
 }
 
 #[inline(always)]
 const fn expand6(v: u16) -> u32 {
-    let c = (v & 0x3F) as u32;
-    (c << 2) | (c >> 4)
-}
-
-/// x / 255 for x <= 65535 without a division.
-#[inline(always)]
-const fn div255(x: u32) -> u32 {
-    (x + 1 + (x >> 8)) >> 8
+    (((v & 0x3F) as u32) * 255 + 31) / 63
 }
 
 /// Allocate a fixed-size array directly on the heap without placing a copy on
@@ -195,11 +193,11 @@ pub struct Lcd {
     pixels: Box<[bool; FRAMEBUFFER_SIZE]>,
     /// Ghosting effect accumulator, 0..=GHOST_STEPS
     ghost: Box<[u16; FRAMEBUFFER_SIZE]>,
-    /// Cached RGB565 LUTs for `(bg, fg)`, eliminating per-pixel 3-channel
-    /// blending in `render_with_ghosting`.
+    /// Cached linear-light RGB565 LUT for `(bg, fg)`, eliminating per-pixel
+    /// blending in `render_with_ghosting` while keeping smooth gamma-correct
+    /// midtones and exact `bg`/`fg` endpoints.
     lut_colors: Option<(u16, u16)>,
-    rise_lut: Box<[u16; GHOST_LUT_LEN]>,
-    fall_lut: Box<[u16; GHOST_LUT_LEN]>,
+    optical_lut: Box<[u16; GHOST_LUT_LEN]>,
     /// True once every pixel's ghost accumulator has reached its endpoint
     /// (`0` for off, `GHOST_STEPS` for on).
     settled: bool,
@@ -226,8 +224,7 @@ impl Lcd {
             pixels: boxed_array(false),
             ghost: boxed_array(0),
             lut_colors: None,
-            rise_lut: boxed_array(0),
-            fall_lut: boxed_array(0),
+            optical_lut: boxed_array(0),
             settled: false,
             frame_dt_us: 16_667,
             cursor_x: 0,
@@ -240,6 +237,9 @@ impl Lcd {
         if self.lut_colors == Some((bg, fg)) {
             return;
         }
+        // Blend in gamma-2.0 linear light (`c * c` in 0..=65025) so midtone
+        // liquid-crystal trails keep translucent colour purity instead of
+        // darkening muddily.
         let bg_r = expand5(bg >> 11);
         let bg_g = expand6(bg >> 5);
         let bg_b = expand5(bg);
@@ -247,23 +247,27 @@ impl Lcd {
         let fg_g = expand6(fg >> 5);
         let fg_b = expand5(fg);
 
-        for i in 0..GHOST_LUT_LEN {
-            let ra = GHOST_RISE[i] as u32;
-            let rinv = 255 - ra;
-            let rr = div255(bg_r * rinv + fg_r * ra);
-            let rg = div255(bg_g * rinv + fg_g * ra);
-            let rb = div255(bg_b * rinv + fg_b * ra);
-            self.rise_lut[i] =
-                (((rr as u16) >> 3) << 11) | (((rg as u16) >> 2) << 5) | ((rb as u16) >> 3);
+        let bg_rl = bg_r * bg_r;
+        let bg_gl = bg_g * bg_g;
+        let bg_bl = bg_b * bg_b;
+        let fg_rl = fg_r * fg_r;
+        let fg_gl = fg_g * fg_g;
+        let fg_bl = fg_b * fg_b;
 
-            let fa = GHOST_FALL[i] as u32;
-            let finv = 255 - fa;
-            let fr = div255(bg_r * finv + fg_r * fa);
-            let fg8 = div255(bg_g * finv + fg_g * fa);
-            let fb = div255(bg_b * finv + fg_b * fa);
-            self.fall_lut[i] =
-                (((fr as u16) >> 3) << 11) | (((fg8 as u16) >> 2) << 5) | ((fb as u16) >> 3);
+        for i in 0..=GHOST_STEPS as usize {
+            let a = GHOST_CURVE[i] as u32;
+            let inv = 255 - a;
+            let r8 = isqrt_round((bg_rl * inv + fg_rl * a + 127) / 255).min(255);
+            let g8 = isqrt_round((bg_gl * inv + fg_gl * a + 127) / 255).min(255);
+            let b8 = isqrt_round((bg_bl * inv + fg_bl * a + 127) / 255).min(255);
+
+            let r5 = ((r8 * 31 + 127) / 255).min(31) as u16;
+            let g6 = ((g8 * 63 + 127) / 255).min(63) as u16;
+            let b5 = ((b8 * 31 + 127) / 255).min(31) as u16;
+            self.optical_lut[i] = (r5 << 11) | (g6 << 5) | b5;
         }
+        self.optical_lut[0] = bg;
+        self.optical_lut[GHOST_STEPS as usize] = fg;
         self.lut_colors = Some((bg, fg));
     }
 
@@ -409,57 +413,83 @@ impl Lcd {
     /// effect). Blending happens in 8-bit linear space and is quantised once
     /// at the end, so the ramp between the two panel colours keeps every
     /// intermediate level instead of stepping through the 5-bit targets.
+    /// Advance the liquid-crystal state for one frame from boolean pixels and
+    /// blend into `buf` (RGB565).
     pub fn render_with_ghosting(
         &mut self,
         buf: &mut [u16],
         pixels: &[bool; FRAMEBUFFER_SIZE],
         theme: &LcdTheme,
     ) {
+        self.render_internal(buf, theme, |idx| if pixels[idx] { GHOST_STEPS } else { 0 });
+    }
+
+    /// Advance the liquid-crystal state from sub-frame scan duty (`0..=4`
+    /// quarter-frame energized slices) and blend into `buf` (RGB565).
+    pub fn render_with_ghosting_duty(
+        &mut self,
+        buf: &mut [u16],
+        duty: &[u8; FRAMEBUFFER_SIZE],
+        theme: &LcdTheme,
+    ) {
+        self.render_internal(buf, theme, |idx| {
+            (duty[idx].min(4) as u16) * (GHOST_STEPS / 4)
+        });
+    }
+
+    #[inline]
+    fn render_internal<F>(&mut self, buf: &mut [u16], theme: &LcdTheme, target_at: F)
+    where
+        F: Fn(usize) -> u16,
+    {
         self.ensure_lut(theme.bg, theme.fg);
 
-        let fall_span_us = theme.ghosting.max(1) as u64 * 16_667;
-        // Both advances are derived from the measured frame period, so a fade
-        // lasts the same number of milliseconds at 30, 60 or 120 Hz.
+        // Asymmetric RC liquid-crystal relaxation scaled by `frame_dt_us`:
+        // - Active charge (rising): fast exponential approach (~62% per 60 Hz
+        //   frame + small floor) so text/sprites lock in within ~2.5 frames
+        //   without harsh 1-frame binary strobe.
+        // - Passive discharge (falling): smooth exponential release + tail
+        //   drain calibrated to `theme.ghosting` 60 Hz frames.
+        let frames = theme.ghosting.max(1) as u64;
         let dt = self.frame_dt_us as u64;
-        let rise = (dt * GHOST_STEPS as u64 / (GHOST_RISE_FRAMES * 16_667)).clamp(1, GHOST_STEPS as u64) as u16;
-        let fall = (dt * GHOST_STEPS as u64 / fall_span_us).clamp(1, 64) as u16;
+        let rise_alpha = ((dt * 640) / 16_667).clamp(64, 1024) as u32;
+        let rise_floor = ((dt * 180) / 16_667).clamp(1, GHOST_STEPS as u64) as u16;
+        let fall_alpha = ((dt * 2_400) / (frames * 16_667)).clamp(12, 896) as u32;
+        let fall_floor = ((dt * 380) / (frames * 16_667)).clamp(1, 256) as u16;
 
-        let rise_lut = &*self.rise_lut;
-        let fall_lut = &*self.fall_lut;
+        let lut = &*self.optical_lut;
         let mut any_moving = false;
 
-        for ((pixel, g), &lit) in buf
+        for (idx, (pixel, g)) in buf
             .iter_mut()
             .zip(self.ghost.iter_mut())
-            .zip(pixels.iter())
+            .enumerate()
+            .take(FRAMEBUFFER_SIZE)
         {
-            if lit {
-                let next = if *g < GHOST_STEPS {
-                    let v = (*g + rise).min(GHOST_STEPS);
-                    *g = v;
-                    if v < GHOST_STEPS {
-                        any_moving = true;
-                    }
-                    v
-                } else {
-                    GHOST_STEPS
-                };
-                // SAFETY: `next <= GHOST_STEPS == GHOST_LUT_LEN - 1`.
-                *pixel = unsafe { *rise_lut.get_unchecked(next as usize) };
+            let target = target_at(idx);
+            let cur = *g;
+            let next = if cur < target {
+                let diff = target - cur;
+                let step = (((diff as u32 * rise_alpha) >> 10) as u16).max(rise_floor);
+                let v = (cur + step).min(target);
+                *g = v;
+                any_moving = true;
+                v
+            } else if cur > target {
+                let diff = cur - target;
+                let step = (((diff as u32 * fall_alpha) >> 10) as u16).max(fall_floor);
+                let v = cur.saturating_sub(step).max(target);
+                *g = v;
+                any_moving = true;
+                v
             } else {
-                let next = if *g > 0 {
-                    let v = g.saturating_sub(fall);
-                    *g = v;
-                    if v > 0 {
-                        any_moving = true;
-                    }
-                    v
-                } else {
-                    0
-                };
-                // SAFETY: `next <= GHOST_STEPS == GHOST_LUT_LEN - 1`.
-                *pixel = unsafe { *fall_lut.get_unchecked(next as usize) };
-            }
+                if cur != 0 && cur != GHOST_STEPS {
+                    any_moving = true;
+                }
+                cur
+            };
+            // SAFETY: `next <= GHOST_STEPS == GHOST_LUT_LEN - 1`.
+            *pixel = unsafe { *lut.get_unchecked(next as usize) };
         }
         self.settled = !any_moving;
     }
@@ -546,12 +576,10 @@ mod ghosting_tests {
     /// a dark dot could never fully clear.
     #[test]
     fn ramps_cover_the_full_range_monotonically() {
-        for lut in [&GHOST_RISE, &GHOST_FALL] {
-            assert_eq!(lut[0], 0, "ramp must start at the background");
-            assert_eq!(lut[GHOST_LUT_LEN - 1], 255, "ramp must reach full ink");
-            for w in lut.windows(2) {
-                assert!(w[1] >= w[0], "ramp is not monotonic: {w:?}");
-            }
+        assert_eq!(GHOST_CURVE[0], 0, "ramp must start at the background");
+        assert_eq!(GHOST_CURVE[GHOST_LUT_LEN - 1], 255, "ramp must reach full ink");
+        for w in GHOST_CURVE.windows(2) {
+            assert!(w[1] >= w[0], "ramp is not monotonic: {w:?}");
         }
     }
 
@@ -668,31 +696,34 @@ mod ghosting_tests {
         let mut lcd = Lcd::new();
         for th in [LcdTheme::GREY, LcdTheme::GREEN, LcdTheme::BLUE, LcdTheme::YELLOW] {
             lcd.ensure_lut(th.bg, th.fg);
-            let bg_r = expand5(th.bg >> 11);
-            let bg_g = expand6(th.bg >> 5);
-            let bg_b = expand5(th.bg);
-            let fg_r = expand5(th.fg >> 11);
-            let fg_g = expand6(th.fg >> 5);
-            let fg_b = expand5(th.fg);
-            for i in 0..GHOST_LUT_LEN {
-                for (alpha, got) in [(GHOST_RISE[i] as u32, lcd.rise_lut[i]), (GHOST_FALL[i] as u32, lcd.fall_lut[i])] {
-                    let inv = 255 - alpha;
-                    let r = div255(bg_r * inv + fg_r * alpha);
-                    let g = div255(bg_g * inv + fg_g * alpha);
-                    let b = div255(bg_b * inv + fg_b * alpha);
-                    let expected = (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3);
-                    assert_eq!(got, expected, "LUT mismatch at level {i}");
-                }
+            assert_eq!(lcd.optical_lut[0], th.bg, "must start at exact bg");
+            assert_eq!(lcd.optical_lut[GHOST_STEPS as usize], th.fg, "must end at exact fg");
+            for w in lcd.optical_lut.windows(2) {
+                assert!(
+                    lum(w[1]) <= lum(w[0]),
+                    "darkened non-monotonically: {:04x} -> {:04x}",
+                    w[0],
+                    w[1]
+                );
             }
         }
-        let lit = [true; FRAMEBUFFER_SIZE];
+        // Re-lighting mid-fade must never jump backwards in brightness (C0 continuity).
         let mut buf = [0u16; FRAMEBUFFER_SIZE];
-        let th = theme(2);
-        lcd.render_with_ghosting(&mut buf, &lit, &th);
-        assert!(!lcd.is_settled(), "first rising frame should still be fading");
+        let lit = [true; FRAMEBUFFER_SIZE];
+        let dark = [false; FRAMEBUFFER_SIZE];
+        let th = theme(20);
         for _ in 0..10 {
             lcd.render_with_ghosting(&mut buf, &lit, &th);
         }
         assert!(lcd.is_settled(), "accumulator should settle once all pixels hit endpoints");
+        for _ in 0..6 {
+            lcd.render_with_ghosting(&mut buf, &dark, &th);
+        }
+        let mid_lum = lum(buf[0]);
+        lcd.render_with_ghosting(&mut buf, &lit, &th);
+        assert!(
+            lum(buf[0]) <= mid_lum,
+            "re-lighting mid-fade must smoothly darken from current state"
+        );
     }
 }

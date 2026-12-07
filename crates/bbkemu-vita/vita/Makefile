@@ -1,7 +1,7 @@
 # BBKEmu Vita — link the Rust staticlib into a Vita ELF and pack a VPK.
 #
 # NOTE ON SPACES: this repo may live under a path containing blanks
-# (e.g. ".../DeepSeek Work/..."). GNU make splits prerequisites and path
+# (e.g. ".../My Projects/..."). GNU make splits prerequisites and path
 # functions on spaces, so NO path logic happens in make:
 #   - RUST_LIB is passed in quoted by scripts/build-vita.sh (or your shell);
 #   - the staticlib is not a prerequisite; the recipe existence-checks it.
@@ -9,11 +9,13 @@
 # Usage:
 #   export VITASDK=$HOME/vitasdk; export PATH=$VITASDK/bin:$PATH
 #   RUST_LIB='/path/to/libbbkemu_vita.a' make          # eboot.bin
-#   RUST_LIB='/path/to/libbbkemu_vita.a' make vpk      # BBKE00001.vpk
+#   RUST_LIB='/path/to/libbbkemu_vita.a' make vpk      # BBKEmu-Vita-v0.80.vpk
 
 TITLE    := BBKEmu
 TITLE_ID := BBKE00001
-APP_VER  := 00.73
+APP_VER  := 00.80
+RELEASE_VER ?= v$(shell echo "$(APP_VER)" | awk -F. '{printf "%d.%s", $$1+0, $$2}')
+VPK_NAME ?= BBKEmu-Vita-$(RELEASE_VER).vpk
 
 VITASDK ?= $(HOME)/vitasdk
 PREFIX  := $(VITASDK)/arm-vita-eabi
@@ -83,8 +85,8 @@ vpk: eboot.bin
 	"$(BINDIR)/vita-pack-vpk" -s $(BUILD)/vpk/sce_sys/param.sfo \
 		-b eboot.bin \
 		-a $(ASSETS)/sce_sys=sce_sys \
-		$(TITLE_ID).vpk
-	@echo "==> $(TITLE_ID).vpk ready"
+		"$(VPK_NAME)"
+	@echo "==> $(VPK_NAME) ready"
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -92,4 +94,4 @@ $(BUILD):
 FORCE:
 
 clean:
-	rm -rf $(BUILD) $(TARGET).velf eboot.bin $(TITLE_ID).vpk
+	rm -rf $(BUILD) $(TARGET).velf eboot.bin *.vpk

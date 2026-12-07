@@ -9,6 +9,9 @@ use crate::{input::Input, memory::{FLASH_SIZE, RAM_SIZE}};
 pub const SAVE_STATE_VERSION: u32 = 2;
 /// Includes room for fixed-size libretro buffers and their zero padding.
 pub const MAX_SAVE_STATE_BYTES: usize = 3 * 1024 * 1024;
+/// Serialized byte prefix (`MAGIC` + `version` + `ram.len()` + `ram[0..=0x1000]`)
+/// sufficient to decode the 159x96 LCD preview without reading the 2 MiB flash tail.
+pub const LCD_PREVIEW_PREFIX_BYTES: usize = 8 + 4 + 8 + 0x1001;
 const MAGIC: &[u8; 8] = b"BBKSNP\0\0";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,6 +26,42 @@ pub struct SaveState {
     pub flash_cmd: u8,
     pub flash_cycles: u8,
     pub runtime: RuntimeState,
+}
+
+/// Borrowed counterpart of [`SaveState`] with an identical `bincode` wire
+/// layout, allowing snapshots to stream directly to disk without cloning the
+/// 2 MiB `flash` and 32 KiB `ram` buffers first.
+#[derive(Serialize)]
+pub(crate) struct SaveStateRef<'a> {
+    pub version: u32,
+    pub ram: &'a [u8],
+    pub flash: &'a [u8],
+    pub cpu: CpuState,
+    pub bank_switch: BankStateRef<'a>,
+    pub bank_sys_d: u16,
+    pub flash_cmd: u8,
+    pub flash_cycles: u8,
+    pub runtime: RuntimeStateRef<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BankStateRef<'a> {
+    pub banks: &'a [u32],
+    pub selected: u8,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RuntimeStateRef<'a> {
+    pub running: bool,
+    pub frame_count: u64,
+    pub timer_cycle_remainder: u32,
+    pub timer_counters: [u32; 5],
+    pub cpu_rate: f32,
+    pub timer_rate: f32,
+    pub fast_step: bool,
+    pub far_calls: Vec<FarCallState>,
+    pub input: &'a Input,
+    pub picture_read: Option<PictureReadState>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,6 +151,17 @@ impl SaveState {
         Ok(bytes)
     }
 
+    /// Stream a borrowed machine snapshot directly into `writer` with zero
+    /// intermediate 2 MiB buffer allocations.
+    pub(crate) fn write_ref_into<W: std::io::Write>(
+        state: &SaveStateRef<'_>,
+        mut writer: W,
+    ) -> Result<()> {
+        writer.write_all(MAGIC)?;
+        bincode::serialize_into(&mut writer, state)?;
+        Ok(())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         // The snapshot consists solely of bounded, serializable machine data.
         self.try_to_bytes().expect("machine snapshot serialization")
@@ -127,5 +177,23 @@ impl SaveState {
             .deserialize(&data[MAGIC.len()..])?;
         state.validate()?;
         Ok(state)
+    }
+
+    /// Extract the leading guest RAM slice (`0..=0x1000` or fuller) from a
+    /// serialized `SaveState` or its leading `LCD_PREVIEW_PREFIX_BYTES` prefix.
+    pub fn extract_ram_prefix(data: &[u8]) -> Option<&[u8]> {
+        if data.len() < LCD_PREVIEW_PREFIX_BYTES || !data.starts_with(MAGIC) {
+            return None;
+        }
+        let version = u32::from_le_bytes(data[8..12].try_into().ok()?);
+        if version != SAVE_STATE_VERSION {
+            return None;
+        }
+        let ram_len = u64::from_le_bytes(data[12..20].try_into().ok()?) as usize;
+        if ram_len != RAM_SIZE {
+            return None;
+        }
+        let avail = (data.len() - 20).min(RAM_SIZE);
+        (avail > 0x1000).then_some(&data[20..20 + avail])
     }
 }

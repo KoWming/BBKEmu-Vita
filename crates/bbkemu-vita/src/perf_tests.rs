@@ -24,11 +24,9 @@ const WARMUP: u64 = 60;
 /// stages).
 fn load_real() -> Option<Emulator> {
     let game = std::env::var("BBK_GAME").unwrap_or_else(|_| DEFAULT_GAME.to_string());
-    let games = std::env::var("BBK_GAME_DIR").unwrap_or_else(|_| {
-        "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/games".to_string()
-    });
-    let roms = std::env::var("BBK_ROM_DIR")
-        .unwrap_or_else(|_| "/vol1/1000/DeepSeek Work/BBKEmu/BBK_ROM_GAMES/roms/4980".to_string());
+    let games = std::env::var("BBK_GAME_DIR").unwrap_or_else(|_| "tmp/bbk_game".to_string());
+    let roms =
+        std::env::var("BBK_ROM_DIR").unwrap_or_else(|_| "system/bbkemu/a4980".to_string());
     let gam = std::fs::read(Path::new(&games).join(&game)).ok()?;
     let quirks = std::fs::read(Path::new(&roms).join("8.BIN")).ok()?;
     let os = std::fs::read(Path::new(&roms).join("E.BIN")).ok()?;
@@ -37,7 +35,7 @@ fn load_real() -> Option<Emulator> {
     emu.set_fast_step(true);
     emu.load_rom_8(&quirks);
     emu.load_rom_e(&os);
-    emu.load_gam(&gam);
+    let _ = emu.load_gam(&gam);
     emu.start();
     Some(emu)
 }
@@ -267,7 +265,7 @@ fn present_rows_run(frames: usize, filter: ScreenFilter) -> Option<f64> {
 /// equal to the frame drawn for it, for both screen filters.
 #[test]
 fn dirty_row_presentation_matches_full_frames() {
-    for filter in [ScreenFilter::Sharp, ScreenFilter::Dots] {
+    for filter in [ScreenFilter::Soft, ScreenFilter::Sharp, ScreenFilter::Dots] {
         if present_rows_run(400, filter).is_none() {
             return;
         }
@@ -318,6 +316,8 @@ fn incremental_render_and_column_spans_match_full_redraw() {
     let _ = std::fs::create_dir_all(&dir);
 
     for (scale, filter) in [
+        (3u32, ScreenFilter::Soft),
+        (5u32, ScreenFilter::Soft),
         (3u32, ScreenFilter::Sharp),
         (5u32, ScreenFilter::Sharp),
         (3u32, ScreenFilter::Dots),
@@ -434,11 +434,8 @@ fn incremental_render_and_column_spans_match_full_redraw() {
                 if state.keyboard_visible {
                     state.ui.draw_keyboard(&mut ref_fb);
                 }
-                if now_ms < 6000 {
-                    let msg = ui_text::banner(BUILD_TAG);
-                    let w = ui_helpers::text_width(&msg, 2) + 20;
-                    ui_helpers::fill_rect(&mut ref_fb, 8, 8, w, 34, 0xFF000000);
-                    ui_helpers::draw_text(&mut ref_fb, 18, 16, &msg, 0xFFFFC857, 2);
+                if fullscreen_bar_visible(&state, now_ms) {
+                    state.ui.draw_fullscreen_bar(&mut ref_fb);
                 }
                 if state.perf_hud_visible {
                     draw_overlay_lines(&mut ref_fb, &state.hud_cache.lines);

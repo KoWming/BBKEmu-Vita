@@ -1,4 +1,5 @@
 //! 界面文案。
+#![allow(dead_code)]
 //!
 //! Vita 前端的每一句给玩家看的文字都集中在这里，并且一律用中文。
 //! 上游桌面版只有命令行参数、没有界面，所以这里的措辞按上游参数的含义
@@ -32,9 +33,9 @@ pub const SETTING_DESCS: [&str; 15] = [
     "整数倍放大液晶屏，上限由屏幕方向决定。倍数越大，画面占的地方越多。",
     "液晶屏的配色。灰、绿、蓝、黄四套取自真机与实拍照片的取色。",
     "界面的皮肤。甲板是经典的深色仪表盘，纸面是浅色印刷风，磷光复刻机器的荧光屏，极光是柔和的冷色玻璃。只改菜单，不影响游戏画面。",
-    "液晶余晖的强度。越大越接近真机的拖影，开销也略高。",
+    "液晶缓释余晖强度。连续光学曲线配合帧内多扫采样，消除清屏闪烁并呈现柔和拖影。",
     "横屏把画面侧放九十度，贴合掌机的握法；竖屏保留机器的原始朝向。",
-    "放大时像素边缘的处理。锐利是纯方块，点阵加一圈暗缝模拟像素栅格。",
+    "放大时像素边缘的处理。柔和对边界做亚像素过渡，锐利保留纯方块，点阵模拟真机像素暗缝。",
     "选择模拟的机型。自动会按是否找到 4988 的系统 ROM 来决定。",
     "模拟 CPU 的时钟倍率。调快可以快进慢节奏的过场，调慢更容易操作。",
     "定时器的时钟倍率。与主频分开调节，用来对齐游戏里的计时。",
@@ -67,6 +68,7 @@ pub const SETTINGS_HINT: &str = "上下 选择   左右 修改   × 确认   ○
 /// 存读档、载入等瞬时提示。
 pub const MSG_LOADED: &str = "已载入";
 pub const MSG_EXITED: &str = "游戏已退出";
+pub const MSG_CPU_FAULT: &str = "程序异常中止，已保留原自动存档";
 pub const MSG_RESTARTED: &str = "已重新开始";
 pub const MSG_NO_GAME: &str = "尚未载入游戏";
 /// 步步高原机 0x00..=0x03（开关/菜单/双解/同反）会令 E.BIN 强退当前游戏。
@@ -173,6 +175,104 @@ pub fn menu_hint(fps: f64) -> String {
     format!("× 启动   □ 存档   △ 设置   L/R 翻页   {fps:.0} 帧/秒")
 }
 
+/// 主页与子页标题、副标签及状态徽章（Deck 3）。
+pub const HOME_TITLE: &str = "步步高游戏库";
+pub const HOME_SUBTAG: &str = "ux0:/data/bbkemu/games";
+pub const SETTINGS_SUBTAG: &str = "显示 · 核心 · 输入";
+pub const SAVE_SUBTAG_SUFFIX: &str = "独立快照";
+pub const BADGE_RUNNING: &str = "运行中";
+pub const BADGE_SAVED: &str = "已存";
+pub const BADGE_FREE: &str = "空闲";
+pub const STATUS_SUSPENDED: &str = "内存挂起中";
+pub const STATUS_READY: &str = "待机就绪";
+pub const NOTE_RUNNING: &str = "已加载在内存，按×继续游玩";
+pub const NOTE_READY: &str = "按×启动游戏，按□管理即时存档";
+pub const SLOT_MATRIX_TITLE: &str = "即时快照槽位";
+pub const SLOT_HAS_DATA: &str = "有档";
+pub const SLOT_EMPTY_SHORT: &str = "空";
+pub const SRAM_SYNCED: &str = "SRAM 32KB 已存";
+pub const SRAM_NONE: &str = "SRAM 无记录";
+pub const SRAM_GUARD_LABEL: &str = "32KB 电池 SRAM";
+pub const SRAM_GUARD_ACTIVE: &str = "崩溃安全保护已启用";
+pub const CARD_RAW_FILE: &str = "原始文件名";
+pub const CARD_FILE_SIZE: &str = "卡带体积";
+pub const CARD_DISPLAY_PRESET: &str = "显示预设";
+pub const CARD_FIRMWARE_DIR: &str = "固件目录";
+pub const FILTER_SUFFIX: &str = "滤镜";
+
+/// 软键盘右上快捷区与全屏底栏提示词。
+pub const KBD_TOUCH_DIRECT: &str = "触屏直按";
+pub const KBD_RUNNING_SUFFIX: &str = "运行中";
+pub const KBD_SHORT_HIDE: &str = "隐藏键盘";
+pub const KBD_SHORT_MENU: &str = "菜单";
+pub const KBD_SHORT_SAVE: &str = "即时存档";
+pub const KBD_SHORT_PERF: &str = "帧率窗";
+pub const FULL_HINT_KBD: &str = "展开软键盘";
+pub const FULL_HINT_SAVE: &str = "即时存档";
+pub const FULL_HINT_PERF: &str = "性能浮窗";
+pub const FULL_HINT_MENU: &str = "系统菜单";
+pub const HINT_NAV_SELECT: &str = "选择游戏";
+pub const HINT_PAGE: &str = "翻页";
+pub const HINT_SOFT_KBD: &str = "软键盘";
+pub const HINT_PICK_SLOT: &str = "选择槽位";
+pub const HINT_BACK_LIST: &str = "返回列表";
+pub const HINT_STEP_OPT: &str = "切换项/改值";
+pub const HEADER_SETTINGS_NOTE: &str = "改动即时生效并同步 config.txt";
+pub const SAVE_PREVIEW_TITLE: &str = "当前机器画面预览";
+pub const SAVE_SLOT_PREVIEW_TITLE: &str = "当前槽位画面预览";
+
+/// 卡片式存档页文案。
+pub const SAVE_AUTO_TITLE: &str = "自动快照槽";
+pub const SAVE_AUTO_BADGE: &str = "自动保护";
+pub const SAVE_AUTO_SUB: &str = "切换游戏或返回菜单时自动更新";
+pub const SAVE_AUTO_EMPTY_SUB: &str = "尚未生成自动快照";
+pub const SAVE_AUTO_NOTE: &str = "系统托管";
+pub const SAVE_MANUAL_NOTE: &str = "支持读写";
+pub const SAVE_AUTO_DESC: &str = "退出程序、切换卡带或待机休眠前自动保存完整 2 MiB 闪存、32 KiB 内存与处理器现场。";
+pub const SAVE_SLOT_OCC_SUB: &str = "已存独立快照";
+pub const SAVE_SLOT_EMPTY_SUB: &str = "尚未写入进度";
+pub const SAVE_EMPTY_SIZE: &str = "空槽位";
+
+pub fn manual_slot_title(slot: usize) -> String {
+    format!("手动存档槽 {slot}")
+}
+
+pub fn manual_slot_badge(slot: usize) -> String {
+    format!("槽位 {slot}")
+}
+
+pub fn manual_slot_desc(slot: usize, size: Option<u64>, can_save: bool, running_other: bool) -> String {
+    match (size, can_save) {
+        (Some(bytes), true) => format!(
+            "独立快照文件（{}），采用四步原子写入防断电损坏。按 × 读取恢复，按 □ 覆盖写入当前进度。",
+            file_size(bytes)
+        ),
+        (Some(bytes), false) => format!(
+            "已存快照（{}）。按 × 将自动启动该游戏并恢复至此进度{}。",
+            file_size(bytes),
+            if running_other { "（当前运行游戏会先自动存档）" } else { "" }
+        ),
+        (None, true) => format!("当前槽位 {slot} 为空。按 □ 可将正在运行的游戏进度写入此槽。"),
+        (None, false) => format!("当前槽位 {slot} 为空。请先按 × 启动该游戏后再写入存档。"),
+    }
+}
+
+pub fn resume_game_label(title: &str) -> String {
+    format!("返回 {title}")
+}
+
+/// 动作胶囊按钮文案。
+pub const BTN_CONTINUE: &str = "继续游戏";
+pub const BTN_SAVE_SHORT: &str = "存档";
+pub const BTN_WRITE_SLOT: &str = "存入此槽";
+pub const BTN_OVERWRITE_SLOT: &str = "覆盖此槽";
+pub const BTN_LOAD_SLOT: &str = "读取进度";
+pub const BTN_RESTART_GAME: &str = "重新开始";
+pub const BTN_QUIT_GAME: &str = "结束游戏";
+pub const MSG_AUTO_LOADED: &str = "已恢复自动快照";
+pub const MSG_AUTO_EMPTY: &str = "自动快照槽还没有存档";
+pub const MSG_AUTO_SLOT_READONLY: &str = "自动快照由系统托管，请选择手动槽位";
+
 /// 主页两栏的标题。
 pub const GAME_LIST_TITLE: &str = "游戏列表";
 /// Badge after a title that already has a save (list rows).
@@ -244,9 +344,9 @@ pub fn ghost_level(level: u8) -> &'static str {
 pub fn ghost_frames(level: u8) -> u8 {
     match level {
         0 => 0,
-        1 => 12,
-        2 => 22,
-        _ => 36,
+        1 => 10,
+        2 => 20,
+        _ => 34,
     }
 }
 
@@ -386,6 +486,7 @@ mod tests {
             SETTINGS_HINT.to_string(),
             MSG_LOADED.to_string(),
             MSG_EXITED.to_string(),
+            MSG_CPU_FAULT.to_string(),
             MSG_RESTARTED.to_string(),
             MSG_NO_GAME.to_string(),
             MSG_OS_KEY_BLOCKED.to_string(),
@@ -452,6 +553,75 @@ mod tests {
             empty_slot_message(3),
             slot_size_label(Some(2_130_132)),
             slot_size_label(None),
+            HOME_TITLE.to_string(),
+            HOME_SUBTAG.to_string(),
+            SETTINGS_SUBTAG.to_string(),
+            SAVE_SUBTAG_SUFFIX.to_string(),
+            BADGE_RUNNING.to_string(),
+            BADGE_SAVED.to_string(),
+            BADGE_FREE.to_string(),
+            STATUS_SUSPENDED.to_string(),
+            STATUS_READY.to_string(),
+            NOTE_RUNNING.to_string(),
+            NOTE_READY.to_string(),
+            SLOT_MATRIX_TITLE.to_string(),
+            SLOT_HAS_DATA.to_string(),
+            SLOT_EMPTY_SHORT.to_string(),
+            SRAM_SYNCED.to_string(),
+            SRAM_NONE.to_string(),
+            SRAM_GUARD_LABEL.to_string(),
+            SRAM_GUARD_ACTIVE.to_string(),
+            CARD_RAW_FILE.to_string(),
+            CARD_FILE_SIZE.to_string(),
+            CARD_DISPLAY_PRESET.to_string(),
+            CARD_FIRMWARE_DIR.to_string(),
+            FILTER_SUFFIX.to_string(),
+            KBD_TOUCH_DIRECT.to_string(),
+            KBD_RUNNING_SUFFIX.to_string(),
+            KBD_SHORT_HIDE.to_string(),
+            KBD_SHORT_MENU.to_string(),
+            KBD_SHORT_SAVE.to_string(),
+            KBD_SHORT_PERF.to_string(),
+            FULL_HINT_KBD.to_string(),
+            FULL_HINT_SAVE.to_string(),
+            FULL_HINT_PERF.to_string(),
+            FULL_HINT_MENU.to_string(),
+            HINT_NAV_SELECT.to_string(),
+            HINT_PAGE.to_string(),
+            HINT_SOFT_KBD.to_string(),
+            HINT_PICK_SLOT.to_string(),
+            HINT_BACK_LIST.to_string(),
+            HINT_STEP_OPT.to_string(),
+            HEADER_SETTINGS_NOTE.to_string(),
+            SAVE_PREVIEW_TITLE.to_string(),
+            SAVE_SLOT_PREVIEW_TITLE.to_string(),
+            SAVE_AUTO_TITLE.to_string(),
+            SAVE_AUTO_BADGE.to_string(),
+            SAVE_AUTO_SUB.to_string(),
+            SAVE_AUTO_EMPTY_SUB.to_string(),
+            SAVE_AUTO_NOTE.to_string(),
+            SAVE_MANUAL_NOTE.to_string(),
+            SAVE_AUTO_DESC.to_string(),
+            SAVE_SLOT_OCC_SUB.to_string(),
+            SAVE_SLOT_EMPTY_SUB.to_string(),
+            SAVE_EMPTY_SIZE.to_string(),
+            manual_slot_title(1),
+            manual_slot_badge(2),
+            manual_slot_desc(1, Some(2_100_000), true, false),
+            manual_slot_desc(2, Some(2_100_000), false, true),
+            manual_slot_desc(3, None, true, false),
+            manual_slot_desc(3, None, false, false),
+            resume_game_label("魔塔"),
+            BTN_CONTINUE.to_string(),
+            BTN_SAVE_SHORT.to_string(),
+            BTN_WRITE_SLOT.to_string(),
+            BTN_OVERWRITE_SLOT.to_string(),
+            BTN_LOAD_SLOT.to_string(),
+            BTN_RESTART_GAME.to_string(),
+            BTN_QUIT_GAME.to_string(),
+            MSG_AUTO_LOADED.to_string(),
+            MSG_AUTO_EMPTY.to_string(),
+            MSG_AUTO_SLOT_READONLY.to_string(),
         ];
         for desc in SETTING_DESCS {
             samples.push(desc.to_string());

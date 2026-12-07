@@ -1,0 +1,320 @@
+name: Build & Release PS Vita VPK
+
+# Automatically cross-compiles BBKEmu-Vita-<version>.vpk (strictly clean-room,
+# with zero bundled .gam games or 8.BIN/E.BIN ROMs) and publishes a GitHub Release when:
+#   1. A commit updating the project version (APP_VER / BUILD_TAG) is pushed to
+#      master/main (or when the current version has no GitHub Release yet);
+#   2. A version tag matching `v*` (e.g. `v0.80`) is pushed;
+#   3. Triggered manually via `workflow_dispatch`.
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag override (e.g. v0.80); defaults to APP_VER in Makefile"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish / update GitHub Release with built VPK"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vita-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Release VPK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Resolve version & release trigger
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, sys
+
+          mk_path = pathlib.Path("crates/bbkemu-vita/vita/Makefile")
+          lib_path = pathlib.Path("crates/bbkemu-vita/src/lib.rs")
+          mk = mk_path.read_text(encoding="utf-8")
+          lib = lib_path.read_text(encoding="utf-8")
+
+          m_ver = re.search(r"^APP_VER\s*:=\s*(\d{2})\.(\d{2})\s*$", mk, re.M)
+          m_tag = re.search(r'const\s+BUILD_TAG:\s*&str\s*=\s*"([^"]+)"', lib)
+          if not m_ver or not m_tag:
+              print("ERROR: Could not parse APP_VER or BUILD_TAG", file=sys.stderr)
+              sys.exit(1)
+
+          major = int(m_ver.group(1))
+          minor = m_ver.group(2)
+          makefile_tag = f"v{major}.{minor}"
+          actual_build_tag = m_tag.group(1)
+
+          event = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          if event == "workflow_dispatch" and input_tag:
+              release_tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+          elif ref_type == "tag":
+              release_tag = ref_name
+          else:
+              expected_build_tag = f"BBKEMU V{major}.{minor}"
+              if actual_build_tag != expected_build_tag:
+                  print(
+                      f"ERROR: Makefile APP_VER={m_ver.group(1)}.{minor} does not match BUILD_TAG='{actual_build_tag}'",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              release_tag = makefile_tag
+
+          # If a tag push or manual override specifies vX.YY, sync Makefile & lib.rs so param.sfo matches.
+          m_override = re.match(r"^v(\d+)\.(\d{2})$", release_tag)
+          if m_override:
+              ov_maj = int(m_override.group(1))
+              ov_min = m_override.group(2)
+              ov_app_ver = f"{ov_maj:02d}.{ov_min}"
+              ov_build_tag = f"BBKEMU V{ov_maj}.{ov_min}"
+              mk_new = re.sub(r"^APP_VER\s*:=\s*\S+", f"APP_VER  := {ov_app_ver}", mk, flags=re.M)
+              lib_new = re.sub(
+                  r'const\s+BUILD_TAG:\s*&str\s*=\s*"[^"]+"',
+                  f'const BUILD_TAG: &str = "{ov_build_tag}"',
+                  lib,
+              )
+              if mk_new != mk:
+                  mk_path.write_text(mk_new, encoding="utf-8")
+              if lib_new != lib:
+                  lib_path.write_text(lib_new, encoding="utf-8")
+
+          should_release = False
+          if ref_type == "tag":
+              should_release = True
+          elif event == "workflow_dispatch":
+              should_release = os.environ.get("INPUT_PUBLISH", "true").lower() == "true"
+          elif event == "push":
+              repo = os.environ["GITHUB_REPOSITORY"]
+              rel_exists = (
+                  subprocess.run(
+                      ["gh", "release", "view", release_tag, "--repo", repo],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  ).returncode
+                  == 0
+              )
+              ver_changed = False
+              if subprocess.run(["git", "rev-parse", "HEAD~1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "HEAD~1", "HEAD", "--", str(mk_path), str(lib_path)],
+                      text=True,
+                  )
+                  if re.search(r"^[+-]\s*(APP_VER|const\s+BUILD_TAG)", diff, re.M):
+                      ver_changed = True
+              should_release = (not rel_exists) or ver_changed
+
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"version={release_tag}\n")
+              fh.write(f"should_release={'true' if should_release else 'false'}\n")
+
+          print(f"Resolved version={release_tag}, should_release={should_release}")
+          PY
+
+      - name: Clean-room source & LiveArea asset check
+        shell: bash
+        run: |
+          python3 scripts/gen-vita-assets.py --check
+          python3 - <<'PY'
+          import pathlib, sys
+
+          for p in pathlib.Path(".").rglob("*"):
+              if ".git" in p.parts or "target" in p.parts or not p.is_file():
+                  continue
+              low = p.name.lower()
+              if low.endswith((".gam", ".sram", ".state")) or low in {"8.bin", "e.bin"}:
+                  print(f"ERROR: Forbidden game/ROM asset in source tree: {p}", file=sys.stderr)
+                  sys.exit(1)
+          print("OK: Clean-room check passed.")
+          PY
+
+      - name: Install system build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl bzip2 xz-utils git python3 ca-certificates
+
+      - name: Cache VitaSDK
+        uses: actions/cache@v4
+        with:
+          path: ~/vitasdk
+          key: vitasdk-ubuntu-x86_64-libvita2d-v1
+
+      - name: Install VitaSDK & libvita2d
+        shell: bash
+        run: |
+          export VITASDK="$HOME/vitasdk"
+          if [ ! -x "$VITASDK/bin/arm-vita-eabi-gcc" ] || [ ! -f "$VITASDK/arm-vita-eabi/lib/libvita2d.a" ]; then
+            rm -rf "$VITASDK" "$RUNNER_TEMP/vdpm"
+            git clone --depth 1 https://github.com/vitasdk/vdpm.git "$RUNNER_TEMP/vdpm"
+            pushd "$RUNNER_TEMP/vdpm"
+            VITASDK="$VITASDK" ./bootstrap-vitasdk.sh
+            export PATH="$VITASDK/bin:$PATH"
+            "$VITASDK/bin/vdpm" install libvita2d
+            popd
+            rm -rf "$RUNNER_TEMP/vdpm"
+          fi
+          echo "VITASDK=$VITASDK" >> "$GITHUB_ENV"
+          echo "$VITASDK/bin" >> "$GITHUB_PATH"
+          "$VITASDK/bin/arm-vita-eabi-gcc" --version | head -n 1
+          test -f "$VITASDK/arm-vita-eabi/lib/libvita2d.a"
+
+      - name: Setup Rust nightly toolchain (with rust-src for -Z build-std)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: vita-release
+
+      - name: Run host unit tests before packaging
+        run: |
+          cargo test --release -p bbkemu-vita
+          cargo test --release -p bbkemu-core -- --skip every_opcode_matches_the_reference_core
+
+      - name: Cross-compile & package versioned VPK
+        env:
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          make -C crates/bbkemu-vita/vita RUST_LIB=dummy clean
+          ./scripts/build-vita.sh
+
+      - name: Audit VPK contents & stage release bundle
+        id: bundle
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          VPK_NAME="BBKEmu-Vita-${VERSION}.vpk"
+          VPK="crates/bbkemu-vita/vita/${VPK_NAME}"
+          test -f "$VPK"
+
+          python3 - "$VPK" <<'PY'
+          import sys, zipfile
+
+          vpk_path = sys.argv[1]
+          allowed = {
+              "eboot.bin",
+              "sce_sys/param.sfo",
+              "sce_sys/icon0.png",
+              "sce_sys/pic0.png",
+              "sce_sys/livearea/contents/bg.png",
+              "sce_sys/livearea/contents/startup.png",
+              "sce_sys/livearea/contents/template.xml",
+          }
+          with zipfile.ZipFile(vpk_path, "r") as zf:
+              names = {i.filename for i in zf.infolist() if not i.is_dir()}
+              missing = allowed - names
+              extra = names - allowed
+              if missing:
+                  print(f"ERROR: VPK missing required entries: {sorted(missing)}", file=sys.stderr)
+                  sys.exit(1)
+              if extra:
+                  print(f"ERROR: VPK contains unexpected/forbidden entries: {sorted(extra)}", file=sys.stderr)
+                  sys.exit(1)
+              for name in sorted(names):
+                  info = zf.getinfo(name)
+                  assert info.file_size > 0, f"Empty entry in VPK: {name}"
+                  print(f"  {info.file_size:10d}  {name}")
+          print(f"OK: {vpk_path} verified clean-room (executable + LiveArea metadata only, zero game/ROM assets).")
+          PY
+
+          mkdir -p dist
+          cp "$VPK" "dist/${VPK_NAME}"
+          pushd dist
+          sha256sum "${VPK_NAME}" > "${VPK_NAME}.sha256"
+          cat "${VPK_NAME}.sha256"
+          VPK_SHA=$(awk '{print $1}' "${VPK_NAME}.sha256")
+          popd
+          echo "vpk_name=${VPK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "vpk_sha256=${VPK_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload VPK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BBKEmu-Vita-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VPK_NAME: ${{ steps.bundle.outputs.vpk_name }}
+          SHA256: ${{ steps.bundle.outputs.vpk_sha256 }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## BBKEmu PS Vita ${VERSION}
+
+          - **安装包文件**：\`${VPK_NAME}\`
+          - **构建提交**：[\`${SHORT_SHA}\`](https://github.com/${REPO}/commit/${COMMIT_SHA})
+          - **Title ID**：\`BBKE00001\`（覆盖安装保留 \`ux0:/data/bbkemu/\` 配置与存档）
+          - **SHA-256**：\`${SHA256}\`
+
+          ### 下载说明
+          - \`${VPK_NAME}\`：带版本号的 PS Vita 安装包，传入存储卡后通过 **VitaShell** 安装，或在 **Vita3K** 中直接安装。
+          - \`${VPK_NAME}.sha256\`：安装包 SHA-256 校验值文件。
+
+          ### 运行目录要求（不含游戏与固件资源）
+          > 本安装包与源码仓库**不包含任何 \`.gam\` 游戏文件或步步高字库/系统固件（\`8.BIN\` / \`E.BIN\`）**。请自行将合法提取的真机文件放置于：
+          > - 固件目录：\`ux0:/data/bbkemu/firmware/a4980/{8.BIN,E.BIN}\`（或 \`a4988/\`，文件名必须大写）
+          > - 游戏目录：\`ux0:/data/bbkemu/games/*.gam\`
+          EOF
+
+          # Remove leading indentation from heredoc
+          sed -i 's/^          //' "$NOTES_FILE"
+
+          if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --repo "$REPO" --clobber
+            gh release edit "$VERSION" \
+              --repo "$REPO" \
+              --title "BBKEmu Vita ${VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          else
+            gh release create "$VERSION" dist/* \
+              --repo "$REPO" \
+              --target "$COMMIT_SHA" \
+              --title "BBKEmu Vita ${VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
