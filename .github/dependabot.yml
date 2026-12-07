@@ -3,9 +3,13 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "monthly"
 
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: "monthly"
+    ignore:
+      # SaveState wire format relies on bincode 1.x DefaultOptions / serialize_into
+      - dependency-name: "bincode"
+        update-types: ["version-update:semver-major"]

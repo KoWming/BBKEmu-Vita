@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
@@ -164,10 +164,10 @@ jobs:
             build-essential cmake curl bzip2 xz-utils git python3 ca-certificates
 
       - name: Cache VitaSDK
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/vitasdk
-          key: vitasdk-ubuntu-x86_64-libvita2d-v1
+          key: vitasdk-ubuntu-x86_64-libvita2d-v2
 
       - name: Install VitaSDK & libvita2d
         shell: bash
@@ -179,7 +179,7 @@ jobs:
             pushd "$RUNNER_TEMP/vdpm"
             VITASDK="$VITASDK" ./bootstrap-vitasdk.sh
             export PATH="$VITASDK/bin:$PATH"
-            "$VITASDK/bin/vdpm" install libvita2d
+            "$VITASDK/bin/vdpm" install --noconfirm --needed libvita2d
             popd
             rm -rf "$RUNNER_TEMP/vdpm"
           fi
@@ -263,7 +263,7 @@ jobs:
           echo "vpk_sha256=${VPK_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Upload VPK workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BBKEmu-Vita-${{ steps.meta.outputs.version }}
           path: dist/*
